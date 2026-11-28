@@ -343,7 +343,7 @@ jobs:
             setup: next
             label: PostgreSQL 19
             build_args: >-
-              --build-arg PG_IMAGE=postgres:19rc2-alpine3.24
+              --build-arg PG_IMAGE=postgres:19.0-alpine3.24
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
