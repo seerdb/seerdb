@@ -1369,6 +1369,23 @@ The PostgreSQL backend does not reproduce all of Oracle. The main limits:
   per statement, as in Oracle. A query inside a block, though, reads the clock
   again on every row, where Oracle gives it one time for the statement
   ([#2717](https://github.com/seerdb/seerdb/issues/2717)).
+- **A virtual column** (`col [type] [GENERATED ALWAYS] AS (expr) [VIRTUAL]`) is
+  a STORED generated column on every PostgreSQL version, so its value takes
+  space and is computed when the row is written. PostgreSQL 18's VIRTUAL
+  refuses the Mirror's NUMBER arithmetic, its dates and its LOBs in the
+  expression, where STORED takes them on 16 to 19 alike. Its value, a filter on
+  it, the dictionary's `VIRTUAL_COLUMN`, and ORA-54013 / ORA-54017 for a value
+  written to it are Oracle's. What differs
+  ([#2680](https://github.com/seerdb/seerdb/issues/2680)):
+  - `TO_CHAR` with a format is refused with ORA-54002, which Oracle gives only
+    for an expression that isn't deterministic, such as `SYSDATE`. PostgreSQL's
+    `TO_CHAR` with a format isn't immutable. Without a format it is taken.
+  - `DATA_DEFAULT` gives the expression as written, `a * 2`, where Oracle gives
+    its own rendering, `"A"*2`.
+  - With no type declared, a text expression is a `VARCHAR2(4000)` where Oracle
+    sizes it from its operands, and a declared length isn't checked against the
+    expression's widest value (Oracle refuses `VARCHAR2(5)` for `TO_CHAR(a)`).
+  - `ALTER TABLE ... MODIFY` of a virtual column's expression isn't translated.
 - **A function in a `WITH` clause** (`WITH FUNCTION f ... SELECT f() ...`,
   12c and later) is a syntax error: PostgreSQL has no function local to a
   query. Create the function instead
