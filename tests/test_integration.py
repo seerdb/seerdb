@@ -7674,6 +7674,78 @@ class ZeroRowDmlIntegration(_IntegrationBase):
         self.assertIsNone(self.cur.lastrowid)
 
 
+@_requires(_Need('virtual columns came in 11g', min_server=11))
+@unittest.skipUnless(_USER, _SKIP_REASON)
+class VirtualColumnIntegration(_IntegrationBase):
+    """A virtual column, ``col [type] AS (expr) [VIRTUAL]`` (#2680)."""
+
+    def test_a_virtual_column_reads_filters_and_refuses_a_write(self):
+        # Its value without one written, a filter on it, its dictionary row, and
+        # Oracle's refusals of a value given it: ORA-54013 for an INSERT,
+        # ORA-54017 for an UPDATE. The Mirror over PostgreSQL makes it a STORED
+        # generated column, its type derived where none is declared.
+        self.cur.execute(
+            f'CREATE TABLE {self.TABLE} (a NUMBER, b AS (a * 2), s VARCHAR2(10), '
+            'u VARCHAR2(10) GENERATED ALWAYS AS (UPPER(s)) VIRTUAL, d DATE, '
+            'dd AS (d + 1))'
+        )
+        self.cur.execute(
+            f"INSERT INTO {self.TABLE} (a, s, d) VALUES (21, 'abc', DATE '2026-11-28')"
+        )
+        self.cur.execute(f'SELECT * FROM {self.TABLE}')
+        self.assertEqual(
+            [d[0] for d in self.cur.description], ['A', 'B', 'S', 'U', 'D', 'DD']
+        )
+        self.assertEqual(
+            self.cur.fetchall(),
+            [
+                (
+                    21,
+                    42,
+                    'abc',
+                    'ABC',
+                    datetime.datetime(2026, 11, 28),
+                    datetime.datetime(2026, 11, 29),
+                )
+            ],
+        )
+        self.cur.execute(f'SELECT a FROM {self.TABLE} WHERE b = 42')
+        self.assertEqual(self.cur.fetchall(), [(21,)])
+        self.cur.execute(
+            'SELECT column_name, data_type, virtual_column FROM user_tab_cols '
+            f"WHERE table_name = '{self.TABLE}' ORDER BY column_id"
+        )
+        self.assertEqual(
+            self.cur.fetchall(),
+            [
+                ('A', 'NUMBER', 'NO'),
+                ('B', 'NUMBER', 'YES'),
+                ('S', 'VARCHAR2', 'NO'),
+                ('U', 'VARCHAR2', 'YES'),
+                ('D', 'DATE', 'NO'),
+                ('DD', 'DATE', 'YES'),
+            ],
+        )
+        for dml, code in (
+            (f'INSERT INTO {self.TABLE} (a, b) VALUES (1, 2)', 54013),
+            (f'UPDATE {self.TABLE} SET b = 1', 54017),
+        ):
+            with self.assertRaises(seerdb.DatabaseError) as refused:
+                self.cur.execute(dml)
+            self.assertEqual(refused.exception.code, code, dml)
+
+    def test_an_alter_table_adds_one(self):
+        self.cur.execute(f'CREATE TABLE {self.TABLE} (a NUMBER)')
+        self.cur.execute(f'INSERT INTO {self.TABLE} VALUES (5)')
+        self.cur.execute(f'ALTER TABLE {self.TABLE} ADD (b AS (a + 1))')
+        self.cur.execute(
+            f'ALTER TABLE {self.TABLE} ADD c VARCHAR2(40) '
+            'GENERATED ALWAYS AS (TO_CHAR(a)) VIRTUAL'
+        )
+        self.cur.execute(f'SELECT a, b, c FROM {self.TABLE}')
+        self.assertEqual(self.cur.fetchall(), [(5, 6, '5')])
+
+
 @_requires(_DOMAINS)
 @unittest.skipUnless(_USER, _SKIP_REASON)
 class ColumnDomainIntegration(_IntegrationBase):

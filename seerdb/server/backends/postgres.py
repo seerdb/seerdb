@@ -3551,6 +3551,11 @@ _ORACLE_DICTIONARY_DDL = (
     'CREATE TABLE IF NOT EXISTS sys.ora_check_conditions ('
     'relid oid NOT NULL, conname text NOT NULL, condition text NOT NULL, '
     'PRIMARY KEY (relid, conname));'
+    # A virtual column's expression as its DDL wrote it (#2680), which
+    # *_TAB_COLS gives as DATA_DEFAULT: PostgreSQL keeps the translation's.
+    'CREATE TABLE IF NOT EXISTS sys.ora_virtual_columns ('
+    'relid oid NOT NULL, attnum smallint NOT NULL, expression text NOT NULL, '
+    'PRIMARY KEY (relid, attnum));'
     # The types a package declares (#1607), each a PostgreSQL type of its
     # schema, with the PL/SQL it was declared as -- what the dictionary and a
     # client's type metadata report -- in declaration order. A body's own types
@@ -3658,9 +3663,12 @@ _ORACLE_DICTIONARY_DDL = (
     "WHERE k.contype = 'n' AND NOT k.convalidated AND k.conrelid = "
     "(quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass "
     "AND k.conkey[1] = c.ordinal_position) THEN 'Y' ELSE 'N' END AS nullable, "
-    'c.column_default AS data_default, '
+    # A virtual column's expression as written, or PostgreSQL's (#2680).
+    'COALESCE(vc.expression, c.column_default, c.generation_expression)'
+    '::information_schema.character_data AS data_default, '
     "CASE WHEN h.relid IS NULL THEN 'NO' ELSE 'YES' END AS hidden_column, "
-    "'NO' AS virtual_column, 'NO' AS identity_column, NULL::text AS default_on_null, "
+    "CASE WHEN c.is_generated = 'ALWAYS' THEN 'YES' ELSE 'NO' END AS virtual_column, "
+    "'NO' AS identity_column, NULL::text AS default_on_null, "
     # Appended: CREATE OR REPLACE VIEW can only add a column at the end.
     "CASE WHEN c.data_type = 'ARRAY' AND c.domain_name IS NOT NULL "
     'THEN ora_owner(c.domain_schema) '
@@ -3696,6 +3704,9 @@ _ORACLE_DICTIONARY_DDL = (
     'LEFT JOIN sys.ora_tstz_precision p ON p.relid = '
     "(quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass "
     'AND p.attnum = c.ordinal_position '
+    'LEFT JOIN sys.ora_virtual_columns vc ON vc.relid = '
+    "(quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass "
+    'AND vc.attnum = c.ordinal_position '
     "WHERE c.table_schema NOT IN ('pg_catalog','information_schema','oracle','sys') "
     # A synonym's stand-in view has no columns of its own to Oracle (#2179).
     f'AND NOT {_SYNONYM_STAND_IN.format(owner="upper(c.table_schema)", name="ora_name(c.table_name)")};'
@@ -4629,6 +4640,7 @@ def _record_owner_tests() -> dict[str, str | None]:
             'pg_namespace', 'nspowner', 'nspname', 'lower({t}.owner)'
         ),
         'ora_check_conditions': relation,
+        'ora_virtual_columns': relation,
         'ora_collection_elements': owner('pg_type', 'typowner', 'oid', '{t}.typid'),
         'ora_packages': owner('pg_namespace', 'nspowner', 'nspname', '{t}.name'),
         'ora_plsql_types': owner('pg_namespace', 'nspowner', 'nspname', '{t}.package'),
@@ -6535,7 +6547,9 @@ _MODIFY_WITHOUT_TYPE = re.compile(
 # scale Oracle's -- none for a bare NUMBER, as for any other.
 _IDENTITY_DECLARED = re.compile(
     r'\s*(?:NUMBER\s*(?:\(\s*(\d+|\*)\s*(?:,\s*0\s*)?\))?|(INTEGER|INT|SMALLINT))'
-    r'\s+GENERATED\b',
+    # AS IDENTITY: a virtual column's GENERATED ALWAYS AS (...) is no identity,
+    # and its NUMBER has no scale (#2680).
+    r'\s+GENERATED\s+(?:ALWAYS|BY\s+DEFAULT(?:\s+ON\s+NULL)?)\s+AS\s+IDENTITY\b',
     re.IGNORECASE,
 )
 
@@ -8639,6 +8653,137 @@ def _unnamed_constraints(sql: str) -> list[int]:
             continue
         found.append(at)
     return found
+
+
+# Oracle's virtual columns (#2680): `name [type] [GENERATED ALWAYS] AS (expr)
+# [VIRTUAL]`, created as PostgreSQL's STORED generated columns on every version.
+# PostgreSQL 18's VIRTUAL refuses the Mirror's own operators, functions and
+# domains in the expression -- NUMBER arithmetic, every date one, a LOB --
+# where STORED takes them on 16, 18 and 19 alike (measured on #2680). The
+# value takes space; for the deterministic expressions Oracle allows, nothing
+# else tells the two apart.
+_VIRTUAL_AS = re.compile(r'\b(?:GENERATED\s+ALWAYS\s+)?AS\s*\(', re.IGNORECASE)
+# A word that ends a column's declared type: what follows is a clause.
+_COLUMN_TYPE_END = re.compile(
+    r'\b(?:DEFAULT|CHECK|CONSTRAINT|REFERENCES|NOT|NULL|PRIMARY|UNIQUE|COLLATE'
+    r'|GENERATED|AS|ENABLE|DISABLE)\b',
+    re.IGNORECASE,
+)
+_VIRTUAL_KEYWORD = re.compile(r'\s*VIRTUAL\b', re.IGNORECASE)
+
+
+@dataclass
+class _VirtualColumn:
+    """A virtual column a CREATE TABLE or ALTER TABLE ... ADD declares."""
+
+    start: int  # its item's span in the statement
+    end: int
+    lead: str  # what its item opens with before the name
+    name: str  # as written
+    declared: str  # its type as written; '' when Oracle derives one
+    expression: str  # as written between the parentheses
+    rest: str  # the clauses after the expression, VIRTUAL left out
+
+
+def _virtual_columns(sql: str) -> tuple[str, bool, list, list[_VirtualColumn]] | None:
+    """The table a CREATE TABLE or ALTER TABLE ... ADD names, whether it is a
+    CREATE, the spans of the items it declares, and its virtual columns; None
+    when it declares none."""
+    found = _ddl_column_spans(sql)
+    if found is None or found[2]:
+        return None
+    (table, spans, _modify) = found
+    create = _CREATE_TABLE_NAME.match(sql)
+    if create is not None and sql[create.end() : sql.find('(', create.end())].strip():
+        # The first parenthesis isn't a column list: CREATE TABLE ... AS SELECT.
+        return None
+    columns = []
+    for start, end in spans:
+        item = sql[start:end]
+        if _ADD_CONSTRAINT_ITEM.match(item):
+            continue
+        name = _COLUMN_NAME.match(item)
+        if name is None:
+            continue
+        clause = _VIRTUAL_AS.search(item, name.end())
+        if clause is None:
+            continue
+        declared = item[name.end() : clause.start()]
+        if _COLUMN_TYPE_END.search(declared):
+            continue
+        open_at = start + clause.end() - 1
+        close_at = _matching_paren(sql, open_at)
+        rest = sql[close_at + 1 : end]
+        virtual = _VIRTUAL_KEYWORD.match(rest)
+        if virtual is not None:
+            rest = rest[virtual.end() :]
+        columns.append(
+            _VirtualColumn(
+                start=start,
+                end=end,
+                lead=item[: name.start(1)],
+                name=name.group(1),
+                declared=declared.strip(),
+                expression=sql[open_at + 1 : close_at],
+                rest=rest,
+            )
+        )
+    if not columns:
+        return None
+    return (table, create is not None, spans, columns)
+
+
+def _stored_column(column: _VirtualColumn, declared: str) -> str:
+    """``column`` as PostgreSQL's STORED generated column of type ``declared``."""
+    return (
+        f'{column.lead}{column.name} {declared} '
+        f'GENERATED ALWAYS AS ({column.expression}) STORED{column.rest}'
+    )
+
+
+def _column_probe_definition(item: str) -> str | None:
+    """A column item's name and declared type alone, for a table that only
+    has to give its columns' types (#2680); None for a constraint item."""
+    if _ADD_CONSTRAINT_ITEM.match(item):
+        return None
+    name = _COLUMN_NAME.match(item)
+    if name is None:
+        return None
+    after = item[name.end() :]
+    end = _COLUMN_TYPE_END.search(after)
+    declared = (after[: end.start()] if end is not None else after).strip()
+    return f'{name.group(1)} {declared}' if declared else None
+
+
+# The Oracle type a virtual column's PostgreSQL expression type stands for, when
+# its DDL declares none and Oracle derives it (#2680), by format_type() and the
+# type's name: NUMBER for a number, DATE for the Mirror's date, VARCHAR2 for
+# text, at its length when PostgreSQL knows one (Oracle derives that from the
+# operands; PostgreSQL's text has none, so it is the most a VARCHAR2 holds).
+_DERIVED_ORACLE_TYPES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r'numeric(\(\d+,\s*-?\d+\))?\Z'), r'NUMBER\1'),
+    (re.compile(r'(?:integer|bigint|smallint)\Z'), 'NUMBER'),
+    (re.compile(r'double precision\Z'), 'BINARY_DOUBLE'),
+    (re.compile(r'real\Z'), 'BINARY_FLOAT'),
+    (re.compile(r'character varying\((\d+)\)\Z'), r'VARCHAR2(\1)'),
+    (re.compile(r'(?:character varying|text)\Z'), 'VARCHAR2(4000)'),
+    (re.compile(r'character\((\d+)\)\Z'), r'CHAR(\1)'),
+    (re.compile(r'timestamp(\(\d\))? without time zone\Z'), r'TIMESTAMP\1'),
+    (re.compile(r'bytea\Z'), 'RAW(2000)'),
+)
+
+
+def _derived_oracle_type(formatted: str, type_name: str) -> str | None:
+    """The Oracle type for an expression PostgreSQL types as ``formatted``
+    (format_type) and ``type_name`` (pg_type.typname); None for one with no
+    Oracle virtual-column type."""
+    if type_name == _DATE_TYPE:
+        return 'DATE'
+    for pattern, oracle in _DERIVED_ORACLE_TYPES:
+        match = pattern.match(formatted)
+        if match is not None:
+            return match.expand(oracle)
+    return None
 
 
 def _check_conditions(sql: str) -> tuple[str, list[tuple[str, str]]] | None:
@@ -16705,6 +16850,12 @@ _ORA_JSON_NON_SCALAR = 40456
 _ORA_JSON_NO_VALUE = 40462
 _ORA_JSON_WRAPPER_NEEDED = 40480
 _ORA_JSON_VARIABLE_UNBOUND = 40656
+# A virtual column's (#2680): an INSERT or an UPDATE that gives it a value, and
+# an expression that isn't deterministic -- SYSDATE, which Oracle refuses too,
+# or TO_CHAR with a format, which PostgreSQL's isn't and Oracle's is.
+_ORA_VIRTUAL_COLUMN_INSERT = 54013
+_ORA_VIRTUAL_COLUMN_UPDATE = 54017
+_ORA_VIRTUAL_COLUMN_NOT_PURE = 54002
 _SQLSTATE_TO_ORA = {
     '42P01': ORA_TABLE_OR_VIEW_DOES_NOT_EXIST,  # undefined_table
     '42704': ORA_TABLE_OR_VIEW_DOES_NOT_EXIST,  # undefined_object (type), for DROP TYPE cleanup
@@ -16737,6 +16888,9 @@ _SQLSTATE_TO_ORA = {
     '22012': ORA_DIVISOR_IS_ZERO,  # division_by_zero
     'P0002': ORA_NO_DATA_FOUND,  # no_data_found (RAISE no_data_found)
     'P0003': ORA_TOO_MANY_ROWS,  # too_many_rows (a SELECT ... INTO STRICT, #1650)
+    # generated_always: an INSERT naming a virtual column; an UPDATE's message
+    # tells it apart (_ora_code_for, #2680).
+    '428C9': _ORA_VIRTUAL_COLUMN_INSERT,
 }
 
 
@@ -16753,6 +16907,11 @@ _USER_EXCEPTION_STATE = re.compile(r'U[0-9A-Z]{4}\Z')
 
 
 _ORA_MESSAGE = {
+    _ORA_VIRTUAL_COLUMN_INSERT: 'INSERT operation disallowed on virtual columns',
+    _ORA_VIRTUAL_COLUMN_UPDATE: 'UPDATE operation disallowed on virtual columns',
+    _ORA_VIRTUAL_COLUMN_NOT_PURE: (
+        'only pure functions can be specified in a virtual column expression'
+    ),
     ORA_RESOURCE_BUSY: 'resource busy and acquire with NOWAIT specified or timeout expired',
     ORA_TOO_MANY_VALUES: 'too many values',
     ORA_INVALID_DATATYPE: 'invalid datatype',
@@ -16825,6 +16984,15 @@ def _ora_code_for(exc) -> int:
         # ORA-02291, "parent key not found". PostgreSQL gives both one SQLSTATE
         # and tells them apart in its message only (#2664).
         return _ORA_CHILD_RECORD_FOUND
+    if sqlstate == '428C9' and 'can only be updated to DEFAULT' in _primary_message(
+        exc
+    ):
+        # An UPDATE of a virtual column (#2680).
+        return _ORA_VIRTUAL_COLUMN_UPDATE
+    if sqlstate == '42P17' and _primary_message(exc).startswith(
+        'generation expression is not immutable'
+    ):
+        return _ORA_VIRTUAL_COLUMN_NOT_PURE
     if sqlstate == '42704' and _primary_message(exc).startswith(
         'could not find jsonpath variable'
     ):
@@ -20933,6 +21101,11 @@ class PostgresBackend:
             return Result()
         sql = _ruled('invisible-columns', self._expand_visible_columns(sql), sql)
         sql = _ruled('hex-to-raw', self._to_raw_targets(sql), sql)
+        # Virtual columns (#2680): STORED generated columns, their type derived
+        # where the DDL gives none, their expressions to the catalog.
+        (sql, virtual) = self._stored_virtual_columns(sql)
+        if virtual is not None:
+            _note_rule('virtual-columns')
         # Oracle auto-commits DDL — decide from the original statement, before the
         # dialect rewrite reshapes it (#532).
         is_ddl = _IS_DDL.match(sql) is not None
@@ -21083,6 +21256,7 @@ class PostgresBackend:
             self._record_column_types(original)
             self._record_annotations(annotated)
             self._record_check_conditions(checks)
+            self._record_virtual_columns(virtual)
             self._record_trigger(original)
             self._revalidate_views()
             self._relations.clear()
@@ -22623,6 +22797,10 @@ class PostgresBackend:
         prunes += [
             'DELETE FROM sys.ora_check_conditions k WHERE NOT EXISTS (SELECT 1 '
             'FROM pg_constraint c WHERE c.conrelid = k.relid AND c.conname = k.conname)',
+            # A virtual column's expression goes with its column (#2680).
+            'DELETE FROM sys.ora_virtual_columns v WHERE NOT EXISTS (SELECT 1 '
+            'FROM pg_attribute a WHERE a.attrelid = v.relid AND a.attnum = v.attnum '
+            "AND NOT a.attisdropped AND a.attgenerated = 's')",
             'DELETE FROM sys.ora_triggers r WHERE NOT EXISTS (SELECT 1 FROM pg_trigger t '
             'JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace '
             'WHERE upper(n.nspname) = r.owner AND ora_name(t.tgname) = r.name)',
@@ -23257,6 +23435,126 @@ class PostgresBackend:
                 'DISABLE or ENABLE of a foreign key needs PostgreSQL 18 or later'
             )
         return f'{target} {"NOT ENFORCED" if disable else "ENFORCED"}'
+
+    def _stored_virtual_columns(
+        self, sql: str
+    ) -> tuple[str, tuple[str, list[tuple[str, str]]] | None]:
+        # `sql` with each virtual column it declares a STORED generated column
+        # (#2680), and the table with each column's name and expression as
+        # written, for the dictionary; (sql, None) when it declares none.
+        found = _virtual_columns(sql)
+        if found is None:
+            return (sql, None)
+        (table, is_create, spans, columns) = found
+        derived = self._derived_virtual_types(sql, table, is_create, spans, columns)
+        out = sql
+        for column in reversed(columns):
+            declared = column.declared or derived[column.name]
+            out = (
+                out[: column.start]
+                + _stored_column(column, declared)
+                + out[column.end :]
+            )
+        return (out, (table, [(c.name, c.expression) for c in columns]))
+
+    def _derived_virtual_types(
+        self,
+        sql: str,
+        table: str,
+        is_create: bool,
+        spans: list[tuple[int, int]],
+        columns: list[_VirtualColumn],
+    ) -> dict[str, str]:
+        # The Oracle type of each virtual column its DDL declares none for,
+        # by its name: Oracle derives it from the expression. PostgreSQL types
+        # the translated expression in a view over the table's other columns
+        # -- a temporary table of them for a CREATE, the table itself for an
+        # ADD -- inside a savepoint that is rolled back, so nothing stays.
+        untyped = [c for c in columns if not c.declared]
+        if not untyped:
+            return {}
+        source = table
+        statements = []
+        if is_create:
+            virtual = {(c.start, c.end) for c in columns}
+            definitions = [
+                d
+                for start, end in spans
+                if (start, end) not in virtual
+                for d in [_column_probe_definition(sql[start:end])]
+                if d is not None
+            ]
+            source = 'ora$vc_probe'
+            statements.append(
+                _translate_idioms(
+                    _translate_ddl(
+                        _quote_reserved_names(
+                            f'CREATE GLOBAL TEMPORARY TABLE {source} '
+                            f'({", ".join(definitions)})'
+                        )
+                    )
+                )
+            )
+        select = 'SELECT ' + ', '.join(
+            f'({c.expression}) AS ora$vc{k}' for k, c in enumerate(untyped)
+        )
+        statements.append(
+            'CREATE TEMPORARY VIEW ora$vc_types AS '
+            + _translate_idioms(_quote_reserved_names(f'{select} FROM {source}'))
+        )
+        self._conn.execute('SAVEPOINT ora_vc_types')
+        try:
+            for statement in statements:
+                self._conn.execute(statement)
+            types = self._conn.execute(
+                'SELECT format_type(a.atttypid, a.atttypmod), t.typname '
+                'FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid '
+                "WHERE a.attrelid = 'pg_temp.ora$vc_types'::regclass AND a.attnum > 0 "
+                'ORDER BY a.attnum'
+            ).fetchall()
+        except psycopg.Error as exc:
+            raise BackendError(
+                _primary_message(exc), ora_code=_ora_code_for(exc)
+            ) from exc
+        finally:
+            self._conn.execute('ROLLBACK TO SAVEPOINT ora_vc_types')
+            self._conn.execute('RELEASE SAVEPOINT ora_vc_types')
+        derived = {}
+        for column, (formatted, type_name) in zip(untyped, types, strict=True):
+            oracle = _derived_oracle_type(formatted, type_name)
+            if oracle is None:
+                raise BackendError(
+                    f'invalid datatype: virtual column {column.name} would be '
+                    f'{formatted}; declare its type',
+                    ora_code=ORA_INVALID_DATATYPE,
+                )
+            derived[column.name] = oracle
+        return derived
+
+    def _record_virtual_columns(
+        self, virtual: tuple[str, list[tuple[str, str]]] | None
+    ) -> None:
+        # After a committed CREATE TABLE or ALTER TABLE ... ADD: keep each
+        # virtual column's expression as written (#2680). On its own, as the
+        # other records, so a failure here cannot take the table with it.
+        if virtual is None:
+            return
+        (table, found) = virtual
+        try:
+            for name, expression in found:
+                column = name[1:-1] if name.startswith('"') else name.lower()
+                self._conn.execute(
+                    'INSERT INTO sys.ora_virtual_columns (relid, attnum, expression) '
+                    'SELECT a.attrelid, a.attnum, %s FROM pg_attribute a '
+                    'WHERE a.attrelid = to_regclass(%s) AND NOT a.attisdropped '
+                    'AND a.attname IN (%s, lower(%s)) '
+                    'ON CONFLICT (relid, attnum) DO UPDATE '
+                    'SET expression = EXCLUDED.expression',
+                    (expression.strip(), table, column, column),
+                )
+            self._conn.commit()
+        except psycopg.Error:
+            self._conn.rollback()
 
     def _named_constraints(self, sql: str) -> str:
         # `sql` with each constraint it declares without a name named as

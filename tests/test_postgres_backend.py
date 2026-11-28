@@ -56,6 +56,7 @@ from seerdb.server.backends.postgres import (  # noqa: E402
     _computed_column_types,
     _computed_operands,
     _declared_columns,
+    _derived_oracle_type,
     _idioms_and_rules,
     _interval_leaf,
     _iot_primary_key,
@@ -70,6 +71,7 @@ from seerdb.server.backends.postgres import (  # noqa: E402
     _reject_nonfinite_vectors,
     _reject_unsupported_ddl_types,
     _several_statements,
+    _stored_column,
     _strip_leading_comments,
     _tds_scalar,
     _through_synonyms,
@@ -90,6 +92,7 @@ from seerdb.server.backends.postgres import (  # noqa: E402
     _txn_priority_setting,
     _typed_datetime_operands,
     _urowid_expression,
+    _virtual_columns,
 )
 
 _T = TypeVar('_T')
@@ -15030,6 +15033,163 @@ def test_an_identity_columns_translation() -> None:
     assert 'ora_identity_on_null' not in plain
 
 
+def test_a_virtual_columns_translation() -> None:
+    # Oracle's forms of a virtual column (#2680) -- typed or not, GENERATED
+    # ALWAYS or not, VIRTUAL or not, a constraint after it -- each found with
+    # its expression as written, and made a STORED generated column in place.
+    sql = (
+        'CREATE TABLE t (a NUMBER, b AS (a * 2), '
+        'u VARCHAR2(10) GENERATED ALWAYS AS (UPPER(s)) VIRTUAL, '
+        'c NUMBER AS (MOD(a, (3))) VIRTUAL NOT NULL, s VARCHAR2(10), '
+        'i NUMBER GENERATED ALWAYS AS IDENTITY, '
+        "d VARCHAR2(20) DEFAULT CAST('x' AS VARCHAR2(20)), "
+        'CONSTRAINT ck CHECK (a > 0))'
+    )
+    found = _virtual_columns(sql)
+    assert found is not None
+    (table, is_create, _spans, columns) = found
+    assert (table, is_create) == ('t', True)
+    assert [(c.name, c.declared, c.expression, c.rest) for c in columns] == [
+        ('b', '', 'a * 2', ''),
+        ('u', 'VARCHAR2(10)', 'UPPER(s)', ''),
+        ('c', 'NUMBER', 'MOD(a, (3))', ' NOT NULL'),
+    ]
+    assert _stored_column(columns[0], 'NUMBER') == (
+        ' b NUMBER GENERATED ALWAYS AS (a * 2) STORED'
+    )
+    assert _stored_column(columns[2], 'NUMBER') == (
+        ' c NUMBER GENERATED ALWAYS AS (MOD(a, (3))) STORED NOT NULL'
+    )
+    found = _virtual_columns(
+        'ALTER TABLE t ADD c VARCHAR2(40) GENERATED ALWAYS AS (TO_CHAR(a)) VIRTUAL'
+    )
+    assert found is not None
+    (_t, is_create, _s, added) = found
+    assert (is_create, [(c.name, c.declared) for c in added]) == (
+        False,
+        [('c', 'VARCHAR2(40)')],
+    )
+    # Nothing virtual: an identity column, a CREATE ... AS SELECT, a MODIFY.
+    assert (
+        _virtual_columns('CREATE TABLE t (i NUMBER GENERATED ALWAYS AS IDENTITY)')
+        is None
+    )
+    assert (
+        _virtual_columns('CREATE TABLE t AS SELECT CAST(1 AS NUMBER) n FROM dual')
+        is None
+    )
+    assert _virtual_columns('ALTER TABLE t MODIFY (b AS (a * 3))') is None
+
+
+def test_a_virtual_columns_derived_type() -> None:
+    # The Oracle type a virtual column with none declared is given, from the
+    # translated expression's PostgreSQL type (#2680).
+    assert [
+        _derived_oracle_type(formatted, name)
+        for formatted, name in (
+            ('numeric', 'numeric'),
+            ('numeric(10,2)', 'numeric'),
+            ('integer', 'int4'),
+            ('text', 'text'),
+            ('character varying(12)', 'varchar'),
+            ('ora_date', 'ora_date'),
+            ('timestamp(6) without time zone', 'timestamp'),
+            ('double precision', 'float8'),
+            ('bytea', 'bytea'),
+            ('ora_clob', 'ora_clob'),
+        )
+    ] == [
+        'NUMBER',
+        'NUMBER(10,2)',
+        'NUMBER',
+        'VARCHAR2(4000)',
+        'VARCHAR2(12)',
+        'DATE',
+        'TIMESTAMP(6)',
+        'BINARY_DOUBLE',
+        'RAW(2000)',
+        None,
+    ]
+
+
+def test_a_virtual_column_is_made_read_described_and_refused() -> None:
+    # A virtual column end to end (#2680), as 23ai answers the same statements
+    # (measured 2026-11-28): its value, a filter on it, the dictionary's row,
+    # Oracle's refusals of a write to it and of an impure expression, one an
+    # ALTER TABLE adds, and its record gone with its column. Typing the
+    # expressions leaves nothing behind.
+    from seerdb.server.backend import BackendError
+
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    table = 'vc2680'
+    try:
+        backend.execute(f'DROP TABLE IF EXISTS {table}')
+        backend.execute(
+            f'CREATE TABLE {table} (a NUMBER, b AS (a * 2), s VARCHAR2(10), '
+            'u VARCHAR2(10) GENERATED ALWAYS AS (UPPER(s)) VIRTUAL, d DATE, '
+            'y AS (EXTRACT(YEAR FROM d)), dd AS (d + 1), l AS (LENGTH(s)))'
+        )
+        assert backend.execute(
+            "SELECT count(*) FROM pg_class WHERE relname IN ('ora$vc_probe', "
+            "'ora$vc_types')"
+        ).rows == [(0,)]
+        backend.execute(
+            f"INSERT INTO {table} (a, s, d) VALUES (21, 'abc', DATE '2026-11-28')"
+        )
+        (row,) = backend.execute(f'SELECT * FROM {table}').rows
+        assert tuple(row) == (
+            21,
+            42,
+            'abc',
+            'ABC',
+            datetime.datetime(2026, 11, 28),
+            2026,
+            datetime.datetime(2026, 11, 29),
+            3,
+        )
+        assert backend.execute(f'SELECT a FROM {table} WHERE b = 42').rows == [(21,)]
+        described = backend.execute(
+            'SELECT column_name, data_type, data_length, data_precision, data_scale, '
+            'virtual_column, data_default FROM user_tab_cols '
+            f"WHERE table_name = '{table.upper()}' ORDER BY column_id"
+        ).rows
+        assert [tuple(r) for r in described] == [
+            ('A', 'NUMBER', 22, None, None, 'NO', None),
+            ('B', 'NUMBER', 22, None, None, 'YES', 'a * 2'),
+            ('S', 'VARCHAR2', 10, None, None, 'NO', None),
+            ('U', 'VARCHAR2', 10, None, None, 'YES', 'UPPER(s)'),
+            ('D', 'DATE', 7, None, None, 'NO', None),
+            ('Y', 'NUMBER', 22, None, None, 'YES', 'EXTRACT(YEAR FROM d)'),
+            ('DD', 'DATE', 7, None, None, 'YES', 'd + 1'),
+            ('L', 'NUMBER', 22, None, None, 'YES', 'LENGTH(s)'),
+        ]
+        for dml, code in (
+            (f'INSERT INTO {table} (a, b) VALUES (1, 2)', 54013),
+            (f'UPDATE {table} SET b = 1', 54017),
+        ):
+            with pytest.raises(BackendError) as refused:
+                backend.execute(dml)
+            assert refused.value.ora_code == code, dml
+        for expression in ("TO_CHAR(d, 'YYYY-MM')", 'SYSDATE'):
+            with pytest.raises(BackendError) as refused:
+                backend.execute(f'CREATE TABLE vc2680_x (d DATE, m AS ({expression}))')
+            assert refused.value.ora_code == 54002, expression
+        backend.execute(f'ALTER TABLE {table} ADD (c AS (a + 1))')
+        assert backend.execute(f'SELECT c FROM {table}').rows == [(22,)]
+        backend.execute(f'ALTER TABLE {table} DROP COLUMN b')
+        # u, y, dd, l and c: b's went with its column.
+        assert backend.execute(
+            'SELECT count(*) FROM sys.ora_virtual_columns v '
+            f"WHERE v.relid = to_regclass('{table}')"
+        ).rows == [(5,)]
+    finally:
+        backend.rollback()
+        backend.execute(f'DROP TABLE IF EXISTS {table}')
+        backend.execute('DROP TABLE IF EXISTS vc2680_x')
+        backend.commit()
+        backend.close()
+
+
 def test_utl_raw_functions() -> None:
     # UTL_RAW is orafce's utl_raw schema (4.17), so a schema-qualified Oracle call
     # round-trips RAW/bytea (#765).
@@ -17815,8 +17975,9 @@ def test_a_ddl_prunes_its_records_and_rereads_the_schema_once(
         prunes = [q for q in sent if 'WHERE NOT EXISTS' in q and 'DELETE' in q]
         assert len(prunes) == 1
         # Columns, annotations, collection elements, CHECK conditions (#2171),
-        # triggers' text (#2174) and column grants (#1946).
-        assert prunes[0].count('DELETE FROM sys.ora_') == 6
+        # virtual columns' expressions (#2680), triggers' text (#2174) and
+        # column grants (#1946).
+        assert prunes[0].count('DELETE FROM sys.ora_') == 7
         sent.clear()
         backend.execute('SELECT 1 FROM dual')
         # The object types' RAW attributes come with them (#1331).
