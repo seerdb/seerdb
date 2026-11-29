@@ -74,6 +74,7 @@ from seerdb.common.tns import (
     _STATE_KEY_EDITION,
     _THIN_OBJ_LOB_LOCATOR,
     AUTH_SERIAL_NUM,
+    FV2_CALL_END,
     LOBOPS_ERR_ALREADY_OPEN,
     LOBOPS_ERR_NOT_OPENED,
     OCI_NLS_KEYWORDS,
@@ -95,6 +96,7 @@ from seerdb.common.tns import (
     decode_bfile_locator,
     decode_client_piggyback,
     decode_marker_type,
+    decode_o3logon_call,
     decode_ub4,
     encode_batch_errors_status,
     encode_challenge,
@@ -113,6 +115,7 @@ from seerdb.common.tns import (
     encode_fetch_terminator_oci,
     encode_fv2_dty_reply,
     encode_fv2_error,
+    encode_fv2_version_reply,
     encode_implicit_results,
     encode_implicit_results_oci,
     encode_kod_named_reply,
@@ -134,6 +137,7 @@ from seerdb.common.tns import (
     encode_logoff_status_thin,
     encode_long_fetch_row_oci,
     encode_marker_body,
+    encode_o3logon_sesskey_reply,
     encode_out_bind_reexecute_thin,
     encode_out_bind_response_oci,
     encode_out_bind_response_thin,
@@ -193,6 +197,7 @@ from seerdb.common.tns import (
 from seerdb.common.tns_consts import (
     CCAP_LOB,
     CCAP_LOB_12C,
+    FIELD_VERSION_9_2,
     FIELD_VERSION_10_2,
     FIELD_VERSION_11_2,
     FIELD_VERSION_12_1,
@@ -248,9 +253,13 @@ from seerdb.common.tns_consts import (
     TNS_TYPE_VECTOR,
     TNS_VERSION_MIN_LARGE_SDU,
     TNS_VERSION_MIN_OOB_CHECK,
+    TTI_3LOGA,
+    TTI_3LOGON,
     TTI_ALL8,
     TTI_AUTH,
     TTI_COMMIT,
+    TTI_COMOFF,
+    TTI_COMON,
     TTI_DESCRIBE,
     TTI_EXEC,
     TTI_FETCH,
@@ -274,6 +283,7 @@ from seerdb.server.auth import (
     find_fast_auth_osesskey,
     is_token_auth,
     make_challenge,
+    make_o3logon_challenge,
     parse_auth_alter_session,
     parse_auth_alter_session_oci,
     parse_auth_app_context,
@@ -287,6 +297,7 @@ from seerdb.server.auth import (
     parse_osesskey,
     parse_osesskey_oci,
     parse_token_auth,
+    verify_o3logon_password,
     verify_password,
 )
 from seerdb.server.backend import (
@@ -530,6 +541,14 @@ def _apply_new_password(
     logger.info('password changed at login: %s', user)
 
 
+# The values --allowed-logon-version takes (#2770), as Oracle's
+# SQLNET.ALLOWED_LOGON_VERSION_SERVER names releases: 10 refuses a pre-10g
+# client's login, 8 serves it. 10 is the default.
+_PRE10G_LOGON_VERSION = 8
+DEFAULT_ALLOWED_LOGON_VERSION = 10
+ALLOWED_LOGON_VERSIONS = (_PRE10G_LOGON_VERSION, DEFAULT_ALLOWED_LOGON_VERSION)
+
+
 def handle_login(
     stream: PacketStream,
     backend: Backend,
@@ -540,8 +559,14 @@ def handle_login(
     min_field_version: int = FIELD_VERSION_10_2,
     tns_version: int | None = None,
     identity: 'ServerIdentity | None' = None,
+    allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
 ) -> tuple[str, bool, bytes | None, int | None, int]:
     """Run the server side of the handshake + O5LOGON.
+
+    ``allowed_logon_version`` is the oldest client release whose login the Mirror
+    takes, as Oracle's ``SQLNET.ALLOWED_LOGON_VERSION_SERVER`` (#2770): 10, the
+    default, refuses a pre-10g client's O3LOGON with ORA-28040; 8 serves it, and
+    the login returns a ``negotiated`` field version of 2.
 
     Returns ``(username, is_sqlplus, conn_key, negotiated, session_id)`` — the
     second flag says whether
@@ -668,8 +693,12 @@ def handle_login(
     # answers it: its DTY in full, then its first login call with ORA-28040
     # (#2770). Until then it was sent a modern DTY, then dropped at its login
     # call, and it reported only a protocol violation.
+    # At --allowed-logon-version 8 its O3LOGON is served instead.
     if not sqlplus and is_pre10g_thin_dty(after_pro):
-        _refuse_pre10g_login(stream)
+        if allowed_logon_version > _PRE10G_LOGON_VERSION:
+            _refuse_pre10g_login(stream)
+        user = _handle_o3logon_login(stream, backend, request.service_name)
+        return user, False, None, FIELD_VERSION_9_2, 0
     # What this Mirror presents stays in force for the fields a server writes
     # by its own release, whatever the client negotiated (#1145).
     _ENCODE_SERVER_FIELD_VERSION.set(field_version)
@@ -1073,6 +1102,7 @@ def _open_backend_session(
     auth_body: bytes,
     field_version: int,
     service_name: str | None = None,
+    pre10g: bool = False,
 ) -> None:
     """Let the backend open its session, now that the client's proof checked out.
 
@@ -1081,8 +1111,9 @@ def _open_backend_session(
     connects upstream here (the passthrough) otherwise serves every sqlplus
     statement from no connection at all (#1289). A refusal fails the login.
     """
+    # A pre-10g client's login carries no connect attributes (#2770).
     connect_attrs = (
-        {} if sqlplus else parse_auth_connect_attrs(auth_body, field_version)
+        {} if sqlplus or pre10g else parse_auth_connect_attrs(auth_body, field_version)
     )
     # The service the client connected to, from its CONNECT descriptor: what a
     # session's USERENV SERVICE_NAME names, which a backend can only learn here
@@ -1094,7 +1125,7 @@ def _open_backend_session(
     # client as it would answer it directly (#2430). A string, as every
     # connect attribute is.
     spoken = _SESSION_FEATURES.get().client_field_version
-    if spoken is not None:
+    if spoken is not None and not pre10g:
         connect_attrs.setdefault('field_version', str(spoken))
     open_session = getattr(backend, 'open_session', None)
     if open_session is None:
@@ -1114,6 +1145,7 @@ def _open_backend_session(
             message=err.ora_message,
             sqlplus=sqlplus,
             call_sequence=refused_call,
+            pre10g=pre10g,
         )
     except Exception as exc:  # noqa: BLE001
         _deny_login(
@@ -1121,6 +1153,7 @@ def _open_backend_session(
             f'upstream session failed: {exc}',
             sqlplus=sqlplus,
             call_sequence=refused_call,
+            pre10g=pre10g,
             **_login_failure_error(exc),
         )
 
@@ -1247,6 +1280,7 @@ def _deny_login(
     message: str | None = None,
     sqlplus: bool = False,
     call_sequence: int = 0,
+    pre10g: bool = False,
 ) -> NoReturn:
     # Reject a login the way Oracle does — an OER in place of the next auth
     # reply, which the client raises out of connect() — then drop the
@@ -1264,13 +1298,16 @@ def _deny_login(
         f'ORA-{ORA_INVALID_USERNAME_PASSWORD:05d}: '
         'invalid username/password; logon denied'
     )
-    if sqlplus:
+    if pre10g:
+        # JDBC thin 9.2 is refused after a break and a reset too, in the short
+        # status it reads: 11.2.0.2 answers its bad password so (#2770).
+        _break_and_reset(stream)
+        stream.write_packet(TNS_DATA, encode_fv2_error(ora_code, text))
+    elif sqlplus:
         # sqlplus reads a refusal in its own dialect, after the break / reset
         # marker exchange a live server opens it with. A thin OER is lost on it:
         # it saw only the connection close and reported ORA-03113 (#1290).
-        stream.write_packet(TNS_MARKER, encode_marker_body(TNS_MARKER_TYPE_BREAK))
-        stream.write_packet(TNS_MARKER, encode_marker_body(TNS_MARKER_TYPE_RESET))
-        _await_reset_marker(stream)
+        _break_and_reset(stream)
         stream.write_packet(
             TNS_DATA,
             encode_login_refusal_oci(ora_code, text, call_sequence=call_sequence),
@@ -1292,13 +1329,105 @@ def _refuse_pre10g_login(stream: PacketStream) -> NoReturn:
     # and ORA-28040 in the short status that client reads.
     stream.write_packet(TNS_DATA, encode_fv2_dty_reply())
     _expect_login_message(stream, 'O3LOGON')
-    stream.write_packet(TNS_MARKER, encode_marker_body(TNS_MARKER_TYPE_BREAK))
-    stream.write_packet(TNS_MARKER, encode_marker_body(TNS_MARKER_TYPE_RESET))
-    _await_reset_marker(stream)
+    _break_and_reset(stream)
     stream.write_packet(
         TNS_DATA, encode_fv2_error(ORA_NO_MATCHING_AUTH_PROTOCOL, _PRE10G_LOGIN_REFUSAL)
     )
     raise InterfaceError('refused a pre-10g login (O3LOGON) with ORA-28040')
+
+
+# The session strings of an O3LOGON call, by the name a backend knows each by.
+_O3LOGON_IDENTITY = ('program', 'machine', 'terminal', 'osuser')
+
+
+def _o3logon_call(stream: PacketStream, function: int, what: str) -> dict:
+    body = _expect_login_message(stream, what)
+    try:
+        call = decode_o3logon_call(body)
+    except (Truncated, ValueError) as exc:
+        raise InterfaceError(f'unreadable {what} call: {exc}') from None
+    if call['function'] != function:
+        raise InterfaceError(f'expected {what}, got function {call["function"]}')
+    return call
+
+
+def _handle_o3logon_login(
+    stream: PacketStream, backend: Backend, service_name: str | None
+) -> str:
+    """Log JDBC thin 9.2 in with O3LOGON, as 11.2.0.2 does (#2770); returns
+    the user. Its DTY is answered at field version 2, its TTI_3LOGA with a
+    session key, and its TTI_3LOGON, which carries the password, with a status.
+    A wrong password, an unknown name or a locked one is refused as 11.2.0.2
+    refuses them, after a break and a reset. As in the O5LOGON login, a name
+    that is no account's is challenged with a decoy secret and refused at the
+    same point as a wrong password."""
+    stream.write_packet(TNS_DATA, encode_fv2_dty_reply())
+    call = _o3logon_call(stream, TTI_3LOGA, 'O3LOGON session key')
+    user = bytes(call['user']).decode('utf-8')
+    # The identity the client declared, before the backend authenticates, as
+    # for O5LOGON (#826).
+    identity = {
+        name: bytes(call[name]).decode('utf-8', 'replace')
+        for name in _O3LOGON_IDENTITY
+        if call[name]
+    }
+    set_identity = getattr(backend, 'set_client_identity', None)
+    if identity and set_identity is not None:
+        try:
+            set_identity(identity)
+        except Exception as exc:  # noqa: BLE001 - never fail a login over this
+            logger.warning('backend refused the client identity: %s', exc)
+    if lockout.is_locked(user):
+        _deny_login(
+            stream,
+            f'locked: {user!r}',
+            ora_code=ORA_ACCOUNT_LOCKED,
+            message=f'ORA-{ORA_ACCOUNT_LOCKED:05d}: the account is locked\n',
+            pre10g=True,
+        )
+    secret = backend.authenticate(user)
+    known = secret is not None
+    if secret is None:
+        secret = _decoy_secret(user)
+    session, key = make_o3logon_challenge(user, secret)
+    stream.write_packet(TNS_DATA, encode_o3logon_sesskey_reply(key))
+    call = _o3logon_call(stream, TTI_3LOGON, 'O3LOGON password')
+    if not known or not verify_o3logon_password(
+        session, bytes(call['password']), secret
+    ):
+        time.sleep(lockout.failed(user))
+        _deny_login(
+            stream,
+            f'wrong password or no such user: {user!r}',
+            message=_PRE10G_BAD_PASSWORD,
+            pre10g=True,
+        )
+    lockout.succeeded(user)
+    # The backend's session opens as for a modern client, but with no
+    # connect-time attributes besides the service: JDBC thin 9.2's login
+    # carries none, and its field version is not the backend's business -- a
+    # passthrough speaks to its upstream at that server's own.
+    _open_backend_session(
+        stream, backend, False, b'', FIELD_VERSION_9_2, service_name, pre10g=True
+    )
+    stream.write_packet(TNS_DATA, encode_fv2_error(0, ''))
+    logger.info('login OK (O3LOGON): %s', user)
+    return user
+
+
+# 11.2.0.2's words for a refused JDBC thin 9.2 login (captured).
+_PRE10G_BAD_PASSWORD = (
+    f'ORA-{ORA_INVALID_USERNAME_PASSWORD:05d}: '
+    'invalid username/password; logon denied\n'
+)
+
+
+def _break_and_reset(stream: PacketStream) -> None:
+    # The marker exchange a server opens a refusal with: a break and a reset,
+    # then the client's own reset, before the refusal itself.
+    stream.write_packet(TNS_MARKER, encode_marker_body(TNS_MARKER_TYPE_BREAK))
+    stream.write_packet(TNS_MARKER, encode_marker_body(TNS_MARKER_TYPE_RESET))
+    _await_reset_marker(stream)
 
 
 def _await_reset_marker(stream: PacketStream) -> None:
@@ -1552,6 +1681,7 @@ def serve_session(
     field_version: int = FIELD_VERSION_11_2,
     min_field_version: int = FIELD_VERSION_10_2,
     tns_version: int | None = None,
+    allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
 ) -> str:
     """Log a client in, then answer its queries until it disconnects.
 
@@ -1569,7 +1699,15 @@ def serve_session(
     (and optionally ``tns_version``), that is what the Mirror advertises, and the
     ``field_version`` argument here is only the fallback for a backend with no
     opinion. Read off the raw backend before it is wrapped.
+
+    ``allowed_logon_version`` is :func:`handle_login`'s: at 8 a pre-10g client
+    is logged in, and served by a loop of its own (#2770).
     """
+    if allowed_logon_version not in ALLOWED_LOGON_VERSIONS:
+        raise ValueError(
+            f'allowed_logon_version must be one of {ALLOWED_LOGON_VERSIONS}, '
+            f'not {allowed_logon_version!r}'
+        )
     declared_field_version = getattr(backend, 'field_version', None)
     if declared_field_version is not None:
         field_version = declared_field_version
@@ -1594,9 +1732,12 @@ def serve_session(
         min_field_version=min_field_version,
         tns_version=tns_version,
         identity=identity,
+        allowed_logon_version=allowed_logon_version,
     )
     stream.settimeout(None)
     stream.allow_session_messages()
+    if not sqlplus and negotiated is not None and negotiated < FIELD_VERSION_10_2:
+        return _serve_pre10g_thin_session(stream, user)
     identity = _backend_identity(backend, identity)
     advertised = field_version
     # Serve the session at the version the client actually negotiated, not the
@@ -1639,6 +1780,49 @@ def serve_session(
             stats.close_session(session_id)
     finally:
         watch.close()
+
+
+def _serve_pre10g_thin_session(stream: PacketStream, user: str) -> str:
+    """JDBC thin 9.2's calls after its O3LOGON login (#2770), until its logoff
+    or EOF; returns the user.
+
+    The session presents 11.2.0.2, the newest release that serves the client,
+    whatever the backend runs on. The version call, autocommit on and off, and
+    the logoff are answered as 11.2.0.2 answers them; any other call is refused
+    with ORA-03115, and the session stays open. Its statements (TTI_ALL7) are
+    the next step.
+    """
+    identity = IDENTITY_11_2
+    while True:
+        received = stream.read_packet()
+        if received is None:
+            return user
+        packet_type, body = received
+        if packet_type != TNS_DATA:
+            # A marker the client sends unasked has nothing to answer.
+            continue
+        function = body[1] if body[:1] == bytes([TTI_FUN]) and len(body) > 1 else None
+        if function == TTI_VERSION:
+            stream.write_packet(
+                TNS_DATA, encode_fv2_version_reply(identity.banner, identity.version_no)
+            )
+        elif function in (TTI_COMON, TTI_COMOFF):
+            # Nothing is executed yet, so autocommit has nothing to change.
+            stream.write_packet(TNS_DATA, FV2_CALL_END)
+        elif function == TTI_LOGOFF:
+            stream.write_packet(TNS_DATA, FV2_CALL_END)
+            return user
+        else:
+            what = f'function {function:#04x}' if function is not None else 'message'
+            logger.info('pre-10g thin client: unhandled %s; refusing', what)
+            stream.write_packet(
+                TNS_DATA,
+                encode_fv2_error(
+                    ORA_UNSUPPORTED_NETWORK_DATATYPE,
+                    f'ORA-{ORA_UNSUPPORTED_NETWORK_DATATYPE:05d}: unsupported '
+                    f'network datatype or representation ({what})\n',
+                ),
+            )
 
 
 def _serve_thin_session(

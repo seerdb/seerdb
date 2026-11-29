@@ -337,6 +337,64 @@ def test_failed_login_attempts_default_to_oracles(tmp_path: Path) -> None:
         )
 
 
+def test_pre10g_logins_are_opt_in(tmp_path: Path) -> None:
+    # #2770: 10 by default, which refuses O3LOGON; 8 takes it, from the command
+    # line or the config file; any other value is refused at startup.
+    pg = ['postgres', 'dbname=mirror']
+    assert build(pg, env=_USERS).allowed_logon_version == 10
+    assert (
+        build(['--allowed-logon-version', '8', *pg], env=_USERS).allowed_logon_version
+        == 8
+    )
+    config = _ini(tmp_path, '[server]\nallowed_logon_version = 8\n')
+    assert build(['--config', config, *pg], env=_USERS).allowed_logon_version == 8
+    for value in ('9', '11', '12'):
+        with pytest.raises(SystemExit, match='allowed_logon_version must be 8 or 10'):
+            build(['--allowed-logon-version', value, *pg], env=_USERS)
+    bad = _ini(tmp_path, '[server]\nallowed_logon_version = old\n')
+    with pytest.raises(SystemExit, match='allowed_logon_version'):
+        build(['--config', bad, *pg], env=_USERS)
+
+
+@pytest.mark.parametrize(('given', 'warned'), [(10, False), (8, True)])
+def test_a_mirror_that_takes_pre10g_logins_says_so_at_startup(
+    given: int, warned: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    server = service.Server(
+        port=0,
+        backend_factory=lambda: cast(Backend, _Closable()),
+        allowed_logon_version=given,
+    )
+    server.close()
+    with caplog.at_level('WARNING', logger='seerdb.server'):
+        server.serve_forever()
+    assert (service.PRE10G_LOGON_WARNING in caplog.text) is warned
+
+
+def test_the_server_hands_its_logon_version_to_each_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_session(stream: object, backend: object, **kw: object) -> str:
+        seen.update(kw)
+        return 'SCOTT'
+
+    monkeypatch.setattr(service, 'serve_session', fake_session)
+    server = service.Server(
+        port=0,
+        backend_factory=lambda: cast(Backend, _Closable()),
+        allowed_logon_version=8,
+    )
+    try:
+        a, b = socket.socketpair()
+        b.close()
+        server._handle(a, ('127.0.0.1', 0))
+    finally:
+        server.close()
+    assert seen['allowed_logon_version'] == 8
+
+
 def test_the_ws_listener_is_off_by_default() -> None:
     launch = build(['postgres', 'dbname=mirror'], env=_USERS)
     assert launch.ws_port is None

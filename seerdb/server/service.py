@@ -21,9 +21,31 @@ from collections.abc import Callable
 from seerdb.common.tns_consts import FIELD_VERSION_11_2
 from seerdb.server.backend import Backend
 from seerdb.server.framing import PacketStream, listen_socket
-from seerdb.server.session import serve_session
+from seerdb.server.session import (
+    ALLOWED_LOGON_VERSIONS,
+    DEFAULT_ALLOWED_LOGON_VERSION,
+    serve_session,
+)
 
 logger = logging.getLogger('seerdb.server')
+
+# Logged as a Mirror that takes pre-10g logins starts (#2770).
+PRE10G_LOGON_WARNING = (
+    'allowed_logon_version 8: pre-10g clients may log in with O3LOGON, which '
+    'protects the password with DES under the old DES password hash; a captured '
+    'login can be cracked offline'
+)
+
+
+def check_allowed_logon_version(value: int) -> None:
+    """Raise ``ValueError`` unless ``value`` is one --allowed-logon-version
+    takes (#2770)."""
+    if value not in ALLOWED_LOGON_VERSIONS:
+        raise ValueError(
+            f'allowed_logon_version must be one of '
+            f'{", ".join(map(str, ALLOWED_LOGON_VERSIONS))}, not {value!r}'
+        )
+
 
 # Called once per client connection to open its backend session. The backend it
 # returns owns auth too (its ``authenticate``), so the Server holds no
@@ -41,6 +63,7 @@ def _serve_session_on(
     encryption: str,
     field_version: int,
     tns_version: int | None,
+    allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
 ) -> None:
     """Open a backend, run one framed TNS session on ``client``, and clean up.
 
@@ -56,6 +79,7 @@ def _serve_session_on(
             encryption=encryption,
             field_version=field_version,
             tns_version=tns_version,
+            allowed_logon_version=allowed_logon_version,
         )
         logger.info('%s:%s session ended (%s)', addr[0], addr[1], user)
     except Exception:
@@ -99,7 +123,12 @@ class Server:
         encryption: str = 'accepted',
         ssl_context: ssl.SSLContext | None = None,
         max_sessions: int | None = None,
+        allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
     ) -> None:
+        # The oldest client release whose login is taken (#2770): 10 refuses a
+        # pre-10g client's O3LOGON, 8 serves it.
+        check_allowed_logon_version(allowed_logon_version)
+        self._allowed_logon_version = allowed_logon_version
         self._backend_factory = backend_factory
         # How many connections are served at once (GHSA-5827-wqfh-x2v3); one
         # more is closed as it arrives. None serves any number, as before.
@@ -127,6 +156,8 @@ class Server:
     def serve_forever(self) -> None:
         """Accept and serve connections until :meth:`close` (or an interrupt)."""
         logger.warning(_PROVISIONAL_NOTICE)
+        if self._allowed_logon_version < DEFAULT_ALLOWED_LOGON_VERSION:
+            logger.warning(PRE10G_LOGON_WARNING)
         logger.info(
             'Mirror listening on %s:%d%s',
             self.host,
@@ -180,6 +211,7 @@ class Server:
             encryption=self._encryption,
             field_version=self._field_version,
             tns_version=self._tns_version,
+            allowed_logon_version=self._allowed_logon_version,
         )
 
     def close(self) -> None:
@@ -198,6 +230,7 @@ def serve(
     encryption: str = 'accepted',
     ssl_context: ssl.SSLContext | None = None,
     max_sessions: int | None = None,
+    allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
 ) -> None:
     """Run a Mirror server until interrupted — the one-call convenience."""
     server = Server(
@@ -209,6 +242,7 @@ def serve(
         encryption=encryption,
         ssl_context=ssl_context,
         max_sessions=max_sessions,
+        allowed_logon_version=allowed_logon_version,
     )
     try:
         server.serve_forever()
