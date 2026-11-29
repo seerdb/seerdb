@@ -1473,7 +1473,9 @@ Oracle on purpose, such as JSON with duplicate keys, it's listed under
 
 One limit applies to the Mirror itself, whatever the backend: **the clients it
 serves.** Those are thin clients from 10.2 on, and sqlplus / OCI from 10.2 on.
-Oracle 8i and 9i clients are not served.
+Oracle 8i and 9i clients are not served. A thin client from before 10g, such as
+JDBC thin 9.2, is refused with ORA-28040 (*No matching authentication
+protocol*), as 18c and later refuse it.
 
 ## Troubleshooting
 

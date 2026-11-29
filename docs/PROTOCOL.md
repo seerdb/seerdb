@@ -6572,6 +6572,22 @@ ORA code, and the trailing length-prefixed string is the message. The fv2 path
 checks the parse response for this and raises the real code + text rather than
 marching on into a desync.
 
+**What follows the head depends on the client** (#2770). 9.2.0.4 answers seerdb
+with the long rest (`_O7_STATUS_TAIL`): OS error, statement and call numbers,
+padding and iterations, then the `oerrdd`, the batch-error arrays and the batch
+messages, then the message. To JDBC thin 9.2 (ojdbc14, TTC 8.2) every server
+measured -- 9.2.0.4, 10.2.0.5, 11.2.0.2 and 18c -- sends the short rest
+(`_O7_STATUS_SHORT_TAIL`): the same five numbers, then the message, with no
+`oerrdd` and no arrays. 18c refuses ojdbc14's O3LOGON with this form after a
+break and a reset, ORA-28040 (`04 00 02 6d 88 … 2f 'ORA-28040: No matching
+authentication protocol\n'`).
+
+ojdbc14's DTY names **no field version**: its 21 compile capabilities leave
+`CCAP_FIELD_VERSION` 0, where every client from 10g on names its own. A server
+answers it with its own type table, not an echo of the client's: 11.2.0.2 sends
+248 entries for ojdbc14's 187, TTI_DTY and the table with nothing before it.
+9.2.0.4's and 18c's tables differ from it in a few entries.
+
 **ROWID** is requested in the define block as **VARCHAR(128)** (deftype `0x01`,
 not the native ROWID type 11) — exactly as JDBC does — so it returns as the
 familiar 18-char rowid string; the native ROWID return form desyncs the row
