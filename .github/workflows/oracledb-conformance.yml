@@ -70,7 +70,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: oracle/python-oracledb
-          ref: v26.1.0
+          ref: v26.2.0
           path: python-oracledb
 
       # The suite's dependencies come from the suite's own `test` extra rather
@@ -86,7 +86,7 @@ jobs:
       # open: 26.0.0 changed how a DateOffset converts, and six of the suite's
       # dataframe tests fail with it even directly against 23ai.
       - name: Install
-        run: pip install . "oracledb[test]==26.1.0" "pyarrow==25.0.0"
+        run: pip install . "oracledb[test]==26.2.0" "pyarrow==25.0.0"
 
       # Two things the suite's schema script expects that a -slim image does not
       # provide on its own.
