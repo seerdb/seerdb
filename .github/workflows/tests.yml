@@ -315,8 +315,8 @@ jobs:
     if: needs.changes.outputs.mirror == 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    # Even a failure to build the oldest or the next setup's image doesn't fail
-    # the run.
+    # Even a failure to build the oldest or the previous setup's image doesn't
+    # fail the run.
     continue-on-error: ${{ matrix.setup != 'newest' }}
     strategy:
       fail-fast: false
@@ -335,15 +335,15 @@ jobs:
               --build-arg PG_IMAGE=postgres:16.14-alpine3.24
               --build-arg PGVECTOR_VERSION=v0.8.0
               --build-arg PLPGSQL_CHECK_VERSION=v2.10.11
-          # The next PostgreSQL major, before CI's image moves to it: built
-          # from the same file with the newest extensions, and reported like
-          # the oldest setup, so it never fails the run. The stable 18 entries
-          # above stay the ones that gate.
+          # The previous PostgreSQL major, after CI's image moved on from it
+          # (#2739): built from the same file with the newest extensions, so
+          # what works on it stays known, and reported like the oldest setup,
+          # so it never fails the run. The newest (19) entries above gate.
           - presents: "23ai"
-            setup: next
-            label: PostgreSQL 19
+            setup: previous
+            label: PostgreSQL 18
             build_args: >-
-              --build-arg PG_IMAGE=postgres:19.0-alpine3.24
+              --build-arg PG_IMAGE=postgres:18.7-alpine3.24
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -389,7 +389,7 @@ jobs:
         run: |
           # A failing pytest must not hide behind `tee`'s status.
           set -o pipefail
-          # The oldest and the next setup's failures are reported, not raised
+          # The oldest and the previous setup's failures are reported, not raised
           # (#2668): each run keeps going, and the summary lists what failed.
           setup_failed=0
           report() {

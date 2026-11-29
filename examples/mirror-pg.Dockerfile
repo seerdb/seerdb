@@ -23,7 +23,7 @@
 # setup the Mirror supports is built from the same file (#2668):
 #   --build-arg PG_IMAGE=postgres:16.14-alpine3.24
 #   --build-arg PGVECTOR_VERSION=v0.8.0 --build-arg PLPGSQL_CHECK_VERSION=v2.10.11
-ARG PG_IMAGE=postgres:18.7-alpine3.24
+ARG PG_IMAGE=postgres:19.0-alpine3.24
 FROM ${PG_IMAGE}
 
 ARG ORAFCE_VERSION=VERSION_4_17_1

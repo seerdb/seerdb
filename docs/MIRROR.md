@@ -672,7 +672,7 @@ Both modes translate the same SQL and PL/SQL; only who may do what differs.
   fetches from a cursor parameter, and a crash in it restarts every session.
 
 The repository's [`examples/mirror-pg.Dockerfile`](../examples/mirror-pg.Dockerfile)
-builds PostgreSQL 18 with all three, as CI uses it.
+builds PostgreSQL 19 with all three, as CI uses it.
 
 ### By PostgreSQL version
 
@@ -1140,7 +1140,7 @@ WantedBy=multi-user.target
 a Python image, run `seerdb-mirror` as its command, and give it `--host 0.0.0.0`
 so the container's port is reachable. The database side has its own recipe:
 [`examples/mirror-pg.Dockerfile`](../examples/mirror-pg.Dockerfile) builds
-PostgreSQL 18 with the extensions the Mirror uses; 16 and later serve.
+PostgreSQL 19 with the extensions the Mirror uses; 16 and later serve.
 
 **The log** (`--log-level`):
 - **WARNING:** what an operator must see, such as the start-up notice and a
