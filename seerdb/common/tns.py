@@ -2887,6 +2887,19 @@ _O7_STATUS_TAIL: wire_schema.Schema = (
     ),
     ('when', 'code', (('chr', 'message'),)),
 )
+# ... or, to a client of TTC 8.2 such as JDBC thin 9.2 (ojdbc14), the short
+# rest: OS error, statement and call numbers, padding and the iterations, then
+# the message, with no oerrdd and no batch arrays (#2770). 9.2.0.4, 10.2.0.5,
+# 11.2.0.2 and 18c all answer ojdbc14 so, and 9.2.0.4 answers seerdb's client
+# with the long one above (captured).
+_O7_STATUS_SHORT_TAIL: wire_schema.Schema = (
+    ('n4', 'os_error'),
+    ('u8', 'statement'),
+    ('u8', 'call'),
+    ('n2', 'padding'),
+    ('n4', 'iterations'),
+    ('when', 'code', (('chr', 'message'),)),
+)
 _BATCH_MESSAGE_INDICATOR = 0x16
 # 9i's row header (#2284): flags, the number of columns requested, the
 # iteration, the iterations the fetch asked for (10), the buffer length, then
@@ -3204,6 +3217,14 @@ _O7_OAC_THIN = wire_schema.compile_encoder(_O7_OAC, _THIN)
 _O7_DESCRIBE_FROM_THIN = wire_schema.compile_decoder(_O7_DESCRIBE, _THIN)
 _O7_STATUS_HEAD_FROM_THIN = wire_schema.compile_decoder(_O7_STATUS_HEAD, _THIN)
 _O7_STATUS_TAIL_FROM_THIN = wire_schema.compile_decoder(_O7_STATUS_TAIL, _THIN)
+# The server's half, for a pre-10g client the Mirror answers (#2770).
+_O7_STATUS_HEAD_TO_THIN = wire_schema.compile_encoder(_O7_STATUS_HEAD, _THIN)
+_O7_STATUS_SHORT_TAIL_TO_THIN = wire_schema.compile_encoder(
+    _O7_STATUS_SHORT_TAIL, _THIN
+)
+_O7_STATUS_SHORT_TAIL_FROM_THIN = wire_schema.compile_decoder(
+    _O7_STATUS_SHORT_TAIL, _THIN
+)
 # The 10g+ OER (TTI_OER return-status token, decode_token_oer): 9i's short
 # status (`_O7_STATUS_HEAD`, `_O7_STATUS_TAIL`) with its two missing leading
 # fields -- the call status and the end-to-end sequence number -- and the
@@ -11852,6 +11873,61 @@ _DTY_8I_ENTRIES = [
 _DTY_8I = _DTY_8I_HEADER + encode_dty_table(_DTY_8I_ENTRIES)
 
 
+# The conversion table 11.2.0.2 answers a pre-10g thin client's DTY with
+# (#2770), JDBC thin 9.2's (ojdbc14): TTI_DTY then the table, with nothing
+# before it. It is the server's own table, not an echo of the client's: 248
+# entries, from the 187 ojdbc14 sends and the types 11.2 adds. 9.2.0.4's
+# differs in a handful of entries and 18c's in a few more (captured).
+_DTY_FV2_ENTRIES = [
+    (1, 1, 1), (2, 2, 10), (8, 8, 1), (12, 12, 10), (23, 23, 1), (24, 24, 1),
+    (25, 25, 1), (26, 26, 1), (27, 27, 1), (28, 28, 1), (29, 29, 1),
+    (30, 30, 1), (31, 31, 1), (32, 32, 1), (33, 33, 1), (10, 10, 1),
+    (11, 11, 1), (40, 40, 1), (41, 41, 1), (117, 117, 1), (120, 120, 1),
+    (34, 34, 1), (35, 35, 1), (36, 36, 1), (37, 37, 1), (38, 38, 1),
+    (42, 42, 1), (43, 43, 1), (44, 44, 1), (45, 45, 1), (46, 46, 1),
+    (47, 47, 1), (48, 48, 1), (49, 49, 1), (50, 50, 1), (51, 51, 1),
+    (52, 52, 1), (53, 53, 1), (54, 54, 1), (55, 55, 1), (56, 56, 1),
+    (57, 57, 1), (59, 59, 1), (60, 60, 1), (61, 61, 1), (62, 62, 1),
+    (63, 63, 1), (64, 64, 1), (65, 65, 1), (66, 66, 1), (67, 67, 1),
+    (71, 71, 1), (72, 72, 1), (73, 73, 1), (75, 75, 1), (77, 77, 1),
+    (78, 78, 1), (79, 79, 1), (80, 80, 1), (81, 81, 1), (82, 82, 1),
+    (83, 83, 1), (84, 84, 1), (85, 85, 1), (86, 86, 1), (87, 87, 1), (88,),
+    (89, 89, 1), (90, 90, 1), (92, 92, 1), (93, 93, 1), (98, 98, 1),
+    (99, 99, 1), (103, 103, 1), (107, 107, 1), (124, 124, 1), (125, 125, 1),
+    (126, 126, 1), (127, 127, 1), (128, 128, 1), (129, 129, 1), (130, 130, 1),
+    (131, 131, 1), (132, 132, 1), (133, 133, 1), (134, 134, 1), (135, 135, 1),
+    (137, 137, 1), (138, 138, 1), (139, 139, 1), (140, 140, 1), (141, 141, 1),
+    (142, 142, 1), (143, 143, 1), (144, 144, 1), (145, 145, 1), (148, 148, 1),
+    (149, 149, 1), (150, 150, 1), (151, 151, 1), (157, 157, 1), (158, 158, 1),
+    (159, 159, 1), (160, 160, 1), (161, 161, 1), (162, 162, 1), (163, 163, 1),
+    (164, 164, 1), (165, 165, 1), (166, 166, 1), (167, 167, 1), (168, 168, 1),
+    (169, 169, 1), (170, 170, 1), (171, 171, 1), (173, 173, 1), (174, 174, 1),
+    (175, 175, 1), (176, 176, 1), (177, 177, 1), (193,), (194,), (198,),
+    (199,), (200,), (201,), (202,), (203,), (204,), (205,), (206,), (207,),
+    (210,), (211,), (212,), (213,), (214,), (215,), (216,), (217,), (218,),
+    (219,), (220,), (221,), (222,), (223,), (224,), (225,), (226,), (227,),
+    (228,), (229,), (230,), (234,), (235,), (236,), (237,), (238,), (239,),
+    (240,), (242,), (243,), (244,), (245,), (246,), (253,), (254,), (3, 2, 10),
+    (4, 2, 10), (5, 1, 1), (6, 2, 10), (7, 2, 10), (9, 1, 1), (13,), (14,),
+    (15, 23, 1), (16,), (17,), (18,), (19,), (20,), (21,), (22,), (39, 120, 1),
+    (58,), (68, 2, 10), (69,), (70,), (74,), (76,), (91, 2, 10), (94, 1, 1),
+    (95, 23, 1), (96, 96, 1), (97, 96, 1), (100,), (101,), (102, 102, 1),
+    (104,), (105,), (106, 106, 1), (108, 109, 1), (109, 109, 1), (110, 111, 1),
+    (111, 111, 1), (112, 112, 1), (113, 113, 1), (114, 114, 1), (115, 115, 1),
+    (116, 102, 1), (118,), (119,), (121,), (122,), (123,), (136,),
+    (146, 146, 1), (147,), (152, 2, 10), (153, 2, 10), (154, 2, 10),
+    (155, 1, 1), (156, 12, 10), (172, 2, 10), (178,), (179,), (180, 180, 1),
+    (181, 181, 1), (182, 182, 1), (183, 183, 1), (184,), (185,), (186,),
+    (187,), (188,), (189,), (190,), (191,), (192,), (195,), (196,), (197,),
+    (208, 208, 1), (209,), (231, 231, 1), (232,), (233,), (241,),
+]  # fmt: skip
+
+
+def encode_fv2_dty_reply() -> bytes:
+    # The DTY reply to a pre-10g thin client (#2770), as 11.2.0.2 sends it.
+    return bytes([TTI_DTY]) + encode_dty_table(_DTY_FV2_ENTRIES)
+
+
 # --- Captured deadbeef / thick-OCI reply templates (opaque, staged here) ---
 # These byte blobs are the sqlplus / thick-OCI (deadbeef) codec's captured 11.2
 # reply templates (OER status envelopes, describe/outbind/version trailers, the
@@ -19438,6 +19514,21 @@ def decode_fv2_oer_error(Packet: bytes) -> tuple[int, str | None]:
     # the call status, and a status shorter still raises Truncated.
     (Code, _) = decode_ub4(decode_ub4(_o7_without_call_status(Packet)[1:])[1])
     return (Code, None)
+
+
+def encode_fv2_error(Code: int, Message: str) -> bytes:
+    # A pre-10g client's error status, as a server sends it to JDBC thin 9.2
+    # (#2770): the short status, every field 0 but the code and the message.
+    # 18c refuses ojdbc14's O3LOGON so, with ORA-28040 (captured).
+    Head = {
+        name: 0 for (kind, name, *_) in _O7_STATUS_HEAD if kind in ('n4', 'u8', 'n2')
+    }
+    Tail = {'os_error': 0, 'statement': 0, 'call': 0, 'padding': 0, 'iterations': 0}
+    return _O7_STATUS_HEAD_TO_THIN({**Head, 'code': Code}) + (
+        _O7_STATUS_SHORT_TAIL_TO_THIN(
+            {**Tail, 'code': Code, 'message': Message.encode('utf-8')}
+        )
+    )
 
 
 def decode_fv2_exec_response(Data: bytes, Columns: list) -> tuple[list, int]:

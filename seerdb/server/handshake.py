@@ -716,6 +716,15 @@ def client_field_version(dty_body: bytes) -> int | None:
     return version or None
 
 
+def is_pre10g_thin_dty(dty_body: bytes) -> bool:
+    """True for the DTY of a thin client from before 10g, such as JDBC thin 9.2
+    (ojdbc14, TTC 8.2): its compile capabilities can be read but name no field
+    version, where every client from 10g on names its own (#2770). Such a client
+    logs in with O3LOGON, which a server refuses unless it allows pre-10g
+    logins."""
+    return client_compile_cap(dty_body, CCAP_FIELD_VERSION) == 0
+
+
 def client_compile_cap(dty_body: bytes, index: int) -> int | None:
     """One slot of the compile capabilities a client sent in its DTY, or ``None``
     when the block cannot be read (see :func:`client_field_version`)."""

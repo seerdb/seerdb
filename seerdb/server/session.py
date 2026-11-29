@@ -111,6 +111,8 @@ from seerdb.common.tns import (
     encode_fetch_batch_oci,
     encode_fetch_response,
     encode_fetch_terminator_oci,
+    encode_fv2_dty_reply,
+    encode_fv2_error,
     encode_implicit_results,
     encode_implicit_results_oci,
     encode_kod_named_reply,
@@ -201,6 +203,7 @@ from seerdb.common.tns_consts import (
     ORA_INVALID_CURSOR,
     ORA_INVALID_LOB_LOCATOR,
     ORA_INVALID_USERNAME_PASSWORD,
+    ORA_NO_MATCHING_AUTH_PROTOCOL,
     ORA_NONEXISTENT_FILE,
     ORA_ORACLE_NOT_AVAILABLE,
     ORA_UNIQUE_CONSTRAINT_VIOLATED,
@@ -318,6 +321,7 @@ from seerdb.server.handshake import (
     encode_refuse,
     fast_auth_field_version,
     is_ano_negotiation,
+    is_pre10g_thin_dty,
     negotiated_tns_version,
     oci_field_version,
     opens_with_oci_ano,
@@ -659,6 +663,13 @@ def handle_login(
     # DTY rides inside its bundle and is read there. None for anything
     # unparseable; the caller then keeps its configured version, as before.
     negotiated = client_field_version(after_pro) or fast_auth_field_version(after_pro)
+    # A thin client from before 10g -- JDBC thin 9.2 -- names no field version
+    # and logs in with O3LOGON, which the Mirror does not take. Answered as 18c
+    # answers it: its DTY in full, then its first login call with ORA-28040
+    # (#2770). Until then it was sent a modern DTY, then dropped at its login
+    # call, and it reported only a protocol violation.
+    if not sqlplus and is_pre10g_thin_dty(after_pro):
+        _refuse_pre10g_login(stream)
     # What this Mirror presents stays in force for the fields a server writes
     # by its own release, whatever the client negotiated (#1145).
     _ENCODE_SERVER_FIELD_VERSION.set(field_version)
@@ -1267,6 +1278,27 @@ def _deny_login(
     else:
         stream.write_packet(TNS_DATA, encode_error(ora_code, text))
     raise InterfaceError(f'authentication rejected — {reason}')
+
+
+_PRE10G_LOGIN_REFUSAL = (
+    f'ORA-{ORA_NO_MATCHING_AUTH_PROTOCOL:05d}: No matching authentication protocol\n'
+)
+
+
+def _refuse_pre10g_login(stream: PacketStream) -> NoReturn:
+    # A pre-10g thin client's login refused, as 18c refuses JDBC thin 9.2's
+    # (captured, #2770): the DTY answered at field version 2, its first login
+    # call (O3LOGON's 0x52) read, then a break and a reset, the client's reset,
+    # and ORA-28040 in the short status that client reads.
+    stream.write_packet(TNS_DATA, encode_fv2_dty_reply())
+    _expect_login_message(stream, 'O3LOGON')
+    stream.write_packet(TNS_MARKER, encode_marker_body(TNS_MARKER_TYPE_BREAK))
+    stream.write_packet(TNS_MARKER, encode_marker_body(TNS_MARKER_TYPE_RESET))
+    _await_reset_marker(stream)
+    stream.write_packet(
+        TNS_DATA, encode_fv2_error(ORA_NO_MATCHING_AUTH_PROTOCOL, _PRE10G_LOGIN_REFUSAL)
+    )
+    raise InterfaceError('refused a pre-10g login (O3LOGON) with ORA-28040')
 
 
 def _await_reset_marker(stream: PacketStream) -> None:
