@@ -6960,6 +6960,54 @@ Autocommit on and off (`0x0d`) and the logoff (`03 09 00`) are each answered wit
 a bare `09`. ojdbc14 treats its NLS settings as optional: when the open is
 refused, it skips the rest, and `getConnection` returns.
 
+#### 19.8a ojdbc14's statements, the server's half (#2770)
+
+ojdbc14 runs every statement through `TTI_ALL7` on a cursor it opened. Read from
+its calls to 11.2.0.2 (captured 2026-11-29: DDL, DML, a 25-row query, NULLs, an
+empty result, commit, rollback, an error):
+
+| call | what it does | 11.2.0.2's reply |
+|---|---|---|
+| `03 02 <seq> 01 00`, open | a cursor | `08`, the cursor's id, `09` |
+| `TTI_ALL7`, options `0x8021` | parse and execute a statement | the RPA `08 01 02 <SCN> 00`, then the status |
+| `03 62 <seq> 07 <cursor> 00 00 01 02 01 01`, describe | a query's columns | `08`, the columns (`_O7_DESCRIBE`), then the status |
+| `TTI_ALL7`, options `0x8050`, with the define entries | fetch the rows the call asks for | the row header, the rows, then the end of the batch |
+| `03 14 <seq> <cursor>`, close | ends the query, keeps the parse | `09` |
+| `03 08 <seq> <cursor>`, free | frees the cursor | `09` |
+| `03 0e 00`, `03 0f 00` | commit, rollback | `09` |
+
+- **The option word's bits** are the execute options: parse `0x01`, execute
+  `0x20`, define `0x10`, fetch `0x40`, and `0x8000` on every statement that
+  isn't a PL/SQL block. A statement with binds sets `0x08` (`0x8029`), and a
+  block clears `0x8000` (`0x21`, `0x0429`).
+- **A query runs at its parse and execute;** the describe and the fetches
+  follow. A fetch asks again for the next batch with the same `0x8050` call,
+  the same define entries and the same count, 10 by default.
+- **A batch** is the row header (`06 02 <columns> 00 <asked> 00`, the 9i
+  `_O7_RXH`) and each row: `07`, then each cell, the value as the 10g+ row
+  carries it and an indicator, `00`, or `81 01` (-1) for a NULL with an empty
+  value. A full batch ends `08 01 02 00 00` and a status with code 0 and the
+  rows fetched so far. A batch shorter than asked, or none, ends with
+  ORA-01403 in the status, with the same count.
+- **The status** is the short one of §19.4, with:
+  - the rows a DML touched, or a fetch's count;
+  - the cursor;
+  - the command type (V$SQLCOMMAND: 3 for a query, 2 INSERT, 6 UPDATE, 7
+    DELETE, 1 CREATE TABLE, 12 DROP TABLE, 42 ALTER SESSION);
+  - the iterations, 1, but 0 for an `ALTER SESSION`;
+  - the rowid of the last row a DML touched, repeated in every status after it;
+  - a position: the offset of the statement's first object name, 0 for DDL;
+  - cursor options 2 on a cursor a statement failed on, from the error on.
+- **An error** comes after a break and a reset, the status naming its code
+  and its message.
+- **The describe** names a VARCHAR2 or CHAR column with flag `0x80`, its
+  charset and form; other types carry 0 there. It gives a DATE a length of 1.
+
+The Mirror answers each call as above (`decode_o7_all7`, `encode_o7_rows`,
+`encode_fv2_status`), and compared with 11.2.0.2's replies the bytes differ in
+three fields: the SCN, which is a counter of the Mirror's own; the position,
+which it leaves 0; and the rowid when its backend has none.
+
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 
 8i's query dialect is **neither** 9i's `TTI_ALL7` four-call sequence (§19.1–19.3)

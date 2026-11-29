@@ -21,6 +21,7 @@ import contextvars
 import datetime
 import functools
 import hmac
+import itertools
 import logging
 import re
 import time
@@ -70,6 +71,8 @@ from seerdb.common.tns import (
     _ENCODE_SERVER_FIELD_VERSION,
     _ENCODE_TXN_IN_PROGRESS,
     _LOB_EMIT_LOG,
+    _O7_CLOSE_FUNC,
+    _O7_FREE_FUNC,
     _SERVER_RUNTIME_CAPS,
     _STATE_KEY_EDITION,
     _THIN_OBJ_LOB_LOCATOR,
@@ -77,6 +80,7 @@ from seerdb.common.tns import (
     FV2_CALL_END,
     LOBOPS_ERR_ALREADY_OPEN,
     LOBOPS_ERR_NOT_OPENED,
+    O7_NOT_PLSQL,
     OCI_NLS_KEYWORDS,
     ArrayOutBind,
     BfileRef,
@@ -92,11 +96,15 @@ from seerdb.common.tns import (
     ScalarOutBind,
     TempLobRef,
     _carried,
+    _carried_cell,
+    _physical_rowid,
     ddl_command_type,
     decode_bfile_locator,
     decode_client_piggyback,
     decode_marker_type,
     decode_o3logon_call,
+    decode_o7_all7,
+    decode_o7_cursor_call,
     decode_ub4,
     encode_batch_errors_status,
     encode_challenge,
@@ -115,6 +123,7 @@ from seerdb.common.tns import (
     encode_fetch_terminator_oci,
     encode_fv2_dty_reply,
     encode_fv2_error,
+    encode_fv2_status,
     encode_fv2_version_reply,
     encode_implicit_results,
     encode_implicit_results_oci,
@@ -138,6 +147,11 @@ from seerdb.common.tns import (
     encode_long_fetch_row_oci,
     encode_marker_body,
     encode_o3logon_sesskey_reply,
+    encode_o7_cell,
+    encode_o7_describe_reply,
+    encode_o7_exec_rpa,
+    encode_o7_opened,
+    encode_o7_rows,
     encode_out_bind_reexecute_thin,
     encode_out_bind_response_oci,
     encode_out_bind_response_thin,
@@ -157,6 +171,7 @@ from seerdb.common.tns import (
     encode_status_with_rowcounts,
     encode_sync_piggyback,
     encode_token_result,
+    encode_value,
     encode_version_banner_oci,
     encode_version_reply,
     fetch_cursor_oci,
@@ -208,6 +223,7 @@ from seerdb.common.tns_consts import (
     ORA_INVALID_CURSOR,
     ORA_INVALID_LOB_LOCATOR,
     ORA_INVALID_USERNAME_PASSWORD,
+    ORA_NO_DATA_FOUND,
     ORA_NO_MATCHING_AUTH_PROTOCOL,
     ORA_NONEXISTENT_FILE,
     ORA_ORACLE_NOT_AVAILABLE,
@@ -220,6 +236,9 @@ from seerdb.common.tns_consts import (
     TNS_CONNECT,
     TNS_DATA,
     TNS_DATA_FLAGS_END_OF_REQUEST,
+    TNS_EXEC_OPTION_EXECUTE,
+    TNS_EXEC_OPTION_FETCH,
+    TNS_EXEC_OPTION_PARSE,
     TNS_FUNC_ALTER_SESSION,
     TNS_FUNC_APP_CONTEXT,
     TNS_FUNC_PIPELINE_BEGIN,
@@ -247,7 +266,10 @@ from seerdb.common.tns_consts import (
     TNS_TYPE_JSON,
     TNS_TYPE_LONG,
     TNS_TYPE_LONGRAW,
+    TNS_TYPE_NUMBER,
+    TNS_TYPE_RAW,
     TNS_TYPE_REFCURSOR,
+    TNS_TYPE_TIMESTAMP,
     TNS_TYPE_TIMESTAMPLTZ,
     TNS_TYPE_VARCHAR,
     TNS_TYPE_VECTOR,
@@ -255,12 +277,14 @@ from seerdb.common.tns_consts import (
     TNS_VERSION_MIN_OOB_CHECK,
     TTI_3LOGA,
     TTI_3LOGON,
+    TTI_ALL7,
     TTI_ALL8,
     TTI_AUTH,
     TTI_COMMIT,
     TTI_COMOFF,
     TTI_COMON,
     TTI_DESCRIBE,
+    TTI_DNY,
     TTI_EXEC,
     TTI_FETCH,
     TTI_FUN,
@@ -269,6 +293,7 @@ from seerdb.common.tns_consts import (
     TTI_LOGOFF,
     TTI_MSG_TYPE_PIGGYBACK,
     TTI_OCCA,
+    TTI_OPEN,
     TTI_PING,
     TTI_ROLLBACK,
     TTI_VERSION,
@@ -1737,7 +1762,7 @@ def serve_session(
     stream.settimeout(None)
     stream.allow_session_messages()
     if not sqlplus and negotiated is not None and negotiated < FIELD_VERSION_10_2:
-        return _serve_pre10g_thin_session(stream, user)
+        return _serve_pre10g_thin_session(stream, backend, user)
     identity = _backend_identity(backend, identity)
     advertised = field_version
     # Serve the session at the version the client actually negotiated, not the
@@ -1782,47 +1807,342 @@ def serve_session(
         watch.close()
 
 
-def _serve_pre10g_thin_session(stream: PacketStream, user: str) -> str:
+def _serve_pre10g_thin_session(
+    stream: PacketStream, backend: Backend, user: str
+) -> str:
     """JDBC thin 9.2's calls after its O3LOGON login (#2770), until its logoff
     or EOF; returns the user.
 
     The session presents 11.2.0.2, the newest release that serves the client,
-    whatever the backend runs on. The version call, autocommit on and off, and
-    the logoff are answered as 11.2.0.2 answers them; any other call is refused
-    with ORA-03115, and the session stays open. Its statements (TTI_ALL7) are
-    the next step.
+    whatever the backend runs on, and answers as 11.2.0.2 answers ojdbc14
+    (captured): the version call; autocommit on and off, commit and rollback;
+    cursors opened, closed and freed; and through TTI_ALL7, SQL statements
+    without binds -- DDL, DML and queries, whose rows go in the batches each
+    fetch asks for. A query's columns must be of a type served yet: NUMBER,
+    VARCHAR2, CHAR, DATE, TIMESTAMP or RAW. Binds, PL/SQL blocks, other column
+    types and other calls are refused with ORA-03115, and the session stays
+    open.
     """
-    identity = IDENTITY_11_2
-    while True:
-        received = stream.read_packet()
-        if received is None:
-            return user
-        packet_type, body = received
-        if packet_type != TNS_DATA:
-            # A marker the client sends unasked has nothing to answer.
-            continue
-        function = body[1] if body[:1] == bytes([TTI_FUN]) and len(body) > 1 else None
-        if function == TTI_VERSION:
-            stream.write_packet(
-                TNS_DATA, encode_fv2_version_reply(identity.banner, identity.version_no)
+    return _Pre10gThinSession(stream, backend).serve(user)
+
+
+# The column types a pre-10g thin session's rows carry, each checked byte for
+# byte against 11.2.0.2's rows to ojdbc14 (#2770); a query with another is
+# refused.
+_PRE10G_SERVED_TYPES = frozenset(
+    {
+        TNS_TYPE_NUMBER,
+        TNS_TYPE_VARCHAR,
+        TNS_TYPE_CHAR,
+        TNS_TYPE_DATE,
+        TNS_TYPE_TIMESTAMP,
+        TNS_TYPE_RAW,
+    }
+)
+# The longest TTI_ALL7 call a pre-10g thin session reads, as a modern session's
+# messages are bounded (GHSA-5827-wqfh-x2v3).
+_PRE10G_CALL_LIMIT = 1 << 20
+_Ran = TypeVar('_Ran')
+# V$SQLCOMMAND's SELECT, which ddl_command_type doesn't give a WITH query.
+_SQL_TYPE_SELECT = 3
+# 11.2.0.2 counts no iteration for an ALTER SESSION, and one for the rest.
+_SQL_TYPE_ALTER_SESSION = 42
+
+
+class _Pre10gCursor:
+    """A cursor TTI_OOPEN gave a pre-10g thin client: its statement, and a
+    query's columns and the rows not fetched yet."""
+
+    def __init__(self) -> None:
+        self.sql = ''
+        self.sql_type = 0
+        self.columns: list[ColumnMeta] = []
+        self.rows: list[tuple] = []
+        self.fetched = 0
+        # A DML's row count, which its status reports.
+        self.rows_affected = 0
+        # 11.2.0.2 sets the status's cursor options to 2 on a cursor a statement
+        # failed on, from that error on, until the cursor is freed (captured,
+        # twice); what the value means isn't known.
+        self.options = 0
+
+    def parse(self, sql: str) -> None:
+        self.sql = sql
+        self.sql_type = (
+            _SQL_TYPE_SELECT if is_query(sql) else ddl_command_type(sql) or 0
+        )
+        self.close()
+
+    def close(self) -> None:
+        self.columns, self.rows, self.fetched, self.rows_affected = [], [], 0, 0
+
+
+class _Pre10gRefusal(Exception):
+    """A pre-10g thin client's call refused: the ORA code and its message."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _Pre10gThinSession:
+    """The state of one pre-10g thin session (#2770): its cursors, autocommit,
+    the SCN its executes report, and the rowid of the last row a DML touched,
+    which 11.2.0.2 repeats in every status after it."""
+
+    def __init__(self, stream: PacketStream, backend: Backend) -> None:
+        self.stream = stream
+        self.backend = backend
+        self.cursors: dict[int, _Pre10gCursor] = {}
+        # The cursor the call being answered names, for its error's status.
+        self.current = 0
+        self.autocommit = False
+        self.scn = 0
+        self.rowid: dict[str, int] = {}
+
+    def serve(self, user: str) -> str:
+        # Its replies are framed at the client's field version, 2.
+        _DECODE_FIELD_VERSION.set(FIELD_VERSION_9_2)
+        _ENCODE_FIELD_VERSION.set(FIELD_VERSION_9_2)
+        while True:
+            received = self.stream.read_packet()
+            if received is None:
+                return user
+            packet_type, body = received
+            if packet_type != TNS_DATA:
+                # A marker the client sends unasked has nothing to answer.
+                continue
+            function = (
+                body[1] if body[:1] == bytes([TTI_FUN]) and len(body) > 1 else None
             )
+            if function == TTI_LOGOFF:
+                self.stream.write_packet(TNS_DATA, FV2_CALL_END)
+                return user
+            self.current = 0
+            try:
+                self.answer(function, body)
+            except _Pre10gRefusal as refusal:
+                # A statement's error comes after a break and a reset, as
+                # 11.2.0.2 sends ojdbc14 one (captured), naming its cursor.
+                _break_and_reset(self.stream)
+                state = self.cursors.get(self.current)
+                if state is not None:
+                    state.options = 2
+                self.stream.write_packet(
+                    TNS_DATA,
+                    encode_fv2_status(
+                        refusal.message,
+                        code=refusal.code,
+                        cursor=self.current,
+                        sql_type=state.sql_type if state else 0,
+                        cursor_options=state.options if state else 0,
+                        iterations=1,
+                        **self.rowid,
+                    ),
+                )
+
+    def answer(self, function: int | None, body: bytes) -> None:
+        write = functools.partial(self.stream.write_packet, TNS_DATA)
+        if function == TTI_VERSION:
+            identity = IDENTITY_11_2
+            write(encode_fv2_version_reply(identity.banner, identity.version_no))
         elif function in (TTI_COMON, TTI_COMOFF):
-            # Nothing is executed yet, so autocommit has nothing to change.
-            stream.write_packet(TNS_DATA, FV2_CALL_END)
-        elif function == TTI_LOGOFF:
-            stream.write_packet(TNS_DATA, FV2_CALL_END)
-            return user
+            self.autocommit = function == TTI_COMON
+            write(FV2_CALL_END)
+        elif function in (TTI_COMMIT, TTI_ROLLBACK):
+            self.run(
+                self.backend.commit if function == TTI_COMMIT else self.backend.rollback
+            )
+            write(FV2_CALL_END)
+        elif function == TTI_OPEN:
+            cursor = next(i for i in itertools.count(1) if i not in self.cursors)
+            self.cursors[cursor] = _Pre10gCursor()
+            write(encode_o7_opened(cursor))
+        elif function in (_O7_CLOSE_FUNC, _O7_FREE_FUNC):
+            cursor = decode_o7_cursor_call(body)
+            if function == _O7_FREE_FUNC:
+                self.cursors.pop(cursor, None)
+            elif cursor in self.cursors:
+                self.cursors[cursor].close()
+            write(FV2_CALL_END)
+        elif function == TTI_DNY:
+            cursor = decode_o7_cursor_call(body)
+            state = self.cursor(cursor)
+            write(
+                encode_o7_describe_reply(state.columns)
+                + self.status(cursor, state, rows=0)
+            )
+        elif function == TTI_ALL7:
+            self.all7(body)
         else:
             what = f'function {function:#04x}' if function is not None else 'message'
             logger.info('pre-10g thin client: unhandled %s; refusing', what)
-            stream.write_packet(
+            write(_pre10g_unsupported(what))
+
+    def all7(self, body: bytes) -> None:
+        call = self.whole_call(body)
+        options, cursor = call['options'], call['cursor']
+        state = self.cursor(cursor)
+        if call['bind_count']:
+            raise _pre10g_refusal('bind variables')
+        if not options & O7_NOT_PLSQL:
+            raise _pre10g_refusal('PL/SQL blocks')
+        if options & TNS_EXEC_OPTION_PARSE:
+            state.parse(call['sql'])
+        if options & TNS_EXEC_OPTION_EXECUTE:
+            self.execute(state)
+            self.scn += 1
+            self.stream.write_packet(
                 TNS_DATA,
-                encode_fv2_error(
-                    ORA_UNSUPPORTED_NETWORK_DATATYPE,
-                    f'ORA-{ORA_UNSUPPORTED_NETWORK_DATATYPE:05d}: unsupported '
-                    f'network datatype or representation ({what})\n',
-                ),
+                encode_o7_exec_rpa(self.scn)
+                + self.status(cursor, state, rows=0 if state.columns else None),
             )
+        elif options & TNS_EXEC_OPTION_FETCH:
+            self.fetch(cursor, state, call['rows'] or 1)
+        else:
+            raise _pre10g_refusal(f'TTI_ALL7 options {options:#06x}')
+
+    def whole_call(self, body: bytes) -> dict:
+        # A TTI_ALL7 call, read on into the packets after this one while it is
+        # cut short: a long statement spans several at the SDU.
+        while True:
+            try:
+                return decode_o7_all7(body)
+            except Truncated:
+                if len(body) > _PRE10G_CALL_LIMIT:
+                    raise _pre10g_refusal('a call too long') from None
+                received = self.stream.read_packet()
+                if received is None or received[0] != TNS_DATA:
+                    raise InterfaceError('the client ended a call part-way') from None
+                body += received[1]
+            except ValueError as exc:
+                raise _pre10g_refusal(f'unreadable call: {exc}') from None
+
+    def execute(self, state: _Pre10gCursor) -> None:
+        if not state.sql:
+            raise _Pre10gRefusal(
+                ORA_INVALID_CURSOR, f'ORA-{ORA_INVALID_CURSOR:05d}: invalid cursor\n'
+            )
+        result = self.run(lambda: self.backend.execute(state.sql))
+        state.close()
+        if result.columns:
+            unserved = [
+                c.data_type
+                for c in result.columns
+                if c.data_type not in _PRE10G_SERVED_TYPES
+            ]
+            if unserved:
+                raise _pre10g_refusal(f'column type {unserved[0]}')
+            state.columns, state.rows = list(result.columns), list(result.rows)
+            return
+        state.rows_affected = result.rowcount
+        if result.last_rowid is not None:
+            fields = ('rowid_object', 'rowid_file', 'rowid_block', 'rowid_slot')
+            self.rowid = dict(zip(fields, _physical_rowid(result.last_rowid)))
+        if self.autocommit:
+            self.run(self.backend.commit)
+
+    def fetch(self, cursor: int, state: _Pre10gCursor, asked: int) -> None:
+        batch = state.rows[state.fetched : state.fetched + asked]
+        state.fetched += len(batch)
+        reply = b''
+        if batch:
+            reply = encode_o7_rows(
+                [
+                    [
+                        _pre10g_cell(value, column)
+                        for value, column in zip(row, state.columns)
+                    ]
+                    for row in batch
+                ],
+                len(state.columns),
+                asked,
+            )
+        if len(batch) == asked:
+            # A full batch: more may follow, as 11.2.0.2 answers it.
+            reply += encode_o7_exec_rpa(0) + self.status(
+                cursor, state, rows=state.fetched
+            )
+        else:
+            reply += self.status(
+                cursor,
+                state,
+                rows=state.fetched,
+                code=ORA_NO_DATA_FOUND,
+                message=f'ORA-{ORA_NO_DATA_FOUND:05d}: no data found\n',
+            )
+        self.stream.write_packet(TNS_DATA, reply)
+
+    def status(
+        self,
+        cursor: int,
+        state: _Pre10gCursor,
+        *,
+        rows: int | None,
+        code: int = 0,
+        message: str = '',
+    ) -> bytes:
+        # A call's status on `cursor`: its rows -- None for a DML's count --,
+        # the command type, and the last DML's rowid.
+        iterations = 0 if state.sql_type == _SQL_TYPE_ALTER_SESSION else 1
+        return encode_fv2_status(
+            message,
+            code=code,
+            rows=state.rows_affected if rows is None else rows,
+            cursor=cursor,
+            sql_type=state.sql_type,
+            cursor_options=state.options,
+            iterations=iterations,
+            **self.rowid,
+        )
+
+    def cursor(self, cursor: int) -> _Pre10gCursor:
+        self.current = cursor
+        state = self.cursors.get(cursor)
+        if state is None:
+            raise _Pre10gRefusal(
+                ORA_INVALID_CURSOR, f'ORA-{ORA_INVALID_CURSOR:05d}: invalid cursor\n'
+            )
+        return state
+
+    def run(self, call: Callable[[], _Ran]) -> _Ran:
+        # A backend call, its failure the client's error.
+        try:
+            return call()
+        except BackendError as err:
+            raise _Pre10gRefusal(err.ora_code, err.ora_message + '\n') from None
+        except Exception as exc:  # noqa: BLE001 - an error, never a dropped session
+            logger.exception('pre-10g thin client: backend call failed')
+            raise _Pre10gRefusal(
+                ORA_INTERNAL_ERROR,
+                f'ORA-{ORA_INTERNAL_ERROR:05d}: internal error code, arguments: '
+                f'[mirror], [{type(exc).__name__}]\n',
+            ) from None
+
+
+def _pre10g_cell(value: object, column: ColumnMeta) -> bytes:
+    value, column = _carried_cell(value, column)
+    if value is None:
+        return encode_o7_cell(None)
+    return encode_o7_cell(encode_value(value, column.data_type))
+
+
+def _pre10g_unsupported(what: str) -> bytes:
+    return encode_fv2_error(
+        ORA_UNSUPPORTED_NETWORK_DATATYPE,
+        f'ORA-{ORA_UNSUPPORTED_NETWORK_DATATYPE:05d}: unsupported '
+        f'network datatype or representation ({what})\n',
+    )
+
+
+def _pre10g_refusal(what: str) -> _Pre10gRefusal:
+    # What a pre-10g thin session does not serve yet, refused as ORA-03115.
+    return _Pre10gRefusal(
+        ORA_UNSUPPORTED_NETWORK_DATATYPE,
+        f'ORA-{ORA_UNSUPPORTED_NETWORK_DATATYPE:05d}: unsupported network '
+        f'datatype or representation ({what})\n',
+    )
 
 
 def _serve_thin_session(

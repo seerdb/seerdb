@@ -16342,11 +16342,8 @@ def encode_o7_describe(Seq: int, Cursor: int = 1) -> bytes:
     # Call 2: fixed describe-columns request; response is the metadata RPA.
     # `Cursor` is the server cursor's id, a ub4: the one OOPEN gave (1), or a
     # REF CURSOR a block returned, which ojdbc14 describes the same way (#2246).
-    return (
-        bytes([TTI_FUN, TTI_DNY, Seq, 0x07])  # describe columns (RPA: metadata)
-        + encode_sb4(Cursor)
-        + bytes([0, 0, 0x01, 0x02, 0x01, 0x01])
-    )
+    # The schema (`_O7_DESCRIBE_CALL`) is the one the Mirror reads it by (#2770).
+    return _O7_DESCRIBE_CALL_TO_THIN({'seq': Seq, 'what': 0x07, 'cursor': Cursor})
 
 
 def _o7_define_entry(Col: dict) -> bytes:
@@ -19520,14 +19517,30 @@ def encode_fv2_error(Code: int, Message: str) -> bytes:
     # A pre-10g client's error status, as a server sends it to JDBC thin 9.2
     # (#2770): the short status, every field 0 but the code and the message.
     # 18c refuses ojdbc14's O3LOGON so, with ORA-28040 (captured).
-    Head = {
-        name: 0 for (kind, name, *_) in _O7_STATUS_HEAD if kind in ('n4', 'u8', 'n2')
-    }
-    Tail = {'os_error': 0, 'statement': 0, 'call': 0, 'padding': 0, 'iterations': 0}
-    return _O7_STATUS_HEAD_TO_THIN({**Head, 'code': Code}) + (
-        _O7_STATUS_SHORT_TAIL_TO_THIN(
-            {**Tail, 'code': Code, 'message': Message.encode('utf-8')}
-        )
+    return encode_fv2_status(code=Code, message=Message)
+
+
+# The fields of the short status (`_O7_STATUS_HEAD`, `_O7_STATUS_SHORT_TAIL`)
+# a caller may set; every other is 0.
+_FV2_STATUS_FIELDS = frozenset(
+    [name for (kind, name, *_) in _O7_STATUS_HEAD if kind in ('n4', 'u8', 'n2')]
+    + ['os_error', 'statement', 'call', 'padding', 'iterations']
+)
+
+
+def encode_fv2_status(message: str = '', **fields: int) -> bytes:
+    """The short status a server sends JDBC thin 9.2 (#2770), every field 0 but
+    those given: ``code`` and its ``message``, and for a call on a cursor the
+    ``rows`` it processed, the ``cursor``, the command type (``sql_type``),
+    the ``iterations`` and the rowid of the last row a DML touched
+    (``rowid_object`` to ``rowid_slot``). A message goes only with a code."""
+    unknown = set(fields) - _FV2_STATUS_FIELDS
+    if unknown:
+        raise ValueError(f'not a status field: {", ".join(sorted(unknown))}')
+    values = dict.fromkeys(_FV2_STATUS_FIELDS, 0)
+    values.update(fields)
+    return _O7_STATUS_HEAD_TO_THIN(values) + _O7_STATUS_SHORT_TAIL_TO_THIN(
+        {**values, 'message': message.encode('utf-8')}
     )
 
 
@@ -19631,6 +19644,189 @@ def encode_fv2_version_reply(Banner: bytes, VersionNo: int) -> bytes:
     return _FV2_VERSION_REPLY_TO_THIN(
         {'banner_length': len(Banner), 'banner': Banner, 'version_no': VersionNo}
     )
+
+
+# --- JDBC thin 9.2's statements, the server's half (#2770) ------------------
+# What ojdbc14 sends and 11.2.0.2 answers, captured 2026-11-29 (PROTOCOL.md
+# §19.8a): every statement goes through TTI_ALL7 on a cursor TTI_OOPEN gave,
+# a query then through the describe (TTI_DNY) and fetches of the rows the call
+# asks for. The calls are the ones seerdb's client sends 9.2 (`_O7_ALL7`,
+# `_O7_CURSOR_CALL`), read here; the replies are the schemas its client reads
+# (`_O7_DESCRIBE`, `_O7_RXH`, `_O7_CELL`, the short status), written.
+
+# An ALL7 option word's bit for a statement that is not a PL/SQL block: ojdbc14
+# sets it on every SQL statement (0x8021, 0x8050) and clears it for a block.
+O7_NOT_PLSQL = 0x8000
+_O7_ALL7_SQL = _O7_ALL7.index(('raw', 'sql'))
+_O7_ALL7_HEAD_FROM_THIN = wire_schema.compile_decoder(_O7_ALL7[:_O7_ALL7_SQL], _THIN)
+_O7_ALL7_TAIL_FROM_THIN = wire_schema.compile_decoder(
+    _O7_ALL7[_O7_ALL7_SQL + 1 :], _THIN
+)
+_O7_OAC_FROM_THIN = wire_schema.compile_decoder(_O7_OAC, _THIN)
+
+
+def _utf8_characters(Data: bytes, Count: int) -> tuple[bytes, bytes]:
+    # The first Count characters of UTF-8 Data, and the bytes after them: an
+    # ALL7's SQL length counts characters (#2275).
+    End = 0
+    for _ in range(Count):
+        if End >= len(Data):
+            raise Truncated(f'SQL: {Count} characters, the call ends first')
+        Lead = Data[End]
+        End += 1 if Lead < 0xC0 else 2 if Lead < 0xE0 else 3 if Lead < 0xF0 else 4
+    if End > len(Data):
+        raise Truncated(f'SQL: {Count} characters, the call ends first')
+    return (Data[:End], Data[End:])
+
+
+def decode_o7_all7(Body: bytes) -> dict[str, Any]:
+    """A TTI_ALL7 call's fields (``_O7_ALL7``): its option word, cursor, SQL
+    (``''`` for none), the rows it asks for, its define entries (``defines``,
+    ``_O7_OAC`` each) and, in ``binds``, the bytes of its binds, which the
+    Mirror does not read yet. Raises :class:`Truncated` on a call cut short."""
+    (Call, Rest) = _O7_ALL7_HEAD_FROM_THIN(Body)
+    Sql = b''
+    if Call['sql_present']:
+        (Sql, Rest) = _utf8_characters(Rest, Call['sql_length'])
+    (Tail, Rest) = _O7_ALL7_TAIL_FROM_THIN(Rest)
+    Defines = []
+    if not Call['bind_count']:
+        for _ in range(Call['define_count']):
+            (Define, Rest) = _O7_OAC_FROM_THIN(Rest)
+            Defines.append(Define)
+    return {
+        **Call,
+        **Tail,
+        'sql': bytes(Sql).decode('utf-8'),
+        'defines': Defines,
+        'binds': bytes(Rest) if Call['bind_count'] else b'',
+    }
+
+
+# The describe call (TTI_DNY) on a cursor, as ojdbc14 sends it and seerdb's
+# client does (`encode_o7_describe`): what to describe (7, the columns), the
+# cursor, then six bytes the same in every call captured.
+_O7_DESCRIBE_CALL: wire_schema.Schema = (
+    ('const', bytes([TTI_FUN, TTI_DNY])),
+    ('u8', 'seq'),
+    ('u8', 'what'),
+    ('n4', 'cursor'),
+    ('const', bytes([0, 0, 0x01, 0x02, 0x01, 0x01])),
+)
+_O7_DESCRIBE_CALL_FROM_THIN = wire_schema.compile_decoder(_O7_DESCRIBE_CALL, _THIN)
+_O7_DESCRIBE_CALL_TO_THIN = wire_schema.compile_encoder(_O7_DESCRIBE_CALL, _THIN)
+_O7_CURSOR_CALL_FROM_THIN = wire_schema.compile_decoder(_O7_CURSOR_CALL, _THIN)
+
+
+def decode_o7_cursor_call(Body: bytes) -> int:
+    """The cursor a describe (TTI_DNY), close (0x14) or free (0x08) names."""
+    if Body[1:2] == bytes([TTI_DNY]):
+        return _O7_DESCRIBE_CALL_FROM_THIN(Body)[0]['cursor']
+    return _O7_CURSOR_CALL_FROM_THIN(Body)[0]['cursor']
+
+
+# TTI_OOPEN's reply: the RPA, the cursor's id and the call's end (`08 01 02
+# 09`); the client reads it with decode_fv2_opened_cursor.
+_O7_OPENED: wire_schema.Schema = (
+    ('const', bytes([TTI_RPA])),
+    ('n4', 'cursor'),
+    ('const', bytes([TTI_STA])),
+)
+_O7_OPENED_TO_THIN = wire_schema.compile_encoder(_O7_OPENED, _THIN)
+# The RPA an ALL7's reply opens with when it executed something, and a batch
+# of rows that is not the last ends with: a count and that many ub4s, the
+# statement's SCN and 0 (`08 01 02 03 f5 31 66 00` after an execute, `08 01 02
+# 00 00` after rows), then the status.
+_O7_EXEC_RPA: wire_schema.Schema = (
+    ('const', bytes([TTI_RPA])),
+    ('n4', 'count'),
+    ('each', 'values', 'count', (('n4', 'value'),)),
+)
+_O7_EXEC_RPA_TO_THIN = wire_schema.compile_encoder(_O7_EXEC_RPA, _THIN)
+_O7_DESCRIBE_TO_THIN = wire_schema.compile_encoder(_O7_DESCRIBE, _THIN)
+_O7_EMPTY_CELL_TO_THIN = wire_schema.compile_encoder(_O7_EMPTY_CELL, _THIN)
+
+
+def encode_o7_opened(Cursor: int) -> bytes:
+    """TTI_OOPEN's reply: the cursor the server opened."""
+    return _O7_OPENED_TO_THIN({'cursor': Cursor})
+
+
+def encode_o7_exec_rpa(Scn: int = 0) -> bytes:
+    """The RPA ahead of an ALL7's status: an execute's SCN, and 0 after rows."""
+    return _O7_EXEC_RPA_TO_THIN({'count': 2, 'values': [{'value': Scn}, {'value': 0}]})
+
+
+# The types a 9i describe names with the character set and form, and flag
+# 0x80, as 11.2.0.2 describes VARCHAR2 and CHAR columns to ojdbc14.
+_O7_CHARACTER_TYPES = frozenset({TNS_TYPE_VARCHAR, TNS_TYPE_CHAR})
+
+
+def _o7_describe_column(Col: ColumnMeta) -> dict[str, Any]:
+    Name = Col.name
+    Character = Col.data_type in _O7_CHARACTER_TYPES
+    return {
+        'data_type': Col.data_type,
+        'flags': 0x80 if Character else 0,
+        'precision': Col.precision,
+        'scale': Col.scale,
+        # 11.2.0.2 describes a DATE to ojdbc14 with a length of 1 (captured).
+        'max_length': 1
+        if Col.data_type == TNS_TYPE_DATE
+        else describe_wire_length(Col),
+        'max_array': 0,
+        'cont_flags': 0,
+        'toid_length': 0,
+        'toid': b'',
+        'version': 0,
+        'charset': Col.charset if Character else 0,
+        'csfrm': Col.csfrm if Character else 0,
+        'null_ok': Col.null_ok,
+        'name_bytes': min(len(Name), 255),
+        'name_chars': len(Name.decode('utf-8', 'replace')),
+        'name': Name,
+        'type_schema_length': 0,
+        'type_name_length': 0,
+    }
+
+
+def encode_o7_describe_reply(Columns: list[ColumnMeta]) -> bytes:
+    """The RPA answering a describe call: the columns (``_O7_DESCRIBE``), as
+    11.2.0.2 describes them to ojdbc14. The call's status follows."""
+    return _O7_DESCRIBE_TO_THIN(
+        {'count': len(Columns), 'columns': [_o7_describe_column(C) for C in Columns]}
+    )
+
+
+def encode_o7_rows(Cells: list[list[bytes]], Columns: int, Asked: int) -> bytes:
+    """A batch of rows for an ALL7 fetch, as 11.2.0.2 sends ojdbc14 one: the row
+    header (``_O7_RXH``) for ``Columns`` columns and the ``Asked`` rows the call
+    asked for, then each row, ``07`` and its cells, each as
+    :func:`encode_o7_cell` gives it."""
+    Out = [
+        _O7_RXH_THIN(
+            {
+                'flags': 2,
+                'requests': Columns,
+                'iteration': 0,
+                'iterations': Asked,
+                'buffer_length': 0,
+            }
+        )
+    ]
+    for Row in Cells:
+        Out.append(bytes([TTI_RXD]))
+        for Cell in Row:
+            Out.append(Cell)
+    return b''.join(Out)
+
+
+def encode_o7_cell(Framed: bytes | None) -> bytes:
+    """A 9i row's cell (``_O7_CELL``): a value as :func:`encode_value` frames
+    it and the indicator 0, or for ``None``, NULL: an empty value and -1."""
+    if Framed is None:
+        return bytes([0]) + _O7_EMPTY_CELL_TO_THIN({'indicator': -1})
+    return Framed + _O7_EMPTY_CELL_TO_THIN({'indicator': 0})
 
 
 def decode_fv2_exec_response(Data: bytes, Columns: list) -> tuple[list, int]:
