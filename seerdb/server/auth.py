@@ -33,6 +33,7 @@ values is layered on top separately.
 from __future__ import annotations
 
 import contextvars
+import hmac
 from binascii import unhexlify
 from hashlib import pbkdf2_hmac, sha512
 from secrets import token_bytes
@@ -50,7 +51,10 @@ from seerdb.common.crypto import (
     cat_key,
     conn_key,
     decrypt_password,
+    des_verifier,
     key_sess_11g,
+    o3logon_password,
+    o3logon_sesskey,
     pad2,
     server_proof_padded,
 )
@@ -220,6 +224,41 @@ def verify_password(
     # under the ConnKey, drop pad1's 16-byte prefix, strip the PKCS7 tail). A wrong
     # password gives a different ConnKey and so garbage that will not equal it.
     return decrypt_password(session_key, auth_password) == password
+
+
+# O3LOGON's session key is one DES block (#2770).
+_O3LOGON_SESSION_LEN = 8
+
+
+def make_o3logon_challenge(
+    user: str, password: str, *, session: bytes | None = None
+) -> tuple[bytes, bytes]:
+    """O3LOGON's challenge for an account whose password is known: a fresh
+    session key and what goes on the wire for it, the hex of that key sealed
+    under the account's DES verifier (#2770).
+
+    The verifier is the pre-11g DES hash, derived here from the password at each
+    login and kept nowhere. ``session`` is injectable for deterministic tests.
+    """
+    session = session if session is not None else token_bytes(_O3LOGON_SESSION_LEN)
+    verifier = des_verifier(user.encode('utf-8'), password.encode('utf-8'))
+    return session, o3logon_sesskey(verifier, session).hex().upper().encode('ascii')
+
+
+def verify_o3logon_password(session: bytes, field: bytes, password: str) -> bool:
+    """True if a client's O3LOGON password field proves it holds ``password``.
+
+    The field is the hex of the password DES-encrypted under the session key,
+    then one digit for the zero bytes that padded it. The DES verifier ignores
+    case, but the password inside does not, and it is compared as it is: the
+    Mirror's passwords stay case-sensitive, as 11g's are by default.
+    """
+    try:
+        text = field.decode('ascii')
+        plain = o3logon_password(session, unhexlify(text[:-1]), int(text[-1]))
+    except (ValueError, IndexError):
+        return False
+    return hmac.compare_digest(plain, password.encode('utf-8'))
 
 
 _RESULT_PARAMS_TAIL: tuple[tuple[bytes, bytes], ...] = (

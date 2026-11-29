@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Peter Lemenkov <lemenkov@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# 11.2.0.2's answer to it, the login accepted: a success status alone.
+# Captured 2026-11-29 through tools/capture_proxy.py. The TTC payload,
+# without the packet's header and data flags, as `hexdump -C` output; the
+# offset column and the |ascii| gutter are ignored by tests.replay.parse_hexdump.
+00000000  04 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00000010  00 00 00 00 00 00 00                              |.......|
+00000017

@@ -37,6 +37,28 @@ def o3logon(Sess: bytes, KeySess: bytes, Password: bytes) -> tuple[bytes, bytes,
     return (AuthPass, b'', b'')
 
 
+# The server's half of O3LOGON (#2770), which o3logon above reverses: the
+# session key goes out DES-encrypted under the account's verifier, and the
+# client's password comes back DES-encrypted under the session key, zero-padded
+# to whole blocks. Checked against JDBC thin 9.2's login to 11.2.0.2: the key
+# and password captured there decrypt to the account's password.
+def o3logon_sesskey(Verifier: bytes, Session: bytes) -> bytes:
+    """The 8-byte ``Session`` key sealed under the account's DES ``Verifier``,
+    as the server sends it (its hex goes on the wire)."""
+    return DES.new(Verifier[0:8], DES.MODE_CBC, bytes(8)).encrypt(Session)
+
+
+def o3logon_password(Session: bytes, Cipher: bytes, Pad: int) -> bytes:
+    """The password a client sealed under the ``Session`` key: ``Cipher``
+    decrypted, less the ``Pad`` zero bytes the client added. Raises
+    ``ValueError`` for a cipher that is not whole blocks or a pad that does not
+    fit in its last block."""
+    if not Cipher or len(Cipher) % 8 or not 0 <= Pad < 8:
+        raise ValueError('not an O3LOGON password')
+    Plain = DES.new(Session[0:8], DES.MODE_CBC, bytes(8)).decrypt(Cipher)
+    return Plain[: len(Plain) - Pad]
+
+
 def des_verifier(User: bytes, Password: bytes) -> bytes:
     # The classic Oracle DES password verifier (pre-11g / O3LOGON): the
     # uppercased UTF-16BE username+password, DES-CBC encrypted under the fixed

@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Peter Lemenkov <lemenkov@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# 11.2.0.2's answer to it: the session key's hex, sealed under pyo's
+# verifier, and a success status.
+# Captured 2026-11-29 through tools/capture_proxy.py. The TTC payload,
+# without the packet's header and data flags, as `hexdump -C` output; the
+# offset column and the |ascii| gutter are ignored by tests.replay.parse_hexdump.
+00000000  08 01 10 46 41 35 30 43  42 32 45 32 30 43 41 46  |...FA50CB2E20CAF|
+00000010  45 33 45 04 00 00 00 00  00 00 00 00 00 00 00 00  |E3E.............|
+00000020  00 00 00 00 00 00 00 00  00 00                    |..........|
+0000002a

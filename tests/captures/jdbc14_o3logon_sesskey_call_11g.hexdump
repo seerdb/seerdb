@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 Peter Lemenkov <lemenkov@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# JDBC thin 9.2's (ojdbc14) TTI_3LOGA (#2770): the user pyo and its
+# session strings (terminal, machine, OS user and program), the machine and
+# the OS user replaced with stand-ins of the same length.
+# Captured 2026-11-29 through tools/capture_proxy.py. The TTC payload,
+# without the packet's header and data flags, as `hexdump -C` output; the
+# offset column and the |ascii| gutter are ignored by tests.replay.parse_hexdump.
+00000000  03 52 00 01 01 03 00 00  00 00 00 00 01 01 07 01  |.R..............|
+00000010  01 07 01 01 05 02 10 00  00 00 01 01 10 00 00 00  |................|
+00000020  00 01 01 10 01 70 79 6f  75 6e 6b 6e 6f 77 6e 74  |.....pyounknownt|
+00000030  65 73 74 62 6f 78 6f 73  75 73 72 4a 44 42 43 20  |estboxosusrJDBC |
+00000040  54 68 69 6e 20 43 6c 69  65 6e 74                 |Thin Client|
+0000004b

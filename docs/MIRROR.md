@@ -396,6 +396,7 @@ to its upstream, whose own listener decides.
 | `--profile FILE` | | record per-statement statistics to FILE (see *Migration profile*) |
 | `--max-sessions` | no limit | serve at most this many connections at once; one more is closed as it arrives (see *Resource limits*) |
 | `--failed-login-attempts` | `10` | lock a user name after this many failed logins in a row; `0` never locks (see *Accounts*) |
+| `--allowed-logon-version` | `10` | the oldest client release whose login is taken, as Oracle's `SQLNET.ALLOWED_LOGON_VERSION_SERVER`: `10`, or `8` to also take the DES-based O3LOGON of JDBC thin 9.2 (see *Security* and *Known limits*) |
 | `--service NAME` | the backend's own | a service name served besides the database's or the upstream's; repeatable (see *Starting one*) |
 | `--ws-port` | | also serve the seerdb WebSocket transport on this port (see *The WebSocket listener*) |
 | `--ws-origin` | | a browser origin the WebSocket listeners admit; repeatable |
@@ -443,6 +444,7 @@ log_level = INFO
 ; profile = /var/lib/mirror/profile.json
 ; max_sessions = 200
 ; failed_login_attempts = 10
+; allowed_logon_version = 10
 ; ws_port = 1531
 ; ws_origins = https://app.example.com, https://admin.example.com
 ; query_ws_port = 1532
@@ -1069,6 +1071,17 @@ model until the review closes.
 - **Logins** are O5LOGON, mutual as Oracle's is. Failed logins are delayed and
   locked out per user name, and the answers don't tell which accounts exist
   (*Accounts*).
+- **Pre-10g logins are off by default.** A client from before 10g, such as JDBC
+  thin 9.2, logs in with O3LOGON, which seals the session key and the password
+  with DES under the account's old DES password hash. Anyone who captures such
+  a login can crack the password offline. The Mirror refuses it with ORA-28040,
+  as 18c and later do, unless it runs with `--allowed-logon-version 8`, and then
+  it says so in its log as it starts. The setting is the whole Mirror's, for
+  every account. The DES hash is derived from the password at each such login
+  and kept nowhere, so turning it on stores nothing weaker. Through a
+  passthrough, the exposure is on the client's link to the Mirror alone: the
+  Mirror logs in to the upstream with its own, modern login. Use TLS on that
+  link if you turn it on.
 - **Passwords:**
   - The Mirror holds each one as it is, because O5LOGON needs it. Keep the
     config file readable by the Mirror's account only, and keep the auth table
@@ -1475,7 +1488,10 @@ One limit applies to the Mirror itself, whatever the backend: **the clients it
 serves.** Those are thin clients from 10.2 on, and sqlplus / OCI from 10.2 on.
 Oracle 8i and 9i clients are not served. A thin client from before 10g, such as
 JDBC thin 9.2, is refused with ORA-28040 (*No matching authentication
-protocol*), as 18c and later refuse it.
+protocol*), as 18c and later refuse it. With `--allowed-logon-version 8` JDBC
+thin 9.2 logs in, as to 11.2.0.2, which the session presents, and its version
+call is answered; its statements are not served yet, and each is refused with
+ORA-03115 ([#2770](https://github.com/seerdb/seerdb/issues/2770)).
 
 ## Troubleshooting
 

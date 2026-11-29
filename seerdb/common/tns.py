@@ -19531,6 +19531,108 @@ def encode_fv2_error(Code: int, Message: str) -> bytes:
     )
 
 
+# JDBC thin 9.2's two O3LOGON calls (#2770): TTI_3LOGA (0x52) asks for the
+# session key, and TTI_3LOGON (0x51) answers it with the password. Each is a run
+# of pointer and length fields, then the strings back to back: the user, the
+# password (in 0x51 alone), the terminal, the machine, the OS user and the
+# program (PROTOCOL.md §19.8, the 8i login). The fields named by number hold
+# the same values in every call captured to 9.2.0.4 and 11.2.0.2, and their
+# meaning is not known: `field_5` is 4096, and the tail's length is the
+# program's.
+_O3LOGON_CALL: wire_schema.Schema = (
+    ('const', bytes([TTI_FUN])),
+    ('u8', 'function'),
+    ('u8', 'sequence'),
+    ('ptr', 'has_user'),
+    ('n4', 'user_length'),
+    ('ptr', 'has_password'),
+    ('n4', 'password_length'),
+    ('n4', 'field_1'),
+    ('n4', 'field_2'),
+    ('n4', 'field_3'),
+    ('n4', 'field_4'),
+    ('ptr', 'has_terminal'),
+    ('n4', 'terminal_length'),
+    ('ptr', 'has_machine'),
+    ('n4', 'machine_length'),
+    ('ptr', 'has_osuser'),
+    ('n4', 'osuser_length'),
+    ('n4', 'field_5'),
+    ('n4', 'field_6'),
+    ('n4', 'field_7'),
+    ('ptr', 'has_program'),
+    ('n4', 'program_length'),
+    ('n4', 'field_8'),
+    ('n4', 'field_9'),
+    ('n4', 'field_10'),
+    ('n4', 'field_11'),
+    ('ptr', 'has_tail'),
+    ('n4', 'tail_length'),
+    ('u8', 'tail_flag'),
+    ('bytes', 'user', 'user_length'),
+    ('bytes', 'password', 'password_length'),
+    ('bytes', 'terminal', 'terminal_length'),
+    ('bytes', 'machine', 'machine_length'),
+    ('bytes', 'osuser', 'osuser_length'),
+    ('bytes', 'program', 'program_length'),
+)
+_O3LOGON_CALL_FROM_THIN = wire_schema.compile_decoder(_O3LOGON_CALL, _THIN)
+_O3LOGON_CALL_TO_THIN = wire_schema.compile_encoder(_O3LOGON_CALL, _THIN)
+
+
+def decode_o3logon_call(Body: bytes) -> dict[str, Any]:
+    """An ojdbc14 O3LOGON call's fields (``_O3LOGON_CALL``); ``function`` says
+    which of the two it is. Raises :class:`Truncated` on a short call, and
+    ``ValueError`` on one that is not a function call or has bytes left over."""
+    (Call, Rest) = _O3LOGON_CALL_FROM_THIN(Body)
+    if Rest:
+        raise ValueError(f'{len(Rest)} bytes after the O3LOGON call')
+    return Call
+
+
+# The reply to TTI_3LOGA: the session key, as the hex of its DES-encrypted
+# bytes, then a success status (captured from 9.2.0.4 and 11.2.0.2).
+_O3LOGON_SESSKEY_REPLY: wire_schema.Schema = (
+    ('const', bytes([TTI_RPA])),
+    ('n4', 'key_length'),
+    ('bytes', 'key', 'key_length'),
+)
+_O3LOGON_SESSKEY_REPLY_TO_THIN = wire_schema.compile_encoder(
+    _O3LOGON_SESSKEY_REPLY, _THIN
+)
+
+
+def encode_o3logon_sesskey_reply(Key: bytes) -> bytes:
+    """A server's answer to ojdbc14's TTI_3LOGA: ``Key``, the session key's hex,
+    and a success status. TTI_3LOGON's answer is the status alone,
+    ``encode_fv2_error(0, '')``."""
+    return _O3LOGON_SESSKEY_REPLY_TO_THIN(
+        {'key_length': len(Key), 'key': Key}
+    ) + encode_fv2_error(0, '')
+
+
+# A call's end, as a server sends it to JDBC thin 9.2 after a call that returns
+# nothing (COMON, COMOFF, LOGOFF): TTI_STA alone, without the call status that
+# 9.2.0.4 sends seerdb's client (captured from 9.2.0.4 and 11.2.0.2).
+FV2_CALL_END = bytes([TTI_STA])
+
+# The reply to JDBC thin 9.2's version call: _VERSION_REPLY's banner and packed
+# release, and the call's end (captured from 11.2.0.2).
+_FV2_VERSION_REPLY: wire_schema.Schema = (
+    *_VERSION_REPLY[:4],
+    ('const', FV2_CALL_END),
+)
+_FV2_VERSION_REPLY_TO_THIN = wire_schema.compile_encoder(_FV2_VERSION_REPLY, _THIN)
+
+
+def encode_fv2_version_reply(Banner: bytes, VersionNo: int) -> bytes:
+    """A server's answer to JDBC thin 9.2's version call (TTI_VERSION):
+    ``08 01 49 <banner> 04 0b 20 02 00 09`` from 11.2.0.2."""
+    return _FV2_VERSION_REPLY_TO_THIN(
+        {'banner_length': len(Banner), 'banner': Banner, 'version_no': VersionNo}
+    )
+
+
 def decode_fv2_exec_response(Data: bytes, Columns: list) -> tuple[list, int]:
     # (rows, ora_code) of a 9i execute+fetch reply, as decode_fv2_exec_status
     # reads it.

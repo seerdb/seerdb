@@ -6913,6 +6913,53 @@ of `pyo`, and answers them as 9.2.0.4 does: the session key, then a clean status
 The block around the program's length, `02 10 00 00 00 01 01 10`, and its
 phase-two form ending `00 01 10 00`, are still not understood (§4.4 above).
 
+**Read as thin's variable-width integers,** both calls are one schema
+(`_O3LOGON_CALL` in `seerdb/common/tns.py`, #2770). The pointer and length
+pairs come first, then the strings back to back:
+1. the user's pointer and length;
+2. the password's, empty in `0x52` and 17 in `0x51`;
+3. four zeros;
+4. the terminal's, the machine's and the OS user's;
+5. `02 10 00`, 4096, then two zeros;
+6. the program's, then four zeros;
+7. a tail of a pointer, the program's length again and a flag byte: `01 01 10 01`
+   in `0x52`, `00 01 10 00` in `0x51`.
+
+Written back, the fields read from a captured call give its bytes.
+
+**The server's half,** as 11.2.0.2 answers ojdbc14 (captured 2026-11-29). 9.2.0.4
+answers a good login the same; its refusal was not captured.
+- **`0x52`:** the RPA `08`, the length `01 10` and 16 hex digits, then a success
+  status. The digits are an 8-byte session key, DES-CBC encrypted (zero IV)
+  under the account's DES verifier (§4.5).
+- **`0x51`:** the password field is the hex of the password, zero-padded to whole
+  blocks and DES-CBC encrypted under that session key, then one digit for the
+  pad. A good login is answered with a success status alone, and nothing like
+  10g's session pairs follows.
+- **A bad password, or a user that doesn't exist:** a break and a reset, and,
+  after the client's own reset, ORA-01017 in the short status of §19.4.
+- **A user that doesn't exist** gets a session key at `0x52` all the same, so the
+  first answer tells no account from no account.
+
+The success status is the short one of §19.4 with every field 0:
+
+```
+04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+```
+
+After the login ojdbc14 sends:
+- **the version call** `03 3b 00 01 02 01 00 01 01`, answered `08`, the banner's
+  length and banner, the packed release and a bare `09`
+  (`08 01 49 <banner> 04 0b 20 02 00 09` from 11.2.0.2), where JDBC thin 11.2 is
+  sent `09 01 01 01 03`;
+- **autocommit on**, `03 0c 00`;
+- **its NLS settings:** an open (`03 02 00 01 00`), the `ALTER SESSION`s and a
+  query of `NLS_INSTANCE_PARAMETERS`, through `TTI_ALL7`.
+
+Autocommit on and off (`0x0d`) and the logoff (`03 09 00`) are each answered with
+a bare `09`. ojdbc14 treats its NLS settings as optional: when the open is
+refused, it skips the rest, and `getConnection` returns.
+
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 
 8i's query dialect is **neither** 9i's `TTI_ALL7` four-call sequence (§19.1–19.3)

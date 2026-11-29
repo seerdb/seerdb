@@ -35,7 +35,12 @@ from typing import TYPE_CHECKING, Any, cast
 from seerdb.common.exceptions import NotSupportedError
 from seerdb.common.tns_consts import FIELD_VERSION_11_2
 from seerdb.server.framing import PRE_LOGIN_MESSAGE_LIMIT
-from seerdb.server.service import BackendFactory, _serve_session_on
+from seerdb.server.service import (
+    BackendFactory,
+    _serve_session_on,
+    check_allowed_logon_version,
+)
+from seerdb.server.session import DEFAULT_ALLOWED_LOGON_VERSION
 
 if TYPE_CHECKING:
     import threading
@@ -85,6 +90,7 @@ class WsServer:
         max_sessions: int | None = None,
         allowed_origins: list[str] | None = None,
         protocol: str = 'tns',
+        allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
     ) -> None:
         _import_websockets()
         import threading
@@ -93,6 +99,9 @@ class WsServer:
 
         if protocol not in ('tns', 'query'):
             raise ValueError(f"protocol must be 'tns' or 'query', not {protocol!r}")
+        # Server's: the oldest client release whose login is taken (#2770).
+        check_allowed_logon_version(allowed_logon_version)
+        self._allowed_logon_version = allowed_logon_version
         self._backend_factory = backend_factory
         self._encryption = encryption
         self._field_version = field_version
@@ -172,6 +181,7 @@ class WsServer:
             encryption=self._encryption,
             field_version=self._field_version,
             tns_version=self._tns_version,
+            allowed_logon_version=self._allowed_logon_version,
         )
 
     def _handle_query(self, conn: Any, addr: tuple) -> None:
@@ -220,6 +230,7 @@ def serve_ws(
     max_sessions: int | None = None,
     allowed_origins: list[str] | None = None,
     protocol: str = 'tns',
+    allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
 ) -> None:
     """Run a Mirror WebSocket listener until interrupted."""
     server = WsServer(
@@ -233,6 +244,7 @@ def serve_ws(
         max_sessions=max_sessions,
         allowed_origins=allowed_origins,
         protocol=protocol,
+        allowed_logon_version=allowed_logon_version,
     )
     try:
         server.serve_forever()
