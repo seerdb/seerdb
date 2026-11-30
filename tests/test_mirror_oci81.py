@@ -14,9 +14,12 @@ compare the replies with 11.2.0.2's:
 - sqlplus81_refused_18c.txt: 18c's refusal of its login, ORA-28040, which the
   Mirror sends when the option is off.
 
-The Mirror serves its login so far; every other call is refused with
-ORA-03115, the session going on. The session key is the Mirror's own, so the
-password field of the 0x73 is made again for it, as sqlplus makes it.
+The Mirror serves its login, its startup queries through the v7 cursor
+calls, its `commit` by TTI_EXEC, and its statements by 8i's OALL8, each reply
+in 8i's forms, compared through the client's 8i schemas (_shape). Its
+DESCRIBE, binds and LOB columns are refused with ORA-03115 so far, the
+session going on. The session key is the Mirror's own, so the password field
+of the 0x73 is made again for it, as sqlplus makes it.
 """
 
 from __future__ import annotations
@@ -27,14 +30,27 @@ from binascii import unhexlify
 from typing import Any
 
 from seerdb.common import wire_schema
-from seerdb.common.tns import _O8I, _O8I_STATUS, decode_marker_type, encode_marker_body
+from seerdb.common.tns import (
+    _O7_RXH,
+    _O7_VECTORS,
+    _O8I,
+    _O8I_CELL,
+    _O8I_DESCRIBE,
+    _O8I_RPA,
+    _O8I_STATUS,
+    ColumnMeta,
+    decode_marker_type,
+    encode_marker_body,
+)
 from seerdb.common.tns_consts import (
     ORA_UNSUPPORTED_NETWORK_DATATYPE,
     TNS_DATA,
     TNS_MARKER,
     TNS_MARKER_TYPE_BREAK,
     TNS_MARKER_TYPE_RESET,
+    TNS_TYPE_VARCHAR,
 )
+from seerdb.server.backend import BackendError, Result
 from seerdb.server.framing import PacketStream
 from seerdb.server.handshake import oci_dty_offers, opens_with_oci_ano
 from seerdb.server.session import serve_session
@@ -56,13 +72,32 @@ _STATUS_FROM_O8I = wire_schema.compile_decoder(_O8I_STATUS, _O8I)
 # Its calls, in order: ANO, PRO, the type request, 0x76, 0x73, 0x54, VERSION,
 # 0x54, then its first startup call, a cursor's open.
 (_ANO, _PRO, _DTY, _SESSKEY, _AUTH, _SESSION_CALL, _VERSION, _, _OPEN) = range(9)
+# Its first startup query's five calls; `commit`'s parse, run and close; the
+# banner query and its fetch; CREATE TABLE; DESCRIBE; the first INSERT; the
+# error.
+_STARTUP = range(_OPEN, _OPEN + 5)
+_COMMIT = range(30, 33)
+(_BANNER, _BANNER_FETCH, _CREATE, _DESCRIBE, _INSERT) = range(45, 50)
+_ERROR = 62
+
+
+class _Backend81(_Backend):
+    """The 9.2 tests' backend, a result that is an error raised."""
+
+    def execute(self, sql: str, binds: Any = ()) -> Any:
+        result = super().execute(sql, binds)
+        if isinstance(result, BackendError):
+            raise result
+        return result
 
 
 class _Sqlplus81:
     """sqlplus 8.1.7 at a Mirror over a socket pair, through its type round."""
 
-    def __init__(self, allowed_logon_version: int = 8) -> None:
-        self.backend = _Backend()
+    def __init__(
+        self, allowed_logon_version: int = 8, results: dict[str, Any] | None = None
+    ) -> None:
+        self.backend = _Backend81(results)
         self.left, self.right = socket.socketpair()
         self.result: list[Any] = []
 
@@ -227,9 +262,9 @@ def test_a_call_not_served_yet_is_refused_and_the_session_goes_on() -> None:
     try:
         _, auth = session.log_in()
         session.call(auth)
-        # Refused as the 10.2 path refuses a call it doesn't serve, with no
-        # break.
-        refusal = session.call(calls[_OPEN])
+        # Its DESCRIBE, not served yet: refused as the 10.2 path refuses a
+        # call it doesn't serve, with no break.
+        refusal = session.call(calls[_DESCRIBE])
         version = session.call(calls[_VERSION])
         session.log_off()
     finally:
@@ -251,3 +286,142 @@ def test_its_ano_and_its_type_table_are_told_apart() -> None:
     assert offers is not None
     assert offers[25] == [(25, 24), (25, 1)]
     assert oci_dty_offers(_calls(_exchange('sqlplus92_session_11g.txt'))[2]) is None
+
+
+# --- Its statements, as 11.2.0.2 answered them -------------------------------
+_BANNER_TEXT = (
+    'Oracle Database 11g Express Edition Release 11.2.0.2.0 - 64bit Production'
+)
+_RESULTS: dict[str, Any] = {
+    'SELECT USER FROM DUAL': Result(
+        columns=[ColumnMeta(b'USER', TNS_TYPE_VARCHAR, 30, 30)], rows=[('PYO',)]
+    ),
+    'SELECT banner': Result(
+        columns=[ColumnMeta(b'BANNER', TNS_TYPE_VARCHAR, 80, 80)],
+        rows=[(_BANNER_TEXT,)],
+    ),
+    'CREATE TABLE': Result(),
+    'INSERT INTO pyoracle_e2e81 VALUES (1': Result(rowcount=1),
+    'SELECT nosuchcol': BackendError('"NOSUCHCOL": invalid identifier', ora_code=904),
+}
+_PARTS = {
+    0x10: wire_schema.compile_decoder(_O8I_DESCRIBE, _O8I),
+    0x06: wire_schema.compile_decoder(_O7_RXH, _O8I),
+    0x08: wire_schema.compile_decoder(_O8I_RPA, _O8I),
+}
+_VECTORS = wire_schema.compile_decoder(_O7_VECTORS, _O8I)
+_CELL = wire_schema.compile_decoder(_O8I_CELL, _O8I)
+
+
+def _shape(reply: bytes, *, trailers: bool = True) -> list[tuple]:
+    # A statement's reply read with the client's 8i schemas, the fields
+    # sqlplus acts on kept: each column the describe gives, the row header's,
+    # each row's values, the RPA's count and transaction flag, and the
+    # status's rows, code, command type, iterations and message. Left out: the
+    # describe's preamble and time, which 11.2.0.2 fills and the Mirror leaves
+    # zero; the RPA's SCN and cursor, and the status's cursor, error position
+    # and call, which the Mirror doesn't keep.
+    out: list[tuple] = []
+    rest = reply
+    while rest:
+        tag = rest[0]
+        if tag == 0x07:
+            rest = rest[1:]
+            values: list[Any] = []
+            while rest and rest[0] not in (0x07, 0x08, 0x04):
+                if trailers:
+                    (cell, rest) = _CELL(rest)
+                    values.append((bytes(cell['value']), cell['indicator']))
+                else:
+                    values.append(bytes(rest[1 : 1 + rest[0]]))
+                    rest = rest[1 + rest[0] :]
+            out.append(('row', values))
+        elif tag == 0x04:
+            status = _STATUS_FROM_O8I(rest)[0]
+            keep = ('rows', 'code', 'sql_type', 'iterations')
+            message = bytes(status.get('message') or b'')
+            out.append(('status', *(status[k] for k in keep), message))
+            break
+        else:
+            (part, rest) = _PARTS[tag](rest)
+            if tag == 0x10:
+                columns = [
+                    {k: v for k, v in c.items() if k != 'name'}
+                    | {'name': bytes(c['name'])}
+                    for c in part['columns']
+                ]
+                out.append(('describe', part['max_row_size'], columns))
+            elif tag == 0x06:
+                (vectors, rest) = _VECTORS(rest)
+                out.append(('rxh', part['flags'], part['requests'], dict(vectors)))
+            else:
+                params = [p['value'] for p in part['parameters']]
+                out.append(('rpa', part['count'], params[3]))
+    return out
+
+
+def _run(calls: list[bytes]) -> list[bytes]:
+    # Log sqlplus 8.1.7 in, send `calls`, and return the Mirror's replies.
+    session = _Sqlplus81(results=_RESULTS)
+    try:
+        _, auth = session.log_in()
+        session.call(auth)
+        return [session.call(call) for call in calls]
+    finally:
+        session.log_off()
+        session.close()
+
+
+def test_its_startup_query_is_answered_as_11_2_answers_it() -> None:
+    # SELECT USER FROM DUAL: a cursor opened, the SQL parsed on it, run by an
+    # ALL7, its row fetched by TTI_FETCH and the cursor closed.
+    calls = [_calls(_SESSION)[i] for i in _STARTUP]
+    theirs = [_replies(_SESSION)[i] for i in _STARTUP]
+    mine = _run(calls)
+    # The open and the close, 11.2.0.2's bytes.
+    assert (mine[0], mine[4]) == (theirs[0], theirs[4])
+    # The parse and the ALL7: the statuses, and the ALL7's RPA count.
+    assert _shape(mine[1]) == _shape(theirs[1])
+    assert mine[2][:3] == theirs[2][:3] == b'\x08\x02\x00'
+    assert _shape(mine[2][11:]) == _shape(theirs[2][11:])
+    # The row by TTI_FETCH: the fetch's row header and the bare value, no
+    # trailer, as 11.2.0.2's. Its status left out: 11.2.0.2 sends the row
+    # asked, the Mirror the row and ORA-01403, as it ends every fetch.
+    assert _shape(mine[3], trailers=False)[:2] == _shape(theirs[3], trailers=False)[:2]
+    assert _shape(mine[3], trailers=False)[1] == ('row', [b'PYO'])
+
+
+def test_its_commit_by_a_parsed_cursor_is_answered_as_11_2_answers_it() -> None:
+    # `commit`, parsed on a cursor of its own, run by TTI_EXEC, then closed.
+    calls = [_calls(_SESSION)[i] for i in _COMMIT]
+    theirs = [_replies(_SESSION)[i] for i in _COMMIT]
+    mine = _run(calls)
+    # The parse: command type 44, COMMIT's. Its rows and iterations left out:
+    # 11.2.0.2 counts the cursor's earlier runs there.
+    assert _shape(mine[0])[0][3] == _shape(theirs[0])[0][3] == 44
+    assert _shape(mine[1]) == _shape(theirs[1])
+    assert mine[2] == theirs[2] == b'\x09'
+
+
+def test_a_query_and_its_fetch_are_answered_as_11_2_answers_them() -> None:
+    calls = [_calls(_SESSION)[i] for i in (_BANNER, _BANNER_FETCH)]
+    theirs = [_replies(_SESSION)[i] for i in (_BANNER, _BANNER_FETCH)]
+    (mine, mine_fetched) = _run(calls)
+    assert _shape(mine) == _shape(theirs[0])
+    assert _shape(mine_fetched) == _shape(theirs[1])
+
+
+def test_ddl_and_dml_are_answered_as_11_2_answers_them() -> None:
+    calls = [_calls(_SESSION)[i] for i in (_CREATE, _INSERT)]
+    theirs = [_replies(_SESSION)[i] for i in (_CREATE, _INSERT)]
+    (created, inserted) = _run(calls)
+    assert _shape(created) == _shape(theirs[0])
+    assert _shape(inserted) == _shape(theirs[1])
+
+
+def test_an_error_is_answered_with_11_2s_status() -> None:
+    (mine,) = _run([_calls(_SESSION)[_ERROR]])
+    theirs = _replies(_SESSION)[_ERROR]
+    # 11.2.0.2 sends a break and a reset first; the Mirror sends the status
+    # alone, as its 10.2 path does, and sqlplus 8.1.7 prints the same.
+    assert _shape(mine) == _shape(theirs)

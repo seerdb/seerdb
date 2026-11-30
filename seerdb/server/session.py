@@ -110,6 +110,7 @@ from seerdb.common.tns import (
     decode_o7_bind_rows,
     decode_o7_cursor_call,
     decode_o7_lobops,
+    decode_o8i_exec,
     decode_o9i_all7_cursor,
     decode_o9i_close,
     decode_o9i_parse,
@@ -166,6 +167,7 @@ from seerdb.common.tns import (
     encode_o7_out_row,
     encode_o7_rows,
     encode_o7_value,
+    encode_o8i_exec_reply,
     encode_o9i_closed,
     encode_o9i_executed,
     encode_o9i_failed,
@@ -2656,6 +2658,18 @@ def _pre10g_refusal(what: str) -> _Pre10gRefusal:
 _O9I_SESSION_CALL = 0x54
 
 
+def _o8i_served(body: bytes) -> bool:  # protocol: oracle
+    # The calls sqlplus 8.1.7 is served so far (#2770): its startup calls,
+    # the run of a parsed one, their fetch, its statements by OALL8, and its
+    # logoff.
+    return is_o9i_startup_call(body) or body[:2] in (
+        bytes([TTI_FUN, TTI_EXEC]),
+        bytes([TTI_FUN, TTI_FETCH]),
+        bytes([TTI_FUN, TTI_ALL8]),
+        bytes([TTI_FUN, TTI_LOGOFF]),
+    )
+
+
 class _O9iStartupCursors:  # protocol: oracle
     """sqlplus 9.2's own startup queries -- SELECT USER FROM DUAL, its
     PRODUCT_PRIVS check -- on the cursors they open (#2770), through the v7
@@ -2696,6 +2710,11 @@ class _O9iStartupCursors:  # protocol: oracle
                 ran = cursor in self.executed
                 write(encode_o9i_parsed(seq, cursor, _o9i_command_type(sql), ran))
                 return None
+            if function == TTI_EXEC:
+                # sqlplus 8.1.7's run of a parsed statement, its `commit`.
+                (seq, cursor) = decode_o8i_exec(body)
+                self._run_parsed(stream, backend, seq, cursor)
+                return None
             (seq, cursor) = decode_o9i_all7_cursor(body)
         except (Truncated, ValueError, IndexError) as exc:
             _refuse_unhandled_oci(
@@ -2715,9 +2734,34 @@ class _O9iStartupCursors:  # protocol: oracle
         rows = list(result.rows)
         return (list(result.columns), rows) if rows else None
 
+    def _run_parsed(
+        self, stream: PacketStream, backend: Backend, seq: int, cursor: int
+    ) -> None:
+        # TTI_EXEC: the statement parsed on `cursor` run, a COMMIT or ROLLBACK
+        # by the backend's own, and answered with its status.
+        write = functools.partial(stream.write_packet, TNS_DATA)
+        sql = self.sql.get(cursor, '')
+        verb = sql.strip().rstrip(';').strip().upper()
+        try:
+            if verb in _OCI_TXN_COMMAND_TYPE:
+                (backend.commit if verb == 'COMMIT' else backend.rollback)()
+                _ENCODE_TXN_IN_PROGRESS.set(False)
+            else:
+                backend.execute(sql, ())
+        except BackendError as err:
+            message = err.ora_message + '\n'
+            write(encode_o9i_failed(seq, cursor, err.ora_code, message))
+            return
+        self.executed.add(cursor)
+        write(encode_o8i_exec_reply(seq, cursor, _o9i_command_type(sql)))
+
 
 def _o9i_command_type(sql: str) -> int:
-    # V$SQLCOMMAND's type of `sql`: a query's SELECT, else its DDL verb's.
+    # V$SQLCOMMAND's type of `sql`: a query's SELECT, a COMMIT's or a
+    # ROLLBACK's, else its DDL verb's.
+    verb = sql.strip().rstrip(';').strip().upper()
+    if verb in _OCI_TXN_COMMAND_TYPE:
+        return _OCI_TXN_COMMAND_TYPE[verb]
     return _SQL_TYPE_SELECT if is_query(sql) else ddl_command_type(sql) or 0
 
 
@@ -3149,11 +3193,11 @@ def _serve_oci_session(
             # stripped, never a piggyback's own (§36.1). Publish it for the
             # encoders the same way the thin path publishes its counter (#842).
             _ENCODE_OCI_CALL_SEQ.set(body[2])
-        if _OCI_8I_SESSION.get() and body[1:2] != bytes([TTI_LOGOFF]):
-            # sqlplus 8.1.7 is served its login, 0x54 and VERSION so far
-            # (#2770). Its other calls are in 8i's forms, which the 9.2 path
-            # below would misread, so each is refused before it is read, and
-            # the session goes on.
+        if _OCI_8I_SESSION.get() and not _o8i_served(body):
+            # sqlplus 8.1.7 is served its login, 0x54, VERSION and its startup
+            # calls so far (#2770). Its other calls are in 8i's forms, which the
+            # 9.2 path below would misread, so each is refused before it is
+            # read, and the session goes on.
             _refuse_unhandled_oci(
                 stream, f'OCI call {body[:2].hex()} from sqlplus 8.1.7', seq
             )
@@ -3164,7 +3208,12 @@ def _serve_oci_session(
             as_fetch = o9i_fetch_as_oci(body)
             _O9I_FETCH_BY_ALL8.set(as_fetch is not None)
             body = as_fetch or body
-            if is_o9i_startup_call(body):
+            # sqlplus 8.1.7 runs a statement parsed on such a cursor with
+            # TTI_EXEC, where 10.2's TTI_EXEC re-runs a block (#2770).
+            runs_parsed = _OCI_8I_SESSION.get() and body[:2] == bytes(
+                [TTI_FUN, TTI_EXEC]
+            )
+            if is_o9i_startup_call(body) or runs_parsed:
                 # Its own startup queries, through the v7 cursor calls; a
                 # query's rows wait for its TTI_FETCH, as a statement's do,
                 # and with none the fetch finds the end.
@@ -3737,10 +3786,16 @@ def _answer_query_oci(
         in (TNS_TYPE_CLOB, TNS_TYPE_BLOB, TNS_TYPE_JSON, TNS_TYPE_VECTOR)
         for col in result.columns
     )
+    streams = has_lob or any(oci_is_xmltype(col) for col in result.columns)
+    if _OCI_8I_SESSION.get() and (streams or has_long):
+        # 8i's LOB and LONG rows aren't served to sqlplus 8.1.7 yet (#2770):
+        # refused, so the session goes on.
+        _refuse_unhandled_oci(stream, 'a LOB or LONG column to sqlplus 8.1.7', seq)
+        return None, [], {}
     # An XMLTYPE column too: a live server answers its execute with the
     # describe alone, as for a LOB, and sends the row on the fetch, after
     # sqlplus has described the type (#2050).
-    if has_lob or any(oci_is_xmltype(col) for col in result.columns):
+    if streams:
         # A LOB result: sqlplus sets up its LOB define from the describe, then
         # fetches the locator rows. The LOB describe reply has its own shape (a
         # 33-byte tail + a LOB execute status, not the ordinary inline-row DCB

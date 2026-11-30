@@ -7427,9 +7427,60 @@ A wrong password is refused after the 0x73 with ORA-01017. 18c refuses its
 0x76 with ORA-28040, after a break and a reset, and that is the Mirror's
 answer when `--allowed-logon-version` isn't 8.
 
-The Mirror serves sqlplus 8.1.7 this far. Its startup calls and statements are
-refused with ORA-03115, each before the Mirror reads it, and the session goes
-on. sqlplus then prints `Connected to:` and each statement's error.
+Its startup calls and statements follow (§19.8h).
+
+#### 19.8h sqlplus 8.1.7's statements, the server's half (#2770)
+
+sqlplus 8.1.7 runs its own startup queries through the v7 cursor calls, as
+sqlplus 9.2 does (§19.8f), and its statements through OALL8. Each call and
+reply is in 8i's forms (captured against 11.2.0.2 on 2026-11-30). Every reply
+part below re-encodes byte for byte from the client's 8i schemas.
+
+**The startup calls.** TTI_OPEN, the ALL7 and TTI_CLOSE carry no pointer, so
+they are 9.2's at 8i's widths. TTI_PARSE is shorter: the cursor, a one-byte
+pointer, the SQL's length (the text's with its NUL, not three times it), then
+the SQL, framed as 8i frames text. The replies are §19.8f's with 8i's status
+(`_O8I_STATUS`) and a bare `09` for a call's end. After its DECODE check,
+sqlplus 8.1.7 parses `commit` on a cursor of its own and runs it with
+TTI_EXEC (`03 04 seq`, the cursor, the iterations, a ub4). 11.2.0.2 answers
+with the status alone, command type 44. sqlplus 8.1.7 makes no 0x68.
+
+**OALL8** is 8i's request (§19.9, `_O8I_ALL8`): `_ALL8_HEAD` through the
+transaction fields, at 8i's widths, with no define count, then the SQL,
+chunked past 64 bytes, then twelve al8i4 ub4s. A fetch is an OALL8 of the
+fetch option alone with the rows in al8i4[1], as for sqlplus 9.2. The
+close-cursors piggyback ahead of a statement is `11 69 seq 01 <ub4 count>
+<ub4 cursor>…`.
+
+**The replies:**
+- **a query's execute:** `_O8I_DESCRIBE`, each column as 11.2.0.2 describes
+  it to JDBC thin 9.2 (a DATE of length 1, a CLOB of 4000); a row header
+  (`_O7_RXH`, flags `0x22`, the columns as requests) and its two vectors,
+  both empty; the row; `_O8I_RPA`, six ub4s (the SCN, 0, the cursor, the
+  transaction left open, 0, 0); then the status, ORA-01403 when the row was
+  the last;
+- **a fetch by OALL8:** the row header with flags 2 and the rows as
+  iterations, the rows, the RPA, the status;
+- **a row's cells** are 8i's (`_O8I_CELL`): the value, then an sb2 indicator
+  and a ub2 return code. NULL is an empty value with the indicator -1
+  (`00 ff ff 00 00`). A row fetched by TTI_FETCH on a v7 cursor (the startup
+  queries) comes as bare values, with no trailer;
+- **DDL and DML:** the RPA and the status. A DML's status carries the row's
+  rowid and a 13-byte error-details block, which the Mirror doesn't keep;
+- **an error:** 11.2.0.2 sends a break and a reset, then the status with the
+  message. The Mirror sends the status alone, as its 10.2 path does, and
+  sqlplus 8.1.7 prints the same.
+
+The Mirror's replies differ from 11.2.0.2's where sqlplus doesn't read them:
+the describe's preamble and time, the SCN, the RPA's cursor, the status's
+error position and call, a DML's rowid and error details, and, as for sqlplus
+9.2, a fetch that ends with ORA-01403 at once.
+
+Not served yet, each refused with ORA-03115, the session going on:
+- DESCRIBE (0x77);
+- statements with binds, by OALL8 and by the ALL7 (its
+  `DBMS_APPLICATION_INFO.SET_MODULE`);
+- LOB and LONG columns.
 
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 

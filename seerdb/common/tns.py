@@ -3309,6 +3309,11 @@ _O7_RXH_FROM_O8I = wire_schema.compile_decoder(_O7_RXH, _O8I)
 _O7_VECTORS_FROM_O8I = wire_schema.compile_decoder(_O7_VECTORS, _O8I)
 _O8I_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_CELL, _O8I)
 _O8I_NULL_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_NULL_CELL, _O8I)
+# The Mirror writes them to sqlplus 8.1.7 as 11.2.0.2 does (#2770): the row
+# header, its vectors empty, and each cell's trailer.
+_O7_RXH_O8I = wire_schema.compile_encoder(_O7_RXH, _O8I)
+_O7_VECTORS_O8I = wire_schema.compile_encoder(_O7_VECTORS, _O8I)
+_O8I_NULL_CELL_O8I = wire_schema.compile_encoder(_O8I_NULL_CELL, _O8I)
 _O8I_LONG_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_LONG_CELL, _O8I)
 _O8I_LOB_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_LOB_CELL, _O8I)
 _O8I_ROWID_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_ROWID_CELL, _O8I)
@@ -3450,6 +3455,8 @@ _PIG_FUNCS = frozenset(
 )
 _CLOSE_CURSORS_FROM_OCI = wire_schema.compile_decoder(_CLOSE_CURSORS, _OCI)
 _CLOSE_CURSORS_O8I = wire_schema.compile_encoder(_CLOSE_CURSORS, _O8I)
+# The Mirror reads sqlplus 8.1.7's the same way (#2770).
+_CLOSE_CURSORS_FROM_O8I = wire_schema.compile_decoder(_CLOSE_CURSORS, _O8I)
 _O8I_ALL8_O8I = wire_schema.compile_encoder(_O8I_ALL8, _O8I)
 _O8I_ALL8_O9I = wire_schema.compile_encoder(_O8I_ALL8, _O9I)
 _O9I_STATUS_FROM_O9I = wire_schema.compile_decoder(_O9I_STATUS, _O9I)
@@ -7288,9 +7295,16 @@ def strip_oci_piggyback(body: bytes) -> bytes:
     Handles both wrappers the thick-OCI client uses: the OCCA close-cursors
     piggyback (``0x11 0x69``) around every execute past the first, and the
     TTI_80SES (``0x11 0x6b``) piggyback around the version call and the
-    changepassword (:func:`is_version_call_oci` splits those two apart)."""
+    changepassword (:func:`is_version_call_oci` splits those two apart).
+    sqlplus 8.1.7's close-cursors piggyback is at 8i's widths
+    (:data:`_OCI_8I_SESSION`)."""
     if body[:2] == _OCI_PIGGYBACK:
-        return _CLOSE_CURSORS_FROM_OCI(body)[1]
+        Decode = (
+            _CLOSE_CURSORS_FROM_O8I
+            if _OCI_8I_SESSION.get()
+            else _CLOSE_CURSORS_FROM_OCI
+        )
+        return Decode(body)[1]
     if body[:2] == oci.OCI_PIGGYBACK_80SES:
         return body[_OCI_80SES_FIXED:]
     return body
@@ -13225,13 +13239,21 @@ _OCI_ALL8_10_2 = _OCI_ALL8_NARROW._replace(after_defines=48 - 28)
 # sqlplus 9.2, to 11.2.0.2, with 20 fewer still: the SQL at 128, its length
 # byte straight after the define count (#2770).
 _OCI_ALL8_9_2 = _OCI_ALL8_NARROW._replace(after_defines=0)
+# sqlplus 8.1.7, to 11.2.0.2: 8i's request (_O8I_ALL8), at 8i's widths, with
+# no define count, its SQL straight after the transaction fields (#2770).
+_OCI_ALL8_8I = _OciAll8Form(
+    wire_schema.compile_decoder(_ALL8_HEAD[:-2], _O8I), after_defines=0
+)
 
 
 def _oci_all8_form(payload: bytes, *, sql_present: bool = True) -> _OciAll8Form:
     """Which OALL8 preamble form ``payload`` carries. Raises :class:`InterfaceError` when neither shape holds, so a
     differently-shaped message errors rather than yielding a garbage SQL.
     ``sql_present`` is False for a re-execute by cursor id, whose SQL pointer at
-    offset 11 is absent; the second indicator still tells the width (#2014)."""
+    offset 11 is absent; the second indicator still tells the width (#2014).
+    sqlplus 8.1.7's is 8i's (:data:`_OCI_8I_SESSION`), its pointers a byte."""
+    if _OCI_8I_SESSION.get():
+        return _OCI_ALL8_8I
     if _DECODE_FIELD_VERSION.get() < FIELD_VERSION_11_2:
         pointers = (_OCI_ALL8_IND_OFF, _OCI_ALL8_IND2_OFF_NARROW)
         for ind in pointers if sql_present else pointers[1:]:
@@ -13747,6 +13769,8 @@ def encode_describe_oci(columns: list[ColumnMeta]) -> bytes:
     the TTI_DCB token: a zeroed cursor-uuid preamble, the max-row-size and column
     count, one fixed-shape block per column, then a zeroed opaque trailer.
     """
+    if _OCI_8I_SESSION.get():
+        return _o8i_describe(columns)
     if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
         return _o9i_describe(columns)
     out = bytearray([TTI_DCB])
@@ -14274,7 +14298,10 @@ def parse_describe_oci(body: bytes) -> str:
 def _oci_dcb_tail(numcols: int) -> bytes:
     # The describe's trailer (_DESCRIBE_TRAILER), then the row header the
     # inline row follows (_OCI_RXH), carrying the column count. sqlplus 9.2's
-    # describe ends with its own (_O9I_DESCRIBE, #2770).
+    # describe ends with its own (_O9I_DESCRIBE, #2770); sqlplus 8.1.7's
+    # row header is 8i's, flags 0x22 as an execute's.
+    if _OCI_8I_SESSION.get():
+        return _o8i_rxh(numcols, 1, flags=_O8I_RXH_EXECUTE_FLAGS)
     if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
         return _oci_rxh_of(0x22, 0, numcols, 0)
     return _describe_trailer(oci=True) + _oci_rxh_of(0x22, 0, numcols, 0)
@@ -14339,12 +14366,24 @@ def encode_fetch_batch_oci(
     counter. To sqlplus 9.2 with its fetch's row header (#2770).
     """
     pre10g = _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
-    out = bytearray(_o9i_fetch_rxh(len(columns)) if pre10g else _oci_rxh())
+    o8i = _OCI_8I_SESSION.get()
+    if o8i:
+        out = bytearray(_o8i_rxh(len(columns), len(rows)))
+    else:
+        out = bytearray(_o9i_fetch_rxh(len(columns)) if pre10g else _oci_rxh())
+    # sqlplus 8.1.7's cells carry 8i's trailer when it fetched by OALL8; by
+    # TTI_FETCH, on a v7 cursor, they are the bare values (captured).
+    if not o8i:
+        cell = _encode_oci_value
+    elif _O9I_FETCH_BY_ALL8.get():
+        cell = _o8i_cell
+    else:
+        cell = _o8i_bare_cell
     for row in rows:
         if len(row) != len(columns):
             raise InterfaceError('row width does not match the column count')
         out += bytes([TTI_RXD]) + b''.join(
-            _encode_oci_value(v, col, i) for i, (v, col) in enumerate(zip(row, columns))
+            cell(v, col, i) for i, (v, col) in enumerate(zip(row, columns))
         )
     if more:
         if pre10g:
@@ -14353,6 +14392,45 @@ def encode_fetch_batch_oci(
     else:
         out += encode_fetch_terminator_oci(sequence)
     return bytes(out)
+
+
+def _o8i_rxh(columns: int, rows: int, *, flags: int = 0x02) -> bytes:
+    # A row header to sqlplus 8.1.7 as 11.2.0.2 sends one (#2770): 8i's
+    # (_O7_RXH, flags 2 in a fetch's, 0x22 in an execute's, the columns as
+    # requests, the rows as iterations), then its vectors, both empty.
+    return _O7_RXH_O8I(
+        {
+            'flags': flags,
+            'requests': columns,
+            'iteration': 0,
+            'iterations': rows,
+            'buffer_length': 0,
+        }
+    ) + _O7_VECTORS_O8I({'bit_vector_length': 0, 'rowid_length': 0})
+
+
+_O8I_RXH_EXECUTE_FLAGS = 0x22
+# A cell's trailer, an sb2 indicator and a ub2 return code: -1 for NULL.
+_O8I_NULL_INDICATOR = 0xFFFF
+
+
+def _o8i_cell(value: object, col: ColumnMeta, slot: int | None = None) -> bytes:
+    # A row's cell to sqlplus 8.1.7 (_O8I_CELL, #2770): the value as 8i frames
+    # it, then the trailer; NULL an empty value and the indicator -1, as
+    # 11.2.0.2 sends it.
+    if value is None:
+        return b'\x00' + _O8I_NULL_CELL_O8I(
+            {'indicator': _O8I_NULL_INDICATOR, 'return_code': 0}
+        )
+    return _o8i_bare_cell(value, col) + _O8I_NULL_CELL_O8I(
+        {'indicator': 0, 'return_code': 0}
+    )
+
+
+def _o8i_bare_cell(value: object, col: ColumnMeta, slot: int | None = None) -> bytes:
+    # A row's value to sqlplus 8.1.7 as 8i frames it, with no trailer: a v7
+    # cursor's row by TTI_FETCH (#2770).
+    return encode_value(_national_wire_value(value, col), col.data_type, _O8I)
 
 
 def _o9i_fetch_rxh(columns: int) -> bytes:
@@ -14522,11 +14600,13 @@ def encode_query_response_oci(
     """
     out = bytearray(encode_describe_oci(columns))
     out += _oci_dcb_tail(len(columns))
+    # sqlplus 8.1.7's rows in an execute's reply are 8i's cells (#2770).
+    cell = _o8i_cell if _OCI_8I_SESSION.get() else _encode_oci_value
     for row in rows:
         if len(row) != len(columns):
             raise InterfaceError('row width does not match the column count')
         out += bytes([TTI_RXD]) + b''.join(
-            _encode_oci_value(v, col, i) for i, (v, col) in enumerate(zip(row, columns))
+            cell(v, col, i) for i, (v, col) in enumerate(zip(row, columns))
         )
     out += _oci_row_status(sequence, more=more)
     return bytes(out)
@@ -22096,6 +22176,28 @@ _O9I_DESCRIBE_COLUMNS_LEAD = 0x51
 _O9I_DESCRIBE_DATE = 7
 
 
+_O8I_DESCRIBE_TO_O8I = wire_schema.compile_encoder(_O8I_DESCRIBE, _O8I)
+_O8I_DESCRIBE_RESERVED = 0x51
+
+
+def _o8i_describe(columns: list[ColumnMeta]) -> bytes:
+    # A query's DCB to sqlplus 8.1.7 as 11.2.0.2 sends it (_O8I_DESCRIBE,
+    # #2770): the preamble and the time, which it fills and the Mirror leaves
+    # zero, the row size, and each column as it describes them to JDBC thin
+    # 9.2 (_o7_describe_column, captured).
+    return _O8I_DESCRIBE_TO_O8I(
+        {
+            'preamble': bytes(_O9I_DESCRIBE_PREAMBLE),
+            'max_row_size': _describe_columns_values_oci(columns)['max_row_size'],
+            'count': len(columns),
+            'reserved': _O8I_DESCRIBE_RESERVED,
+            'columns': [_o7_describe_column(column) for column in columns],
+            'date_length': _O9I_DESCRIBE_DATE,
+            'date': bytes(_O9I_DESCRIBE_DATE),
+        }
+    )
+
+
 def _o9i_describe(columns: list[ColumnMeta]) -> bytes:
     # A query's DCB to sqlplus 9.2: the 10.2 describe's columns at 9.2's
     # layout, without 10.2's trailer, a DATE with a length of 1, as 11.2.0.2
@@ -22229,6 +22331,19 @@ _O9I_CLOSE: wire_schema.Schema = (
     ('n4', 'cursor'),
 )
 _O9I_CLOSE_FROM_OCI = wire_schema.compile_decoder(_O9I_CLOSE, _OCI)
+# sqlplus 8.1.7's TTI_PARSE, at 8i's widths: the cursor, the SQL's pointer, its
+# length (the text's with its NUL), then the SQL, framed as 8i frames text
+# (captured against 11.2.0.2, #2770). The other startup calls carry no
+# pointer, so 9.2's schemas read 8.1.7's too.
+_O8I_PARSE: wire_schema.Schema = (
+    ('const', bytes([TTI_FUN, TTI_PARSE])),
+    ('u8', 'seq'),
+    ('n4', 'cursor'),
+    ('ptr', 'sql_present'),
+    ('n4', 'sql_length'),
+    ('chr', 'sql'),
+)
+_O8I_PARSE_FROM_O8I = wire_schema.compile_decoder(_O8I_PARSE, _O8I)
 # TTI_OPEN's reply, `08` and the cursor, and TTI_TXEN's, `08` and a ub4 2,
 # each before the call's end.
 _O9I_RPA_UB4: wire_schema.Schema = (('const', bytes([TTI_RPA])), ('n4', 'value'))
@@ -22255,10 +22370,12 @@ def is_o9i_startup_call(Body: bytes) -> bool:
 
 def decode_o9i_parse(Body: bytes) -> tuple[int, int, str]:
     """sqlplus 9.2's TTI_PARSE: (its sequence number, the cursor, the SQL,
-    its NUL taken off). Raises :class:`Truncated` on a short call and
+    its NUL taken off); sqlplus 8.1.7's at 8i's widths
+    (:data:`_OCI_8I_SESSION`). Raises :class:`Truncated` on a short call and
     ``ValueError`` on another call."""
+    Decode = _O8I_PARSE_FROM_O8I if _OCI_8I_SESSION.get() else _O9I_PARSE_FROM_OCI
     try:
-        (Call, _) = _O9I_PARSE_FROM_OCI(Body)
+        (Call, _) = Decode(Body)
     except IndexError:
         raise Truncated('TTI_PARSE: cut short') from None
     Sql = bytes(Call['sql']).rstrip(b'\x00').decode('utf-8')
@@ -22328,6 +22445,36 @@ def encode_o9i_failed(Seq: int, Cursor: int, Code: int, Message: str) -> bytes:
 def encode_o9i_closed() -> bytes:
     """TTI_CLOSE answered: the call's end."""
     return encode_o9i_call_end(_o9i_call_status())
+
+
+# sqlplus 8.1.7 runs a statement it parsed on a cursor with TTI_EXEC (its
+# `commit` after the DECODE check): the cursor, the iterations, then a
+# ub4. 11.2.0.2 answers with the status alone (captured, #2770).
+_O8I_EXEC: wire_schema.Schema = (
+    ('const', bytes([TTI_FUN, TTI_EXEC])),
+    ('u8', 'seq'),
+    ('n4', 'cursor'),
+    ('n4', 'iterations'),
+    ('n4', 'field_11'),
+)
+_O8I_EXEC_FROM_O8I = wire_schema.compile_decoder(_O8I_EXEC, _O8I)
+
+
+def decode_o8i_exec(Body: bytes) -> tuple[int, int]:
+    """sqlplus 8.1.7's TTI_EXEC: (its sequence number, the cursor)."""
+    (Call, _) = _O8I_EXEC_FROM_O8I(Body)
+    return Call['seq'], Call['cursor']
+
+
+def encode_o8i_exec_reply(Seq: int, Cursor: int, CommandType: int) -> bytes:
+    """TTI_EXEC answered: the status of the statement it ran."""
+    return encode_o9i_status(
+        call_status=_o9i_call_status(),
+        cursor=Cursor,
+        sql_type=CommandType,
+        call=Seq,
+        iterations=1,
+    )
 
 
 def encode_o9i_txen_reply() -> bytes:
