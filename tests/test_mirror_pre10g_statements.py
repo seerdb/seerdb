@@ -13,7 +13,10 @@ ojdbc14's own calls to 11.2.0.2 against the Mirror, with a backend that gives
 - jdbc14_binds_11g.txt (2026-11-30): statements with binds, array DML, a
   query run again with new binds, and errors of both;
 - jdbc14_errors_11g.txt (2026-11-30): what an error leaves in the statuses
-  after it, on every cursor.
+  after it, on every cursor;
+- jdbc14_blocks_11g.txt (2026-11-30): PL/SQL blocks;
+- jdbc14_lobs_11g.txt (2026-11-30): CLOB, NCLOB and BLOB columns read, and
+  binds into them. The Mirror's locators stand for 11.2.0.2's.
 """
 
 from __future__ import annotations
@@ -48,8 +51,10 @@ from seerdb.common.tns_consts import (
     TNS_MARKER,
     TNS_MARKER_TYPE_BREAK,
     TNS_MARKER_TYPE_RESET,
+    TNS_TYPE_BFILE,
     TNS_TYPE_BLOB,
     TNS_TYPE_CHAR,
+    TNS_TYPE_CLOB,
     TNS_TYPE_DATE,
     TNS_TYPE_NUMBER,
     TNS_TYPE_RAW,
@@ -381,12 +386,63 @@ _P14_RESULTS: dict[str, _Answer] = {
 }
 
 
+# --- ... and for each of the LOBs' ------------------------------------------
+_L14_ROWID = (321610, 4, 1133)
+_CLOB = ColumnMeta(b'C', TNS_TYPE_CLOB, 4000, 0)
+_NCLOB = ColumnMeta(b'N', TNS_TYPE_CLOB, 4000, 0, charset=2000, csfrm=2)
+_BLOB = ColumnMeta(b'B', TNS_TYPE_BLOB, 4000, 0, charset=0, csfrm=0)
+_L14_LONG = (
+    'x' + 'y' * 2999 + 'z' + 'w' * 2999,
+    'n' + 'm' * 2999,
+    bytes.fromhex('0a0b') * 1000,
+)
+_L14_RESULTS: dict[str, _Answer] = {
+    **_NLS_RESULTS,
+    'CREATE TABLE': Result(),
+    **{
+        f'INSERT INTO pyoracle_l14 VALUES ({i}': Result(
+            rowcount=1, last_rowid=_rowid(i - 1, _L14_ROWID)
+        )
+        for i in range(1, 5)
+    },
+    'SELECT id, c, n, b': Result(
+        columns=[_number(b'ID', 9), _CLOB, _NCLOB, _BLOB],
+        rows=[
+            (1, 'small café', 'nsmall', b'\x01\x02\xff'),
+            (2, '', '', b''),
+            (3, None, None, None),
+            (4, *_L14_LONG),
+        ],
+    ),
+    'SELECT c, b': Result(
+        columns=[_CLOB, _BLOB], rows=[('small café', b'\x01\x02\xff')]
+    ),
+    'INSERT INTO pyoracle_l14 (id, c, b)': lambda binds: Result(
+        rowcount=1, last_rowid=_rowid(binds[0] - 1, _L14_ROWID)
+    ),
+    'SELECT id, DBMS_LOB.GETLENGTH(c)': Result(
+        columns=[
+            _number(b'ID', 9),
+            _number(b'DBMS_LOB.GETLENGTH(C)'),
+            _number(b'DBMS_LOB.GETLENGTH(B)'),
+        ],
+        rows=[(5, 10, 3), (6, None, None)],
+    ),
+    'DROP TABLE': Result(),
+}
+
+
 class _BlocksBackend(_Backend):
     # One that parses a statement without running it, as the passthrough
     # does: a block that doesn't compile fails at its call.
     def parse(self, sql: str) -> None:
         if 'nosuchproc' in sql:
             raise _NOSUCHPROC
+
+
+# What a packet of the session's SDU carries when a reply runs on past it:
+# 8192 bytes less the header and the data flags.
+_FULL_PACKET = 8192 - 10
 
 
 def _read(stream: PacketStream) -> tuple[int, bytes]:
@@ -429,8 +485,14 @@ class _Session:
         self.call(_password_call(key, _PASSWORD))
 
     def call(self, body: bytes) -> bytes:
+        # The reply, read on into the packets after while each is full: a
+        # LOB's content spans several.
         self.client.write_packet(TNS_DATA, body)
-        kind, reply = _read(self.client)
+        kind, piece = _read(self.client)
+        reply = piece
+        while kind == TNS_DATA and len(piece) == _FULL_PACKET:
+            kind, piece = _read(self.client)
+            reply += piece
         assert kind == TNS_DATA
         return reply
 
@@ -526,6 +588,11 @@ def _free(cursor: int) -> bytes:
     return bytes([0x03, 0x08, 0x00, 0x01, cursor])
 
 
+# A LOB locator in a row or a LOB call's reply, 11.2.0.2's or the Mirror's: a
+# ub2 length of 84, the version and the kind's flags, then the rest.
+_LOCATOR = re.compile(rb'\x00\x54\x00\x01[\x01\x02\x04][\x0c\x4c].{80}', re.DOTALL)
+
+
 def _replay(session: _Session, exchange: list[tuple[str, bytes]]) -> int:
     """Send each of ojdbc14's calls and compare the Mirror's reply with
     11.2.0.2's; the number of calls checked."""
@@ -534,11 +601,16 @@ def _replay(session: _Session, exchange: list[tuple[str, bytes]]) -> int:
     # ojdbc14 uses the id it is given. So ahead of each open, cursors of the
     # test's own take the free ids below 11.2.0.2's, and are freed after it.
     in_use: set[int] = set()
+    # A LOB's locator is the Mirror's own: each of 11.2.0.2's is the Mirror's
+    # in the same place of a reply, and a call naming it names the Mirror's.
+    locators: dict[bytes, bytes] = {}
     i = 0
     checked = 0
     while i < len(exchange):
         kind, call = exchange[i]
         assert kind == 'call', f'line {i}: {kind}'
+        for theirs_at, mine_at in locators.items():
+            call = call.replace(theirs_at, mine_at)
         if call == bytes.fromhex('030900'):
             break
         if call == _OPEN:
@@ -565,7 +637,15 @@ def _replay(session: _Session, exchange: list[tuple[str, bytes]]) -> int:
             i += 4
             checked += 1
             continue
-        _same_reply(session.call(call), exchange[i + 1][1])
+        want = exchange[i + 1][1]
+        got = session.call(call)
+        given: list[bytes] = _LOCATOR.findall(want)
+        minted: list[bytes] = _LOCATOR.findall(got)
+        assert len(minted) == len(given), f'call {call[:12].hex()}: locators'
+        for theirs_at, mine_at in zip(given, minted):
+            locators[theirs_at] = mine_at
+            got = got.replace(mine_at, theirs_at)
+        _same_reply(got, want)
         checked += 1
         i += 2
     return checked
@@ -650,6 +730,70 @@ def test_ojdbc14s_blocks_are_answered_as_11_2_answers_them() -> None:
     ]
     # The block that doesn't compile never ran: its parse refused it.
     assert not any('nosuchproc' in sql for sql in backend.ran)
+
+
+def test_ojdbc14s_lobs_are_answered_as_11_2_answers_them() -> None:
+    backend = _Backend(_L14_RESULTS)
+    session = _Session(backend)
+    try:
+        checked = _replay(session, _exchange('jdbc14_lobs_11g.txt'))
+    finally:
+        user = session.close()
+    assert user == 'pyo'
+    assert checked == 58
+    # A String and bytes bound into LOB columns, then NULL LOBs.
+    bound = [
+        binds for sql, binds in backend.bound if sql.startswith('INSERT') and binds
+    ]
+    assert bound == [[5, 'bound text', b'\t\x08\x07'], [6, None, None]]
+
+
+def test_a_lob_bind_with_a_value_is_refused() -> None:
+    # A CLOB bound with a locator, which isn't read yet.
+    session = _Session(_Backend({'SELECT 1': Result(columns=_ID, rows=[(1,)])}))
+    try:
+        session.call(bytes.fromhex('0302000100'))
+        call = _ascii_all7(0x8029, 1, 'INSERT INTO t VALUES (:1)', binds=1)
+        oac = _o7_oac(TNS_TYPE_CLOB, 3876, 1, 873)
+        locator = bytes.fromhex('0054') + bytes(84)
+        status = _status(session.refused(call + oac + b'\x07\x56' + locator))
+    finally:
+        session.close()
+    assert status['code'] == ORA_UNSUPPORTED_NETWORK_DATATYPE
+    assert 'a LOB bind' in bytes(status['message']).decode()
+
+
+def test_a_locator_the_mirror_did_not_give_is_invalid() -> None:
+    from seerdb.common.tns import encode_o7_lob_getlen
+
+    session = _Session(_Backend({}))
+    try:
+        locator = bytes.fromhex('0054') + bytes.fromhex('0001020c80') + bytes(79)
+        status = _status(session.refused(encode_o7_lob_getlen(0, locator)))
+    finally:
+        session.close()
+    assert status['code'] == 22275
+
+
+def test_a_lob_is_read_in_parts() -> None:
+    # A READ from an offset, of fewer characters than the LOB holds.
+    from seerdb.common.tns import encode_o7_lob_read
+
+    columns = [_CLOB]
+    session = _Session(
+        _Backend({'SELECT c': Result(columns=columns, rows=[('abcdéf',)])})
+    )
+    try:
+        session.call(bytes.fromhex('0302000100'))
+        session.call(_ascii_all7(0x8021, 1, 'SELECT c FROM t'))
+        rows = session.call(_ascii_all7(0x8050, 1, rows=10))
+        locator = _LOCATOR.findall(rows)[0]
+        reply = session.call(encode_o7_lob_read(0, locator, 3, Offset=4))
+    finally:
+        session.close()
+    assert reply.startswith(bytes.fromhex('0efe0201640201e9020166000800'))
+    at = reply.index(b'\x08' + locator) + 1 + len(locator)
+    assert reply[at : at + 2] == b'\x01\x03'
 
 
 def test_a_blocks_io_vector_is_11_2s() -> None:
@@ -765,15 +909,15 @@ def test_what_is_not_served_yet_is_refused_and_the_session_goes_on(
 
 
 def test_a_column_type_not_served_yet_is_refused() -> None:
-    blob = ColumnMeta(b'B', TNS_TYPE_BLOB, 0, 0, charset=0, csfrm=0)
-    session = _Session(_Backend({'SELECT b': Result(columns=[blob], rows=[(b'x',)])}))
+    bfile = ColumnMeta(b'F', TNS_TYPE_BFILE, 0, 0, charset=0, csfrm=0)
+    session = _Session(_Backend({'SELECT f': Result(columns=[bfile], rows=[(b'x',)])}))
     try:
         session.call(bytes.fromhex('0302000100'))
-        status = _status(session.refused(_ascii_all7(0x8021, 1, 'SELECT b FROM t')))
+        status = _status(session.refused(_ascii_all7(0x8021, 1, 'SELECT f FROM t')))
     finally:
         session.close()
     assert status['code'] == ORA_UNSUPPORTED_NETWORK_DATATYPE
-    assert f'column type {TNS_TYPE_BLOB}' in bytes(status['message']).decode()
+    assert f'column type {TNS_TYPE_BFILE}' in bytes(status['message']).decode()
 
 
 def test_a_cursor_never_opened_is_an_invalid_cursor() -> None:

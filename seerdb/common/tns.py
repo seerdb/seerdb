@@ -19799,22 +19799,32 @@ _O7_CHARACTER_TYPES = frozenset({TNS_TYPE_VARCHAR, TNS_TYPE_CHAR})
 def _o7_describe_column(Col: ColumnMeta) -> dict[str, Any]:
     Name = Col.name
     Character = Col.data_type in _O7_CHARACTER_TYPES
+    (Charset, Csfrm) = (Col.charset, Col.csfrm) if Character else (0, 0)
+    MaxLength = describe_wire_length(Col)
+    if Col.data_type == TNS_TYPE_DATE:
+        # 11.2.0.2 describes a DATE to ojdbc14 with a length of 1 (captured).
+        MaxLength = 1
+    elif Col.data_type in (TNS_TYPE_CLOB, TNS_TYPE_BLOB):
+        # And a LOB with 4000, a CLOB as text of the database's character
+        # set, an NCLOB of the national one (captured).
+        MaxLength = 4000
+        if Col.data_type == TNS_TYPE_CLOB:
+            Character = True
+            National = Col.csfrm == _CSFRM_NCHAR
+            (Charset, Csfrm) = (2000, _CSFRM_NCHAR) if National else (873, 1)
     return {
         'data_type': Col.data_type,
         'flags': 0x80 if Character else 0,
         'precision': Col.precision,
         'scale': Col.scale,
-        # 11.2.0.2 describes a DATE to ojdbc14 with a length of 1 (captured).
-        'max_length': 1
-        if Col.data_type == TNS_TYPE_DATE
-        else describe_wire_length(Col),
+        'max_length': MaxLength,
         'max_array': 0,
         'cont_flags': 0,
         'toid_length': 0,
         'toid': b'',
         'version': 0,
-        'charset': Col.charset if Character else 0,
-        'csfrm': Col.csfrm if Character else 0,
+        'charset': Charset,
+        'csfrm': Csfrm,
         'null_ok': Col.null_ok,
         'name_bytes': min(len(Name), 255),
         # Its bytes too, not characters: 7 for `'CAFÉ'` (captured).
@@ -19937,6 +19947,130 @@ def encode_o7_out_row(Cells: list[bytes]) -> bytes:
     """The row of a block's OUT and IN OUT values: ``07``, then each as
     :func:`encode_o7_cell` gives it."""
     return bytes([TTI_RXD]) + b''.join(Cells)
+
+
+# --- JDBC thin 9.2's LOBs, the server's half (#2770) ------------------------
+# A CLOB, NCLOB or BLOB column's cell is a locator (`_O7_LOB_CELL`); ojdbc14
+# asks its length twice (TTI_LOBOPS GET_LENGTH) and reads it whole (READ),
+# each call naming the locator as the row gave it, and each reply echoing
+# it, then the amount, then the status (captured from 11.2.0.2 on 2026-11-30,
+# PROTOCOL.md §19.8c). A NULL LOB's cell is `00 81 01`, and an empty one's a
+# locator whose length is 0, which ojdbc14 doesn't read.
+_O7_LOB_CELL_TO_THIN = wire_schema.compile_encoder(_O7_LOB_CELL, _THIN)
+_O7_LOBOPS_FROM_THIN = wire_schema.compile_decoder(_O7_LOBOPS, _THIN)
+_O7_LOBOPS_REPLY_TO_THIN = wire_schema.compile_encoder(_O7_LOBOPS_REPLY, _THIN)
+_O7_CLOB_UNIT_TO_THIN = wire_schema.compile_encoder((('n2', 'unit'),), _THIN)
+# A locator as 11.2.0.2's rows carry one: a ub2 length (84) and the body. Its
+# first 12 bytes are the same in every locator of a kind captured -- a CLOB's
+# `02 0c 80` carries the variable-width bit, as a 10g+ locator's does
+# (`mint_temp_lob_locator`) --; then the LOB's id, which counts up from LOB to
+# LOB, the object and column ids and the character set: 873 for a CLOB, 2000
+# for an NCLOB. The rest holds the start of the data, an SCN and a rowid,
+# which ojdbc14 sends back without reading. The Mirror's own carries its
+# mark where the first object id goes and its serial in the id.
+_O7_LOCATOR_LENGTH = 84
+_O7_LOCATOR_HEADS = {
+    'clob': bytes.fromhex('0001020c8000000200000001'),
+    'nclob': bytes.fromhex('0001044c0000000200000001'),
+    'blob': bytes.fromhex('0001010c0000000100000001'),
+}
+_O7_LOCATOR_CHARSETS = {'clob': 873, 'nclob': 2000, 'blob': 0}
+_O7_LOCATOR_MARK = b'seer'
+# A READ's data in chunks of 255 bytes, a CLOB's a chunk per UTF-16 unit.
+_O7_LOB_CHUNK = 255
+
+
+def mint_o7_lob_locator(Kind: str, Serial: int) -> bytes:
+    """A locator for a pre-10g thin client's row (``_O7_LOCATOR_HEADS``): a
+    ``'clob'``, ``'nclob'`` or ``'blob'`` the Mirror knows by ``Serial``, in
+    86 bytes, the ub2 length with them, as 11.2.0.2's are."""
+    Body = (
+        _O7_LOCATOR_HEADS[Kind]
+        + (Serial & 0xFFFFFFFF).to_bytes(6, 'big')
+        + _O7_LOCATOR_MARK.ljust(12, b'\x00')
+        + _O7_LOCATOR_CHARSETS[Kind].to_bytes(2, 'big')
+    ).ljust(_O7_LOCATOR_LENGTH, b'\x00')
+    return _O7_LOCATOR_LENGTH.to_bytes(2, 'big') + Body
+
+
+def o7_lob_locator_serial(Locator: bytes) -> int | None:
+    """The serial of a locator :func:`mint_o7_lob_locator` made, or None for
+    any other."""
+    Body = Locator[2:]
+    if (
+        len(Body) != _O7_LOCATOR_LENGTH
+        or Body[:12] not in _O7_LOCATOR_HEADS.values()
+        or Body[18:22] != _O7_LOCATOR_MARK
+    ):
+        return None
+    return int.from_bytes(Body[12:18], 'big')
+
+
+def encode_o7_lob_cell(Locator: bytes | None) -> bytes:
+    """A LOB column's cell (``_O7_LOB_CELL``): the locator's length, the
+    locator and the indicator 0, or for ``None``, NULL: ``00 81 01``."""
+    if Locator is None:
+        return _O7_LOB_CELL_TO_THIN({'length': 0, 'indicator': -1})
+    return _O7_LOB_CELL_TO_THIN(
+        {'length': len(Locator), 'locator': Locator, 'indicator': 0}
+    )
+
+
+def decode_o7_lobops(Body: bytes) -> dict[str, Any]:
+    """A pre-10g thin client's TTI_LOBOPS call (``_O7_LOBOPS``): the
+    ``operation``, the ``locator`` as the row gave it, the 1-based
+    ``short_source_offset`` and the ``short_amount``. Raises
+    :class:`Truncated` on a short call and ``ValueError`` on one with bytes
+    left over."""
+    try:
+        (Call, Rest) = _O7_LOBOPS_FROM_THIN(Body)
+    except IndexError:
+        raise Truncated('TTI_LOBOPS: cut short') from None
+    if Rest:
+        raise ValueError(f'{len(Rest)} bytes after the TTI_LOBOPS call')
+    Call['locator'] = bytes(Call['locator'])
+    return Call
+
+
+def encode_o7_lobops_reply(Locator: bytes, Amount: int) -> bytes:
+    """A GET_LENGTH's or READ's RPA: ``Locator`` echoed, as the call sent it,
+    then ``Amount`` -- the length, or the amount read -- in characters for a
+    CLOB or an NCLOB, in bytes for a BLOB. The status follows."""
+    Body = Locator[2:]
+    return _O7_LOBOPS_REPLY_TO_THIN(
+        {
+            'locator_length': len(Body),
+            'locator': Body,
+            'short_amount_present': True,
+            'null_lob_present': False,
+            'short_amount': Amount,
+        }
+    )
+
+
+def encode_o7_lob_data(Content: bytes, Kind: str) -> bytes:
+    """A READ's data, ahead of its RPA: ``0e fe``, the chunks and a zero, as
+    11.2.0.2 sends ojdbc14 a LOB's. An NCLOB's UTF-16BE and a BLOB's bytes
+    go in chunks of 255; a CLOB's each UTF-16 unit in a chunk of its own, as
+    a packed ub2: ``02 01 61`` an `a`, ``03 02 04 16`` a `Ж`. Nothing for an
+    empty one."""
+    if not Content:
+        return b''
+    if Kind == 'clob':
+        Units = [
+            _O7_CLOB_UNIT_TO_THIN({'unit': int.from_bytes(Content[At : At + 2], 'big')})
+            for At in range(0, len(Content), 2)
+        ]
+    else:
+        Units = [
+            Content[At : At + _O7_LOB_CHUNK]
+            for At in range(0, len(Content), _O7_LOB_CHUNK)
+        ]
+    return (
+        bytes([TTI_LOB, TNS_LONG_LENGTH_INDICATOR])
+        + b''.join(bytes([len(Unit)]) + Unit for Unit in Units)
+        + b'\x00'
+    )
 
 
 def decode_fv2_exec_response(Data: bytes, Columns: list) -> tuple[list, int]:
