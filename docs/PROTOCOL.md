@@ -579,8 +579,10 @@ Function calls are sent as `TTI_FUN` messages with a function ID byte:
 | Value | Name         | Description                        |
 |-------|--------------|------------------------------------|
 | 2     | TTI_OPEN     | Open cursor                        |
+| 3     | TTI_PARSE    | Parse SQL on a cursor (§19.8f)     |
 | 4     | TTI_EXEC     | Execute statement                  |
 | 5     | TTI_FETCH    | Fetch rows                         |
+| 8     | TTI_CLOSE    | End a cursor's statement (§19.8f)  |
 | 9     | TTI_LOGOFF   | Log off                            |
 | 14    | TTI_COMMIT   | Commit transaction                 |
 | 15    | TTI_ROLLBACK | Rollback transaction               |
@@ -7334,10 +7336,37 @@ Where its replies differ from 11.2.0.2's:
 - a row whose values repeat the row before's goes whole, where 11.2.0.2 names
   the repeats in a bit vector.
 
-sqlplus's own startup queries go another way: `0x02` opens a cursor, `0x03`
-carries the SQL, then `0x47`, `0x05` and `0x08`. They are refused with
-ORA-03115, as the 10.2 path refuses a call it doesn't know. sqlplus then prints
-ORA-01001 and SP2-0557 at startup, and goes on.
+sqlplus's own startup queries go another way, §19.8f.
+
+#### 19.8f sqlplus 9.2's startup queries, the server's half (#2770)
+
+sqlplus 9.2 runs its own queries at startup, `SELECT USER FROM DUAL` and its
+`SYSTEM.PRODUCT_PRIVS` check, through the v7 cursor calls rather than OALL8.
+To 11.2.0.2 they go at 10.2's widths, 8-byte pointers and ub4 counts
+(captured 2026-11-30):
+
+| call | body | 11.2.0.2's reply |
+|---|---|---|
+| `0x02` open (`TTI_OPEN`) | `03 02 seq`, a pointer, zeros | `08`, the cursor (ub4), then the call's end `09 01 00 00 00` |
+| `0x03` parse (`TTI_PARSE`) | `03 03 seq`, the cursor (ub4), a ub4, the SQL's pointer, a ub4 three times the SQL's length, a ub4, then the SQL as a value, NUL-ended | the 9.2 status: the cursor, the command type, the error position, `call` the call's sequence number, `iterations` 1 once the cursor has run a statement |
+| `0x47` ALL7 | `03 47 seq`, the option word (ub4), the cursor (ub4), then the defines | `08`, a count 2 (ub2), the SCN and 0 (ub4s), then the status, `iterations` 1 |
+| `0x05` TTI_FETCH | `03 05 seq`, the cursor, the rows asked | the row header and the rows, then the status; with none, ORA-01403 |
+| `0x08` close (`TTI_CLOSE`) | `03 08 seq`, the cursor (ub4) | the call's end |
+
+Each status word, and the call's end's, is 2 while a transaction is open. The
+second query is parsed on the first's cursor, after its `0x08`, with no new
+`0x02`: the `0x08` ends the statement and leaves the cursor open.
+
+After its `DECODE('A','A','1','2')` check sqlplus calls `0x68`, `TTI_TXEN` by its
+number (§3.2), naming a cursor. 11.2.0.2 answers `08`, a ub4
+2, then the call's end with word 5; what the call asks here isn't known, and
+the Mirror sends the same.
+
+The Mirror's replies differ from 11.2.0.2's where sqlplus doesn't read them:
+the SCN is its own; a fetch that delivers the last row ends it with ORA-01403
+at once, where 11.2.0.2 sends the rows asked and leaves the end for a later
+fetch, which sqlplus doesn't make; that row's header has `02 00` where
+11.2.0.2 has `02 01`; and the end's status counts no rows of the cursor's.
 
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 

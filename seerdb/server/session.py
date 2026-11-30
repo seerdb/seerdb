@@ -109,6 +109,9 @@ from seerdb.common.tns import (
     decode_o7_bind_rows,
     decode_o7_cursor_call,
     decode_o7_lobops,
+    decode_o9i_all7_cursor,
+    decode_o9i_close,
+    decode_o9i_parse,
     decode_ub4,
     encode_batch_errors_status,
     encode_challenge,
@@ -162,8 +165,14 @@ from seerdb.common.tns import (
     encode_o7_out_row,
     encode_o7_rows,
     encode_o7_value,
+    encode_o9i_closed,
+    encode_o9i_executed,
+    encode_o9i_failed,
+    encode_o9i_opened,
+    encode_o9i_parsed,
     encode_o9i_session_reply,
     encode_o9i_status,
+    encode_o9i_txen_reply,
     encode_o9i_version_reply,
     encode_out_bind_reexecute_thin,
     encode_out_bind_response_oci,
@@ -189,6 +198,7 @@ from seerdb.common.tns import (
     fetch_cursor_oci,
     inline_long_after_type_change,
     inline_long_for_defines,
+    is_o9i_startup_call,
     is_reexecute_oci,
     is_version_call_oci,
     kod_system_record,
@@ -299,6 +309,7 @@ from seerdb.common.tns_consts import (
     TTI_ALL7,
     TTI_ALL8,
     TTI_AUTH,
+    TTI_CLOSE,
     TTI_COMMIT,
     TTI_COMOFF,
     TTI_COMON,
@@ -313,9 +324,11 @@ from seerdb.common.tns_consts import (
     TTI_MSG_TYPE_PIGGYBACK,
     TTI_OCCA,
     TTI_OPEN,
+    TTI_PARSE,
     TTI_PING,
     TTI_ROLLBACK,
     TTI_RXD,
+    TTI_TXEN,
     TTI_VERSION,
 )
 from seerdb.common.types import DbZoneDatetime
@@ -2630,6 +2643,71 @@ def _pre10g_refusal(what: str) -> _Pre10gRefusal:
 _O9I_SESSION_CALL = 0x54
 
 
+class _O9iStartupCursors:  # protocol: oracle
+    """sqlplus 9.2's own startup queries -- SELECT USER FROM DUAL, its
+    PRODUCT_PRIVS check -- on the cursors they open (#2770), through the v7
+    cursor calls, each answered as 11.2.0.2 answers it (PROTOCOL.md §19.8f).
+    A query's rows wait for the TTI_FETCH that comes after. A closed cursor
+    stays open for the next parse, as sqlplus parses its second query on its
+    first's, and a parse's status counts an iteration once the cursor has run
+    a statement."""
+
+    def __init__(self) -> None:
+        # Each open cursor's SQL, once parsed, and the cursors that ran one.
+        self.sql: dict[int, str] = {}
+        self.executed: set[int] = set()
+        self.scn = 0
+
+    def answer(
+        self, stream: PacketStream, backend: Backend, body: bytes
+    ) -> tuple[list[ColumnMeta], list[tuple]] | None:
+        # The call answered; a query's columns and rows, for its fetch.
+        write = functools.partial(stream.write_packet, TNS_DATA)
+        function = body[1]
+        try:
+            if function == TTI_TXEN:
+                write(encode_o9i_txen_reply())
+                return None
+            if function == TTI_OPEN:
+                cursor = next(i for i in itertools.count(1) if i not in self.sql)
+                self.sql[cursor] = ''
+                write(encode_o9i_opened(cursor))
+                return None
+            if function == TTI_CLOSE:
+                decode_o9i_close(body)
+                write(encode_o9i_closed())
+                return None
+            if function == TTI_PARSE:
+                (seq, cursor, sql) = decode_o9i_parse(body)
+                self.sql[cursor] = sql
+                ran = cursor in self.executed
+                write(encode_o9i_parsed(seq, cursor, _o9i_command_type(sql), ran))
+                return None
+            (seq, cursor) = decode_o9i_all7_cursor(body)
+        except (Truncated, ValueError, IndexError) as exc:
+            _refuse_unhandled_oci(
+                stream, f'OCI call {body[:2].hex()}: {exc}', _OciSequence()
+            )
+            return None
+        sql = self.sql.get(cursor, '')
+        try:
+            result = backend.execute(sql, ())
+        except BackendError as err:
+            message = err.ora_message + '\n'
+            write(encode_o9i_failed(seq, cursor, err.ora_code, message))
+            return None
+        self.scn += 1
+        self.executed.add(cursor)
+        write(encode_o9i_executed(seq, cursor, _o9i_command_type(sql), self.scn))
+        rows = list(result.rows)
+        return (list(result.columns), rows) if rows else None
+
+
+def _o9i_command_type(sql: str) -> int:
+    # V$SQLCOMMAND's type of `sql`: a query's SELECT, else its DDL verb's.
+    return _SQL_TYPE_SELECT if is_query(sql) else ddl_command_type(sql) or 0
+
+
 def _serve_thin_session(
     stream: PacketStream,
     backend: Backend,
@@ -2968,6 +3046,8 @@ def _serve_oci_session(
     # The last PL/SQL block that handed OUT values back, for sqlplus to run
     # again by cursor id with new IN values (#2041).
     blocks = _OciBlocks()
+    # sqlplus 9.2's own startup queries, on cursors of their own (#2770).
+    startup = _O9iStartupCursors()
     # LOB contents (wire bytes + is_clob + national) the current statement's rows
     # carry, in the order their locators went out; sqlplus drains them with
     # TTI_LOBOPS reads, slicing the current LOB per each read's offset/amount (#405).
@@ -3062,6 +3142,14 @@ def _serve_oci_session(
             as_fetch = o9i_fetch_as_oci(body)
             _O9I_FETCH_BY_ALL8.set(as_fetch is not None)
             body = as_fetch or body
+            if is_o9i_startup_call(body):
+                # Its own startup queries, through the v7 cursor calls; a
+                # query's rows wait for its TTI_FETCH, as a statement's do,
+                # and with none the fetch finds the end.
+                ran = startup.answer(stream, backend, body)
+                if body[1] == TTI_ALL7:
+                    parked = ran
+                continue
         if len(body) >= 2 and body[0] == TTI_FUN:
             if body[1] == TTI_ALL8:
                 streamed = (
