@@ -6988,6 +6988,9 @@ its calls to 11.2.0.2, captured on 2026-11-29 and 2026-11-30:
   `0x20`, define `0x10`, fetch `0x40`, and `0x8000` on every statement that
   isn't a PL/SQL block. A statement with binds sets `0x08` (`0x8029`), and a
   block clears `0x8000` (`0x21`, `0x0429`).
+- **The SQL's length** counts the bytes of its UTF-8 text: 156 for a block of
+  155 characters with an `é` in it. seerdb's client counts characters, as
+  9.2.0.4 reads them (§19.6, #2275).
 - **A query runs at its parse and execute;** the describe and the fetches
   follow. A fetch asks again for the next batch with the same `0x8050` call,
   the same define entries and the same count, 10 by default.
@@ -7046,16 +7049,22 @@ its calls to 11.2.0.2, captured on 2026-11-29 and 2026-11-30:
   the rowid nor the cursor options.
 - **Cursor ids:** the first open gives 2. After a free, the id freed isn't
   always the next one given: open 2, free 2, open 1, open 3, free 3, open 2.
+  The same program run again got open 1, open 2 there.
 - **The describe** names a VARCHAR2 or CHAR column with flag `0x80`, its
   charset and form; other types carry 0 there. It gives a DATE a length of 1,
   a NUMBER literal its own (`SELECT 1 FROM dual`: 2), and a NUMBER of no
-  precision scale -127 (`81 7f`).
+  precision scale -127 (`81 7f`). A column's length is its bytes: 5 for the
+  literal `'café'`, and the name's two lengths both count bytes, 7 and 7 for
+  `'CAFÉ'`.
 - **A TIMESTAMP with no fraction of a second** comes in 7 bytes, as a DATE:
   `07 78 64 01 01 01 01 01` for 2000-01-01 00:00:00.
 
 The Mirror answers each call as above (`decode_o7_all7`, `decode_o7_bind_rows`,
-`encode_o7_rows`, `encode_fv2_status`). It runs a batch one row at a time.
-Compared with 11.2.0.2's replies, its bytes differ in:
+`encode_o7_rows`, `encode_fv2_status`). It runs a batch one row at a time. It
+describes a query once its rows are fetched, each character column at least
+as long as its longest value's bytes (`o7_fit_columns`): a backend counting
+characters, as PostgreSQL's `char(n)` does, gave `'café'` 4, and ojdbc14 failed
+to read its 5 bytes. Compared with 11.2.0.2's replies, its bytes differ in:
 
 - the SCN, which is a counter of the Mirror's own;
 - the position of a statement that succeeded, which it leaves 0;

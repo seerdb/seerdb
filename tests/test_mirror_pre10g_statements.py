@@ -199,7 +199,7 @@ _RESULTS: dict[str, _Answer] = {
 }
 
 # --- ... and for each statement with binds ----------------------------------
-_B14_ROWID = (318615, 4, 908)
+_B14_ROWID = (319567, 4, 924)
 _B14_COLUMNS = [*_COLUMNS, _number(b'RATIO', 0, -127)]
 
 
@@ -268,6 +268,19 @@ _B14_RESULTS: dict[str, _Answer] = {
     'CREATE TABLE': Result(),
     'INSERT INTO pyoracle_b14 (id, name, code': _b14_insert,
     'SELECT id, name, code': _b14_query,
+    # Each literal's length in characters, as the PostgreSQL backend gives
+    # it: 11.2.0.2 describes its bytes, 5 and 6.
+    "SELECT 'café' FROM dual": Result(
+        columns=[ColumnMeta("'CAFÉ'".encode(), TNS_TYPE_CHAR, 4, 4)],
+        rows=[('café',)],
+    ),
+    "SELECT 'naïve', :1 FROM dual": Result(
+        columns=[
+            ColumnMeta("'NAÏVE'".encode(), TNS_TYPE_CHAR, 5, 5),
+            ColumnMeta(b':1', TNS_TYPE_VARCHAR, 4000, 4000),
+        ],
+        rows=[('naïve', 'ü')],
+    ),
     'SELECT :1, :2 + 1, :3 FROM dual': Result(
         columns=[
             _ECHO,
@@ -514,7 +527,7 @@ def test_ojdbc14s_binds_are_answered_as_11_2_answers_them() -> None:
     finally:
         user = session.close()
     assert user == 'pyo'
-    assert checked == 55
+    assert checked == 65
     bound = [binds for _sql, binds in backend.bound if binds]
     # Each type as B14.java set it, a NULL as None.
     assert bound[0] == [
@@ -533,6 +546,9 @@ def test_ojdbc14s_binds_are_answered_as_11_2_answers_them() -> None:
     # The query, then again with new binds on its cursor.
     assert bound[6:8] == [[2, '%t%'], [11, 'batch%']]
     assert bound[8] == ['echo', 41, None]
+    # A bind beside non-ASCII SQL text, whose length counts its bytes.
+    assert bound[9] == ['ü']
+    assert "SELECT 'naïve', :1 FROM dual" in backend.ran
     # The failing batch stopped at its second row.
     assert [row[0] for row in bound[-2:]] == [30, 31]
 

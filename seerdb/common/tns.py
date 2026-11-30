@@ -16194,8 +16194,9 @@ _O7_ALL7_MID = bytes([0, 0, 0x01, 0x01, 0x07, 0x01, 0x01, 0x02, 0])
 # DML's rows (ojdbc14's batches of 3 and 300 send `01 03` and `02 01 2c`,
 # #2245), or an execute's 10 rows a fetch -- and five zero bytes. The binds'
 # descriptors and values, or an execute's defines, follow it. The SQL's length
-# counts characters (#2275), not the bytes the text takes, so the text has no
-# length to decode it by and the schema only encodes.
+# as seerdb's client writes it to 9.2.0.4 counts characters (#2275), not the
+# bytes the text takes, so the text has no length to decode it by and the
+# schema only encodes. ojdbc14 counts bytes, which decode_o7_all7 reads.
 _O7_ALL7: wire_schema.Schema = (
     ('const', bytes([TTI_FUN, TTI_ALL7])),
     ('u8', 'seq'),
@@ -19666,31 +19667,23 @@ _O7_ALL7_TAIL_FROM_THIN = wire_schema.compile_decoder(
 _O7_OAC_FROM_THIN = wire_schema.compile_decoder(_O7_OAC, _THIN)
 
 
-def _utf8_characters(Data: bytes, Count: int) -> tuple[bytes, bytes]:
-    # The first Count characters of UTF-8 Data, and the bytes after them: an
-    # ALL7's SQL length counts characters (#2275).
-    End = 0
-    for _ in range(Count):
-        if End >= len(Data):
-            raise Truncated(f'SQL: {Count} characters, the call ends first')
-        Lead = Data[End]
-        End += 1 if Lead < 0xC0 else 2 if Lead < 0xE0 else 3 if Lead < 0xF0 else 4
-    if End > len(Data):
-        raise Truncated(f'SQL: {Count} characters, the call ends first')
-    return (Data[:End], Data[End:])
-
-
 def decode_o7_all7(Body: bytes) -> dict[str, Any]:
     """A TTI_ALL7 call's fields (``_O7_ALL7``): its option word, cursor, SQL
     (``''`` for none), the rows it asks for, its define entries (``defines``,
     ``_O7_OAC`` each), its bind descriptors (``binds``, ``_O7_OAC`` each) and,
     in ``bind_data``, the bytes after them, the binds' values, which
     :func:`decode_o7_bind_rows` reads. Raises :class:`Truncated` on a call cut
-    short."""
+    short.
+
+    ojdbc14's SQL length counts the bytes of its UTF-8 text: 156 for a block
+    of 155 characters with an ``é`` in it, to 11.2.0.2 (captured, #2770).
+    seerdb's client counts characters, as 9.2.0.4 reads them (#2275)."""
     (Call, Rest) = _O7_ALL7_HEAD_FROM_THIN(Body)
     Sql = b''
     if Call['sql_present']:
-        (Sql, Rest) = _utf8_characters(Rest, Call['sql_length'])
+        if len(Rest) < Call['sql_length']:
+            raise Truncated(f'SQL: {Call["sql_length"]} bytes, the call ends first')
+        (Sql, Rest) = (Rest[: Call['sql_length']], Rest[Call['sql_length'] :])
     (Tail, Rest) = _O7_ALL7_TAIL_FROM_THIN(Rest)
     Defines = []
     Binds = []
@@ -19824,7 +19817,8 @@ def _o7_describe_column(Col: ColumnMeta) -> dict[str, Any]:
         'csfrm': Col.csfrm if Character else 0,
         'null_ok': Col.null_ok,
         'name_bytes': min(len(Name), 255),
-        'name_chars': len(Name.decode('utf-8', 'replace')),
+        # Its bytes too, not characters: 7 for `'CAFÉ'` (captured).
+        'name_chars': len(Name),
         'name': Name,
         'type_schema_length': 0,
         'type_name_length': 0,
@@ -19837,6 +19831,31 @@ def encode_o7_describe_reply(Columns: list[ColumnMeta]) -> bytes:
     return _O7_DESCRIBE_TO_THIN(
         {'count': len(Columns), 'columns': [_o7_describe_column(C) for C in Columns]}
     )
+
+
+def o7_fit_columns(Columns: list[ColumnMeta], Rows: list) -> list[ColumnMeta]:
+    """A query's columns, each character column's length made at least its
+    longest value's bytes. The 9i describe has the byte length alone, which
+    ojdbc14 sizes its buffer by, and a backend counting characters gives too
+    few for text that isn't ASCII: 4 for ``'café'``, whose 5 bytes ojdbc14
+    then fails to read (``failAL32UTF8Conv``). 11.2.0.2 describes it at 5
+    (captured, #2770)."""
+    Out = []
+    for At, Col in enumerate(Columns):
+        if Col.data_type in _O7_CHARACTER_TYPES:
+            Encoding = 'utf-16-be' if Col.csfrm == _CSFRM_NCHAR else 'utf-8'
+            Longest = max(
+                (
+                    len(Row[At].encode(Encoding))
+                    for Row in Rows
+                    if isinstance(Row[At], str)
+                ),
+                default=0,
+            )
+            if Longest > describe_wire_length(Col):
+                Col = replace(Col, data_length=Longest)
+        Out.append(Col)
+    return Out
 
 
 def encode_o7_rows(Cells: list[list[bytes]], Columns: int, Asked: int) -> bytes:

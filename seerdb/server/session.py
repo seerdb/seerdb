@@ -185,6 +185,7 @@ from seerdb.common.tns import (
     kod_xmltype_record,
     max_string_size,
     mint_temp_lob_locator,
+    o7_fit_columns,
     object_lob_contents,
     oci_is_xmltype,
     oci_lob_contents,
@@ -2130,7 +2131,9 @@ class _Pre10gThinSession:
             ]
             if unserved:
                 raise _pre10g_refusal(f'column type {unserved[0]}')
-            state.columns, state.rows = list(result.columns), list(result.rows)
+            state.rows = list(result.rows)
+            # Described after its rows are fetched, so wide enough for them.
+            state.columns = o7_fit_columns(list(result.columns), state.rows)
             return
         state.rows_affected = result.rowcount
         if self.autocommit:
