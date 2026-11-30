@@ -83,9 +83,10 @@ first. Decided in [#1861](https://github.com/seerdb/seerdb/issues/1861).
 ### Clients
 
 The Mirror serves any client that speaks Oracle's thin protocol at the field
-version of Oracle 10.2 or later, and sqlplus (OCI) from 10.2. Oracle 8i and 9i
-clients are not served, but for JDBC thin 9.2 in part at
-`--allowed-logon-version 8` (*Known limits*). What is checked, and how
+version of Oracle 10.2 or later, and sqlplus (OCI) from 10.2. At
+`--allowed-logon-version 8` it serves JDBC thin 9.2 too, all but a few of its
+calls (*Known limits*). sqlplus / OCI 9.2 and Oracle 8i clients are not served
+yet ([#2770](https://github.com/seerdb/seerdb/issues/2770)). What is checked, and how
 (measured 2026-10-31):
 
 | client | checked by | result |
@@ -343,8 +344,7 @@ These are out of the Mirror's scope, by design:
 - Continuous Query Notification;
 - two-phase commit (XA);
 - external (OS) authentication;
-- direct path load;
-- Oracle 8i and 9i clients.
+- direct path load.
 
 ## Installing
 
@@ -1488,9 +1488,10 @@ Oracle on purpose, such as JSON with duplicate keys, it's listed under
 *Deliberate differences from Oracle*.
 
 One limit applies to the Mirror itself, whatever the backend: **the clients it
-serves.** Those are thin clients from 10.2 on, and sqlplus / OCI from 10.2 on.
-Oracle 8i and 9i clients are not served. A thin client from before 10g, such as
-JDBC thin 9.2, is refused with ORA-28040 (*No matching authentication
+serves.** Those are thin clients from 10.2 on, and sqlplus / OCI from 10.2 on,
+and JDBC thin 9.2 at `--allowed-logon-version 8`. sqlplus / OCI 9.2 and Oracle
+8i clients are not served yet. By default a thin client from before 10g, such
+as JDBC thin 9.2, is refused with ORA-28040 (*No matching authentication
 protocol*), as 18c and later refuse it. With `--allowed-logon-version 8` JDBC
 thin 9.2 logs in, as to 11.2.0.2, which the session presents, and its SQL
 statements are served: DDL, DML and queries of NUMBER, VARCHAR2, CHAR, DATE,
