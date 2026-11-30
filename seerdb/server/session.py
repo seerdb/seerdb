@@ -74,6 +74,7 @@ from seerdb.common.tns import (
     _O7_CLOSE_FUNC,
     _O7_FREE_FUNC,
     _O9I_FETCH_BY_ALL8,
+    _OCI_8I_SESSION,
     _SERVER_RUNTIME_CAPS,
     _STATE_KEY_EDITION,
     _THIN_OBJ_LOB_LOCATOR,
@@ -396,6 +397,7 @@ from seerdb.server.handshake import (
     is_ano_negotiation,
     is_pre10g_thin_dty,
     negotiated_tns_version,
+    oci_dty_offers,
     oci_field_version,
     opens_with_oci_ano,
     parse_connect,
@@ -810,9 +812,15 @@ def handle_login(
         if sqlplus:
             stream.send_raw(encode_pro_reply(oci=True, field_version=field_version))
             capabilities = _expect(stream, TNS_DATA, 'DTY')
+            # sqlplus 8.1.7 sends its type table, and is answered 11.2.0.2's,
+            # with no timezone-file version (#2770).
+            offers = oci_dty_offers(capabilities)
+            _OCI_8I_SESSION.set(offers is not None)
             stream.send_raw(
                 encode_oci_dty_reply(
-                    tz_file_version=client_sends_tz_file_version(capabilities)
+                    tz_file_version=offers is None
+                    and client_sends_tz_file_version(capabilities),
+                    offers=offers,
                 )
             )
             # sqlplus's data-type request carries the capability block that says
@@ -824,13 +832,18 @@ def handle_login(
             # -- but an OLDER one sends its own, lower, and must be served at
             # that: sqlplus 11.2 at a 12.1 Mirror cannot use the 12c-band login
             # and failed with ORA-28041 (#1291). A higher one keeps the Mirror's.
-            if (
+            # sqlplus 8.1.7 names none, and speaks 9.2's, 2, in 8i's widths.
+            pre10g = offers is not None or (
                 client_field_version(capabilities) == FIELD_VERSION_9_2
-                and allowed_logon_version > _PRE10G_LOGON_VERSION
-            ):
+            )
+            if pre10g and allowed_logon_version > _PRE10G_LOGON_VERSION:
                 _refuse_oci_pre10g_login(stream)
-            spoken = sqlplus_field_version(
-                capabilities, field_version, min_field_version
+            spoken = (
+                FIELD_VERSION_9_2
+                if offers is not None
+                else sqlplus_field_version(
+                    capabilities, field_version, min_field_version
+                )
             )
             if spoken != field_version:
                 field_version = negotiated = spoken
@@ -3136,6 +3149,15 @@ def _serve_oci_session(
             # stripped, never a piggyback's own (§36.1). Publish it for the
             # encoders the same way the thin path publishes its counter (#842).
             _ENCODE_OCI_CALL_SEQ.set(body[2])
+        if _OCI_8I_SESSION.get() and body[1:2] != bytes([TTI_LOGOFF]):
+            # sqlplus 8.1.7 is served its login, 0x54 and VERSION so far
+            # (#2770). Its other calls are in 8i's forms, which the 9.2 path
+            # below would misread, so each is refused before it is read, and
+            # the session goes on.
+            _refuse_unhandled_oci(
+                stream, f'OCI call {body[:2].hex()} from sqlplus 8.1.7', seq
+            )
+            continue
         if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
             # sqlplus 9.2 fetches with an OALL8, served as 10.2's TTI_FETCH,
             # its reply in the OALL8's form (#2770).

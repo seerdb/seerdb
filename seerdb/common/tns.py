@@ -729,6 +729,11 @@ _ENCODE_OCI_CALL_SEQ = contextvars.ContextVar('encode_oci_call_seq', default=0)
 _ENCODE_TXN_IN_PROGRESS = contextvars.ContextVar(
     'encode_txn_in_progress', default=False
 )
+# Whether the sqlplus being served at field version 2 is 8.1.7, which writes
+# 9.2's calls and reads 9.2's replies in 8i's forms (_O8I's widths, 8i's
+# status, a bare call end), rather than 9.2 (#2770). The Mirror sets it at the
+# type negotiation; the OCI encoders and decoders it concerns read it.
+_OCI_8I_SESSION = contextvars.ContextVar('oci_8i_session', default=False)
 
 # Set while the Mirror answers sqlplus 9.2's fetch that came as an OALL8 of the
 # fetch option alone, where its others come as TTI_FETCH (#2770). 11.2.0.2
@@ -3321,6 +3326,11 @@ _AUTH_FROM_OCI = wire_schema.compile_decoder(
 _AUTH_O8I = wire_schema.compile_encoder(
     (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _AUTH_PAIR)), _O8I
 )
+# The Mirror reads sqlplus 8.1.7's the same way (#2770).
+_AUTH_HEAD_FROM_O8I = wire_schema.compile_decoder(_AUTH_HEAD, _O8I)
+_AUTH_FROM_O8I = wire_schema.compile_decoder(
+    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _AUTH_PAIR)), _O8I
+)
 _AUTH_THIN = wire_schema.compile_encoder(
     (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _AUTH_PAIR)), _THIN
 )
@@ -3373,13 +3383,18 @@ def encode_auth_pair_oci(key: bytes, value: bytes, flags: int = 0) -> bytes:
 
 
 def decode_auth_oci_head(payload: bytes) -> dict[str, Any]:
-    """An OCI OSESSKEY or AUTH's head (_AUTH_HEAD), its pairs left unread."""
-    return _AUTH_HEAD_FROM_OCI(payload, {'user_prefixed': True, 'user_raw': False})[0]
+    """An OCI OSESSKEY or AUTH's head (_AUTH_HEAD), its pairs left unread; at
+    8i's widths from sqlplus 8.1.7 (:data:`_OCI_8I_SESSION`)."""
+    Decode = _AUTH_HEAD_FROM_O8I if _OCI_8I_SESSION.get() else _AUTH_HEAD_FROM_OCI
+    return Decode(payload, {'user_prefixed': True, 'user_raw': False})[0]
 
 
 def decode_auth_oci(payload: bytes) -> dict[str, Any]:
-    """An OCI OSESSKEY or AUTH's fields and pairs (_AUTH_HEAD, _AUTH_PAIR)."""
-    return _AUTH_FROM_OCI(payload, {'user_prefixed': True, 'user_raw': False})[0]
+    """An OCI OSESSKEY or AUTH's fields and pairs (_AUTH_HEAD, _AUTH_PAIR);
+    at 8i's widths from sqlplus 8.1.7 (:data:`_OCI_8I_SESSION`), as seerdb
+    writes it to an 8i server."""
+    Decode = _AUTH_FROM_O8I if _OCI_8I_SESSION.get() else _AUTH_FROM_OCI
+    return Decode(payload, {'user_prefixed': True, 'user_raw': False})[0]
 
 
 _LOBOPS_HEAD_FROM_THIN = wire_schema.compile_decoder(_LOBOPS_HEAD, _THIN)
@@ -6799,14 +6814,11 @@ def encode_version_banner_oci(banner: bytes, release: int = VERSION_11_2_0_2) ->
 
 def _oci_banner(banner: bytes) -> bytes:
     # The version reply's RPA and banner, a DALC value: a ub2 count, a single ub1
-    # chunk, since a banner is well under 254 bytes, and the terminator.
-    return (
-        bytes([TTI_RPA])
-        + len(banner).to_bytes(2, 'little')
-        + bytes([len(banner)])
-        + banner
-        + b'\x00'
-    )
+    # chunk, since a banner is well under 254 bytes, and the terminator. To
+    # sqlplus 8.1.7, in 8i's 64-byte chunks, which end in a zero-length chunk
+    # of their own, before that terminator (#2770, captured).
+    text = _O8I.chr(banner) if _OCI_8I_SESSION.get() else bytes([len(banner)]) + banner
+    return bytes([TTI_RPA]) + len(banner).to_bytes(2, 'little') + text + b'\x00'
 
 
 # The classic sqlplus / thick-OCI OALL8 arrives wrapped in an OCCA (close-cursors)
@@ -11981,6 +11993,56 @@ def encode_fv2_dty_reply() -> bytes:
     return bytes([TTI_DTY]) + encode_dty_table(_DTY_FV2_ENTRIES)
 
 
+# sqlplus 8.1.7 sends its own type table in its DTY request, after the
+# time-zone block, and 11.2.0.2 answers it with its table, in its order and
+# with its types, each type with the conversion and representation the client
+# offered for it, or alone where the client offered none (captured, #2770,
+# PROTOCOL.md §4.2.3). A client's entry is `type conv rep (conv rep)* 00`, its
+# first pair preferred, or `type 00` for a type it doesn't take. 11.2.0.2
+# takes the first pair but for the types it converts only in representation 1,
+# where it takes the first pair in it; a representation of 0 it answers as 1.
+_DTY_FV2_REP_ONE_ONLY = frozenset((32, 33))
+_DTY_DEFAULT_REP = 1
+
+
+def decode_fv2_dty_offers(Table: bytes) -> dict[int, list[tuple[int, int]]]:
+    """A pre-10g OCI client's type table: each type it takes, with the
+    (conversion, representation) pairs it offers, preferred first. Raises
+    :class:`Truncated` on a table cut short."""
+    Offers: dict[int, list[tuple[int, int]]] = {}
+    At = 0
+    try:
+        while Table[At]:
+            (Type, Conv) = (Table[At], Table[At + 1])
+            At += 2
+            if not Conv:
+                continue
+            Pairs = [(Conv, Table[At])]
+            At += 1
+            while Table[At]:
+                Pairs.append((Table[At], Table[At + 1]))
+                At += 2
+            At += 1
+            Offers[Type] = Pairs
+    except IndexError:
+        raise Truncated('DTY type table: cut short') from None
+    return Offers
+
+
+def fv2_dty_table_for(Offers: dict[int, list[tuple[int, int]]]) -> bytes:
+    """11.2.0.2's type table for a pre-10g OCI client that offered
+    ``Offers`` (:func:`decode_fv2_dty_offers`)."""
+    Entries: list[tuple[int, ...]] = []
+    for Type, *_ in _DTY_FV2_ENTRIES:
+        Pairs = [
+            (Conv, Rep or _DTY_DEFAULT_REP) for (Conv, Rep) in Offers.get(Type, [])
+        ]
+        if Type in _DTY_FV2_REP_ONE_ONLY:
+            Pairs = [Pair for Pair in Pairs if Pair[1] == _DTY_DEFAULT_REP]
+        Entries.append((Type, *Pairs[0]) if Pairs else (Type,))
+    return encode_dty_table(Entries)
+
+
 # --- Captured deadbeef / thick-OCI reply templates (opaque, staged here) ---
 # These byte blobs are the sqlplus / thick-OCI (deadbeef) codec's captured 11.2
 # reply templates (OER status envelopes, describe/outbind/version trailers, the
@@ -14383,8 +14445,11 @@ def _oci_error_text(text: bytes) -> bytes:
     Mirror while it reads this one. It follows BIG_CHUNK_CLR, which 18c
     advertises and the Mirror does not (#2042), so the Mirror sends the form
     its own sessions read.
+
+    To sqlplus 8.1.7 (:data:`_OCI_8I_SESSION`), as 8i frames text: the same up
+    to 64 bytes, 64-byte chunks past that (``_O8iCodec.chr``, #2770).
     """
-    return _OCI.value(text)
+    return _O8I.chr(text) if _OCI_8I_SESSION.get() else _OCI.value(text)
 
 
 def encode_error_oci(
@@ -21995,6 +22060,24 @@ _O9I_SESSION_REPLY: wire_schema.Schema = (
     ('n2', 'field_3'),
 )
 _O9I_SESSION_REPLY_TO_O9I = wire_schema.compile_encoder(_O9I_SESSION_REPLY, _O9I)
+# sqlplus 8.1.7 is answered the same, at 8i's widths (captured).
+_O9I_SESSION_REPLY_TO_O8I = wire_schema.compile_encoder(_O9I_SESSION_REPLY, _O8I)
+# And its statuses are 8i's (_O8I_STATUS): 11.2.0.2's to its login calls
+# re-encode byte for byte, every field 0 but the call answered. Without its
+# message, which goes after it as the 9.2 status's does.
+_O8I_STATUS_HEAD_TO_O8I = wire_schema.compile_encoder(_O8I_STATUS[:-1], _O8I)
+_O8I_STATUS_FIELDS = frozenset(
+    name for (kind, name, *_) in _O8I_STATUS if kind in ('n4', 'n2', 'u8')
+)
+
+
+def _o8i_status_head(**fields: int) -> bytes:
+    # A status to sqlplus 8.1.7 without its message: the fields 8i's status
+    # has, the rest 0. 9.2's call status, sequence and constant, which 8i's
+    # lacks, are left out.
+    values: dict[str, Any] = dict.fromkeys(_O8I_STATUS_FIELDS, 0)
+    values.update((k, v) for (k, v) in fields.items() if k in _O8I_STATUS_FIELDS)
+    return _O8I_STATUS_HEAD_TO_O8I(values)
 
 
 # Its statements' replies, from the 10.2 path's own encoders, which write these
@@ -22047,7 +22130,8 @@ def _o9i_describe(columns: list[ColumnMeta]) -> bytes:
 def encode_o9i_status(message: str = '', **fields: int) -> bytes:
     """A status as 11.2.0.2 sends sqlplus 9.2 one (``_O9I_STATUS``): ``code``
     and its ``message``, the ``call`` it answers, and any of its other fields,
-    every one not given 0 but those 11.2.0.2 always sets."""
+    every one not given 0 but those 11.2.0.2 always sets. To sqlplus 8.1.7
+    (:data:`_OCI_8I_SESSION`), 8i's status, ``_O8I_STATUS``."""
     Head = _o9i_status_head(**fields)
     if not fields.get('code'):
         return Head
@@ -22055,10 +22139,13 @@ def encode_o9i_status(message: str = '', **fields: int) -> bytes:
 
 
 def _o9i_status_head(**fields: int) -> bytes:
-    # `_O9I_STATUS` without its message, which goes after it as OCI frames one.
+    # `_O9I_STATUS` without its message, which goes after it as OCI frames one;
+    # to sqlplus 8.1.7, `_O8I_STATUS`'s head.
     unknown = set(fields) - _O9I_STATUS_FIELDS
     if unknown:
         raise ValueError(f'not a status field: {", ".join(sorted(unknown))}')
+    if _OCI_8I_SESSION.get():
+        return _o8i_status_head(**fields)
     values: dict[str, Any] = dict.fromkeys(_O9I_STATUS_FIELDS, 0)
     values.update(_O9I_STATUS_FIXED, **fields)
     values.update(batch_codes=[], batch_offsets=[], batch_messages=[])
@@ -22076,17 +22163,23 @@ def encode_o9i_login_reply(Pairs: list[tuple[bytes, bytes]], Call: int) -> bytes
 def encode_o9i_call_end(CallStatus: int = 1) -> bytes:
     """The end of a call that returns nothing, a logoff's, to sqlplus 9.2:
     ``09 01 00 00 00``, without the sequence 10.2's has; ``CallStatus`` 2
-    while a transaction is open, as a cursor's close has it."""
+    while a transaction is open, as a cursor's close has it. To sqlplus
+    8.1.7, ``09`` alone (captured)."""
+    if _OCI_8I_SESSION.get():
+        return bytes([TTI_STA])
     return _STA_O9I({'call_status': CallStatus, 'has_sequence': False})
 
 
 def encode_o9i_session_reply(SessionId: int, SerialNum: int) -> bytes:
     """The reply to sqlplus 9.2's 0x54: ``_O9I_SESSION_REPLY``, then the call's
     end."""
+    Encode = (
+        _O9I_SESSION_REPLY_TO_O8I
+        if _OCI_8I_SESSION.get()
+        else _O9I_SESSION_REPLY_TO_O9I
+    )
     return (
-        _O9I_SESSION_REPLY_TO_O9I(
-            {'session_id': SessionId, 'serial_num': SerialNum, 'field_3': 0}
-        )
+        Encode({'session_id': SessionId, 'serial_num': SerialNum, 'field_3': 0})
         + encode_o9i_call_end()
     )
 

@@ -1558,6 +1558,38 @@ server's release once after its login, TTI_VERSION (`03 3b`): 11.2.0.2 answers
 with an RPA carrying the banner and the packed release, then a status
 (`encode_version_reply`).
 
+#### 4.2.3 sqlplus 8.1.7's type table (#2770)
+
+sqlplus 8.1.7 (OCI 8.1.7) sends the type table every other sqlplus leaves out.
+Its type request carries:
+- WE8ISO8859P1 (31) as both character sets, then a flag;
+- compile capabilities of two bytes (`06 01`), too short to name a field
+  version;
+- runtime capabilities of two bytes (`02 01`), whose `RCAP_TZ` asks for the
+  time-zone block;
+- the 11-byte time-zone block;
+- then its table, 931 bytes (captured against 11.2.0.2 on 2026-11-30).
+
+Each table entry is one of two forms:
+- `type 00`, for a type it doesn't take;
+- `type conv rep (conv rep)* 00`, a conversion and a representation, its
+  preferred pair first, then any alternatives. A representation of 0 is
+  allowed.
+
+11.2.0.2 answers with `02`, its DB time-zone block, then **its own** table.
+That is the 248 types it gives JDBC thin 9.2 (§19.8), in the same order.
+Each type is answered in one of two ways:
+- with the client's first pair, a representation of 0 answered as 1. Types
+  32 and 33 are the exception: 11.2.0.2 converts those only in
+  representation 1, so it takes the client's alternative there (`20 20 0a 20
+  01` is answered `20 20 01`);
+- alone (`type 00`), where the client offers nothing.
+
+No timezone-file version follows the table. 18c answers with a table of the
+same length, a few entries different. The Mirror builds 11.2.0.2's from the
+request (`decode_fv2_dty_offers`, `fv2_dty_table_for`), and the result matches
+the captured reply byte for byte.
+
 ### 4.3 Session Setup (TTI_FUN/TTI_SESS)
 
 ```
@@ -7367,6 +7399,37 @@ the SCN is its own; a fetch that delivers the last row ends it with ORA-01403
 at once, where 11.2.0.2 sends the rows asked and leaves the end for a later
 fetch, which sqlplus doesn't make; that row's header has `02 00` where
 11.2.0.2 has `02 01`; and the end's status counts no rows of the cursor's.
+
+#### 19.8g sqlplus 8.1.7's login, the server's half (#2770)
+
+11.2.0.2 serves sqlplus 8.1.7 completely: the step 1 script runs as it does
+for sqlplus 9.2 (captured 2026-11-30, the client on the 8i VM). Its ANO
+container is stamped 8.1.6.0 (`08 10 60 00`), below 10, so it is OCI's
+(§4.1.1). After the type round (§4.2.3) it logs in as sqlplus 9.2 does
+(§19.8d): 0x76, then 0x73 with O3LOGON inside, then 0x54, VERSION and 0x54.
+Every call and reply is in 8i's forms (`_O8I`):
+- **widths:** fixed little-endian ub4 / ub2 counts and one-byte pointers;
+  the AUTH calls read with `_AUTH_HEAD` and `_AUTH_PAIR`, as seerdb writes
+  them to an 8i server;
+- **the session key:** 8 bytes, the size the Mirror's O3LOGON already sends.
+  11.2.0.2 gives sqlplus 9.2 16;
+- **statuses:** 8i's, `_O8I_STATUS`, every field 0 but the call answered
+  (`call` 2 for the 0x76, 3 for the 0x73). 11.2.0.2's re-encode byte for
+  byte;
+- **the call's end** is `09` alone, where sqlplus 9.2 gets `09 01 00 00 00`;
+- **the 0x54 reply:** `08`, the session id and serial number as ub4s, a ub2 0,
+  then `09`;
+- **text** goes in 64-byte chunks past 64 bytes (`fe 40 <64> … 00`): the
+  VERSION reply's banner, which ends with the packed release (`00 02 20 0b`),
+  and an error's message.
+
+A wrong password is refused after the 0x73 with ORA-01017. 18c refuses its
+0x76 with ORA-28040, after a break and a reset, and that is the Mirror's
+answer when `--allowed-logon-version` isn't 8.
+
+The Mirror serves sqlplus 8.1.7 this far. Its startup calls and statements are
+refused with ORA-03115, each before the Mirror reads it, and the session goes
+on. sqlplus then prints `Connected to:` and each statement's error.
 
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 
