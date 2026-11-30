@@ -7004,6 +7004,39 @@ def test_a_block_reads_its_binds_back_in_its_own_round_trip(
         backend.close()
 
 
+def test_raise_application_error_takes_a_bind() -> None:
+    # A block of the one call with a bind went the procedure-call path, as a
+    # CALL of a routine PostgreSQL doesn't have: ORA-06550. It is translated
+    # as a block, the bind its local, as one without a bind is.
+    from seerdb.common.tns_consts import TNS_TYPE_VARCHAR
+    from seerdb.server.backend import BackendError, BindVar
+
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        for block, binds, code, message in (
+            (
+                "begin raise_application_error(-20001, 'boom ' || :1); end;",
+                ['here'],
+                20001,
+                'boom here',
+            ),
+            (
+                'begin raise_application_error(-20002, :msg); end;',
+                [BindVar('given', TNS_TYPE_VARCHAR, 32767)],
+                20002,
+                'given',
+            ),
+        ):
+            with pytest.raises(BackendError) as raised:
+                backend.execute(block, binds)
+            assert raised.value.ora_code == code
+            assert raised.value.ora_message.endswith(message)
+        assert backend.execute('SELECT 1 FROM dual').rows == [(1,)]
+    finally:
+        backend.rollback()
+        backend.close()
+
+
 def test_a_blocks_binds_come_back_whichever_way_it_ends() -> None:
     # A block with an EXCEPTION section kept its binds only when its last
     # handler ran: they were saved at the end of the body, which is that
