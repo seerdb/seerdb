@@ -7075,6 +7075,61 @@ to read its 5 bytes. Compared with 11.2.0.2's replies, its bytes differ in:
 A query's error comes at its execute: the Mirror fetches the rows then, and
 the error sets the cursor options to 2.
 
+#### 19.8b ojdbc14's PL/SQL blocks, the server's half (#2770)
+
+Read from ojdbc14's blocks to 11.2.0.2 (captured 2026-11-30):
+- a block without binds;
+- IN binds, run twice;
+- OUT binds of each type and a NULL;
+- IN OUT binds, run twice;
+- a function call through JDBC's `{? = call ...}`;
+- a DML's `SQL%ROWCOUNT`;
+- three errors, each with a block after it.
+
+| call | 11.2.0.2's reply |
+|---|---|
+| `TTI_ALL7`, options `0x21`: a block without binds | the RPA `08 01 02 <SCN> 00`, then the status |
+| `TTI_ALL7`, options `0x0429`, with the binds' descriptors and no values | the I/O vector |
+| `07` and the IN and IN OUT binds' values | a row of the OUT and IN OUT binds' values, then the RPA and the status |
+| `TTI_ALL7`, options `0x0428`, no SQL: the block run again | as `0x0429` |
+
+- **The descriptors** are a statement's (§19.8a), but for a string or bytes,
+  declared at 32767.
+- **The I/O vector** (`_O7_IOV`) is `0b 05 <binds> 00 01 01 00`, then a byte
+  per bind: `0x10` OUT, `0x20` IN, `0x30` IN OUT. For example, `0b 05 01 02 00
+  01 01 00 10 20` for `:1 := UPPER(:2)`.
+  - 11.2.0.2 sets each bind's direction from how the block uses it: IN for
+    `:2` there, and for `RAISE_APPLICATION_ERROR(-20001, 'boom ' || :1)`'s
+    `:1`; IN OUT for `:1 := :1 * 2`; OUT for an assignment's target.
+  - JDBC numbers its binds, and a number used twice is one bind.
+- **A block whose binds are all OUT:** the client sends no values, and the
+  vector, the row of OUT values, the RPA and the status come in one reply.
+- **The row of OUT values** is `07`, then each value as a row's cell
+  (§19.8a): the value and its indicator, `00 81 01` for a NULL.
+- **The status** has rows 1, the command type 47 (PL/SQL EXECUTE) and
+  iterations 1.
+- **Errors:**
+  - A block that doesn't compile (ORA-06550) fails at its call, before any
+    vector. Like a statement's parse error, it sets the cursor options to 2,
+    with iterations 1 and the error's offset.
+  - A block that fails as it runs fails after the values, or at its call when
+    every bind is OUT. Its status has iterations 0, and it clears the cursor
+    options, as a DML's error does.
+  - RAISE_APPLICATION_ERROR's status had warnings `0x41`, which ORA-01476's
+    hadn't.
+  - The message carries the error stack: `ORA-20001: boom here`, then
+    `ORA-06512: at line 1`.
+
+The Mirror answers each call as above (`encode_o7_iov`, `encode_o7_out_row`).
+It sets each bind's direction from the block's text (`plsql_bind_directions`,
+its numbered binds as names). An argument of a routine STANDARD doesn't define
+with IN parameters only is IN OUT, which loses nothing. The block runs with
+every bind a `BindVar`, as a modern client's does.
+
+A backend that can't parse a block without running it, the PostgreSQL one
+among them, has a compile error come after the values. The Mirror leaves the
+warnings 0.
+
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 
 8i's query dialect is **neither** 9i's `TTI_ALL7` four-call sequence (§19.1–19.3)

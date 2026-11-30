@@ -151,7 +151,9 @@ from seerdb.common.tns import (
     encode_o7_cell,
     encode_o7_describe_reply,
     encode_o7_exec_rpa,
+    encode_o7_iov,
     encode_o7_opened,
+    encode_o7_out_row,
     encode_o7_rows,
     encode_o7_value,
     encode_out_bind_reexecute_thin,
@@ -299,6 +301,7 @@ from seerdb.common.tns_consts import (
     TTI_OPEN,
     TTI_PING,
     TTI_ROLLBACK,
+    TTI_RXD,
     TTI_VERSION,
 )
 from seerdb.common.types import DbZoneDatetime
@@ -344,6 +347,7 @@ from seerdb.server.backend import (
     SessionInfo,
     UnsupportedFeature,
     VarcharValue,
+    as_declared_type,
 )
 from seerdb.server.framing import BreakWatch, PacketStream, ProtocolLimitError
 from seerdb.server.handshake import (
@@ -1821,9 +1825,9 @@ def _serve_pre10g_thin_session(
     (captured): the version call; autocommit on and off, commit and rollback;
     cursors opened, closed and freed; and through TTI_ALL7, SQL statements --
     DDL, DML, batches and queries, whose rows go in the batches each fetch
-    asks for. A query's columns and a statement's binds must be of a type
-    served yet: NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP or RAW. PL/SQL blocks,
-    other types and other calls are refused with ORA-03115, and the session
+    asks for -- and PL/SQL blocks. A query's columns and a call's binds must
+    be of a type served yet: NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP or RAW.
+    Other types and other calls are refused with ORA-03115, and the session
     stays open.
     """
     return _Pre10gThinSession(stream, backend).serve(user)
@@ -1860,6 +1864,12 @@ _PRE10G_BIND_TYPES = frozenset(
 # The widest bind it reads: past 4000 bytes a statement's bind is LONG-class,
 # its value sent after the others, which no capture has shown ojdbc14 doing.
 _PRE10G_BIND_LIMIT = 4000
+# A block's: ojdbc14 declares a string or bytes bound to one at 32767.
+_PRE10G_BLOCK_BIND_LIMIT = 32767
+# What a block that doesn't compile fails with, as a parse error does.
+_ORA_PLSQL_COMPILE_ERROR = 6550
+# V$SQLCOMMAND's PL/SQL EXECUTE, a block's command type.
+_SQL_TYPE_PLSQL = 47
 # The longest TTI_ALL7 call a pre-10g thin session reads, as a modern session's
 # messages are bounded (GHSA-5827-wqfh-x2v3).
 _PRE10G_CALL_LIMIT = 1 << 20
@@ -1895,9 +1905,12 @@ class _Pre10gCursor:
 
     def parse(self, sql: str) -> None:
         self.sql = sql
-        self.sql_type = (
-            _SQL_TYPE_SELECT if is_query(sql) else ddl_command_type(sql) or 0
-        )
+        if is_plsql(sql):
+            self.sql_type = _SQL_TYPE_PLSQL
+        elif is_query(sql):
+            self.sql_type = _SQL_TYPE_SELECT
+        else:
+            self.sql_type = ddl_command_type(sql) or 0
         self.close()
 
     def close(self) -> None:
@@ -1912,7 +1925,8 @@ class _Pre10gRefusal(Exception):
     """A pre-10g thin client's call refused: the ORA code and its message, the
     error's offset in the statement, and for a statement that failed, how: a
     DML's rows of binds applied first (``applied``) and the rows they touched,
-    or ``statement`` for any other."""
+    a block failing as it ran (``run_time``), or ``statement`` for any
+    other."""
 
     def __init__(
         self,
@@ -1923,6 +1937,7 @@ class _Pre10gRefusal(Exception):
         applied: int | None = None,
         rows: int = 0,
         statement: bool = False,
+        run_time: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -1931,6 +1946,7 @@ class _Pre10gRefusal(Exception):
         self.applied = applied
         self.rows = rows
         self.statement = statement
+        self.run_time = run_time
 
 
 class _Pre10gThinSession:
@@ -1981,7 +1997,8 @@ class _Pre10gThinSession:
         # A call's error comes after a break and a reset, as 11.2.0.2 sends
         # ojdbc14 one, naming its cursor (captured). A DML that failed counts
         # the rows of binds it applied first, and with none applied leaves no
-        # rowid; any other statement leaves cursor options 2.
+        # rowid; a block failing as it runs counts none and clears the cursor
+        # options; any other statement sets them to 2.
         _break_and_reset(self.stream)
         state = self.cursors.get(self.current)
         iterations = 1
@@ -1990,6 +2007,9 @@ class _Pre10gThinSession:
             iterations = refusal.applied
             if not refusal.applied:
                 self.rowid = dict(_PRE10G_NO_ROWID)
+        elif refusal.run_time:
+            self.cursor_options = 0
+            iterations = 0
         elif refusal.statement:
             self.cursor_options = 2
         self.stream.write_packet(
@@ -2050,7 +2070,8 @@ class _Pre10gThinSession:
         options, cursor = call['options'], call['cursor']
         state = self.cursor(cursor)
         if not options & O7_NOT_PLSQL:
-            raise _pre10g_refusal('PL/SQL blocks')
+            self.block(call, state)
+            return
         for bind in call['binds']:
             if bind['data_type'] not in _PRE10G_BIND_TYPES:
                 raise _pre10g_refusal(f'bind type {bind["data_type"]}')
@@ -2081,11 +2102,12 @@ class _Pre10gThinSession:
         # read on into the packets after this one while it is cut short: a
         # long statement, or a batch's rows, span several at the SDU. An
         # execute sends a row per execution, and one that fetches too asks
-        # for rows in that field, so it sends one.
+        # for rows in that field, so it sends one. A PL/SQL block sends its
+        # values after the I/O vector, not in the call.
         while True:
             try:
                 call = decode_o7_all7(body)
-                if not call['bind_count']:
+                if not call['bind_count'] or not call['options'] & O7_NOT_PLSQL:
                     return call, [[]]
                 count = (
                     call['rows']
@@ -2105,6 +2127,108 @@ class _Pre10gThinSession:
                 body += received[1]
             except ValueError as exc:
                 raise _pre10g_refusal(f'unreadable call: {exc}') from None
+
+    def block(self, call: dict, state: _Pre10gCursor) -> None:
+        # A PL/SQL block, 0x21 without binds, 0x0429 with them and 0x0428 run
+        # again, as 11.2.0.2 serves ojdbc14 one (captured): the I/O vector, the
+        # client's row of IN values when there are any, the block run, then a
+        # row of its OUT values, the RPA and the status. A block whose binds
+        # are all OUT has the vector go with its reply.
+        options, binds = call['options'], call['binds']
+        for bind in binds:
+            if bind['data_type'] not in _PRE10G_BIND_TYPES:
+                raise _pre10g_refusal(f'bind type {bind["data_type"]}')
+            if bind['max_length'] > _PRE10G_BLOCK_BIND_LIMIT:
+                raise _pre10g_refusal(f'a bind of {bind["max_length"]} bytes')
+        if options & TNS_EXEC_OPTION_PARSE:
+            state.parse(call['sql'])
+        if not state.sql:
+            raise _Pre10gRefusal(
+                ORA_INVALID_CURSOR, f'ORA-{ORA_INVALID_CURSOR:05d}: invalid cursor\n'
+            )
+        if not options & TNS_EXEC_OPTION_EXECUTE:
+            raise _pre10g_refusal(f'TTI_ALL7 options {options:#06x}')
+        # The text says each bind's direction; where it can't, IN OUT, which
+        # loses nothing.
+        directions = plsql_bind_directions(state.sql, len(binds), numbered=True)
+        if directions is None:
+            directions = ['IN OUT'] * len(binds)
+        inputs = [b for b, d in zip(binds, directions) if d != 'OUT']
+        head = b''
+        values: list = []
+        if inputs:
+            # Parsed first where the backend can, so a compile error comes at
+            # the call, as 11.2.0.2 sends it, rather than after the values.
+            parse = getattr(self.backend, 'parse', None)
+            if parse is not None:
+                self.block_run(functools.partial(parse, state.sql))
+            self.stream.write_packet(TNS_DATA, encode_o7_iov(directions))
+            values = self.bind_values(inputs)
+        elif binds:
+            head = encode_o7_iov(directions)
+        given = iter(values)
+        bound = [
+            BindVar(
+                None if d == 'OUT' else next(given),
+                _pre10g_bind_type(b),
+                b['max_length'],
+                csfrm=b['csfrm'] or 1,
+            )
+            for b, d in zip(binds, directions)
+        ]
+        result = self.block_run(
+            functools.partial(self.backend.execute, state.sql, bound)
+        )
+        state.close()
+        state.iterations = state.rows_affected = 1
+        if self.autocommit:
+            self.run(self.backend.commit)
+        outs = [
+            _pre10g_out_cell(
+                result.out_binds[i] if i < len(result.out_binds) else None,
+                _pre10g_bind_type(b),
+            )
+            for i, (b, d) in enumerate(zip(binds, directions))
+            if d != 'IN'
+        ]
+        row = encode_o7_out_row(outs) if outs else b''
+        self.scn += 1
+        self.stream.write_packet(
+            TNS_DATA,
+            head
+            + row
+            + encode_o7_exec_rpa(self.scn)
+            + self.status(call['cursor'], state, rows=None),
+        )
+
+    def bind_values(self, binds: list[dict]) -> list:
+        # The client's row of a block's IN and IN OUT values, read on into the
+        # packets after while it is cut short.
+        body = b''
+        while True:
+            received = self.stream.read_packet()
+            if received is None or received[0] != TNS_DATA:
+                raise InterfaceError('the client ended a block part-way')
+            body += received[1]
+            if body[:1] != bytes([TTI_RXD]):
+                raise _pre10g_refusal('a block without its values')
+            try:
+                return decode_o7_bind_rows(body, binds, 1)[0]
+            except Truncated:
+                if len(body) > _PRE10G_CALL_LIMIT:
+                    raise _pre10g_refusal('a call too long') from None
+
+    def block_run(self, call: Callable[[], _Ran]) -> _Ran:
+        # A block's backend call: a compile error (ORA-06550) fails it as a
+        # parse error does a statement, anything else as one at run time.
+        try:
+            return self.run(call)
+        except _Pre10gRefusal as refusal:
+            if refusal.code == _ORA_PLSQL_COMPILE_ERROR:
+                refusal.statement = True
+            else:
+                refusal.run_time = True
+            raise
 
     def execute(self, state: _Pre10gCursor, rows: list[list]) -> None:
         # Run the cursor's statement, a DML once per row of binds, anything
@@ -2248,6 +2372,30 @@ def _pre10g_cell(value: object, column: ColumnMeta) -> bytes:
     if value is None:
         return encode_o7_cell(None)
     return encode_o7_cell(encode_o7_value(value, column.data_type))
+
+
+def _pre10g_bind_type(bind: dict) -> int:
+    # The type a bind's value is of: ojdbc14 binds a number as a VARNUM, which
+    # carries a NUMBER's bytes.
+    data_type = bind['data_type']
+    return TNS_TYPE_NUMBER if data_type == TNS_TYPE_VARNUM else data_type
+
+
+def _pre10g_out_cell(value: object, data_type: int) -> bytes:
+    # A block's OUT value as the type its bind declared, which a backend's
+    # value need not be: a number into a string, text into a NUMBER or RAW, a
+    # date into a TIMESTAMP. An empty string is NULL, as in Oracle.
+    if value is None or value == '':
+        return encode_o7_cell(None)
+    value = as_declared_type(value, data_type)
+    if data_type in (TNS_TYPE_VARCHAR, TNS_TYPE_CHAR) and not isinstance(value, str):
+        value = str(value)
+    elif data_type in (TNS_TYPE_DATE, TNS_TYPE_TIMESTAMP) and not isinstance(
+        value, datetime.datetime
+    ):
+        if isinstance(value, datetime.date):
+            value = datetime.datetime.combine(value, datetime.time())
+    return encode_o7_cell(encode_o7_value(value, data_type))
 
 
 def _pre10g_unsupported(what: str) -> bytes:
