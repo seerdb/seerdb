@@ -26167,6 +26167,10 @@ class PostgresBackend:
             if func is not None and _call_arguments(func.group(3)) is not None:
                 return self._call_function(func, values, sql)
             proc = _PROC_CALL.match(statement)
+            if proc is not None and proc.group(1).upper() == 'RAISE_APPLICATION_ERROR':
+                # No routine of PostgreSQL's: a block translates it, its binds
+                # the block's locals. As a CALL it was ORA-06550 (#2770).
+                return self._run_block(sql, binds)
             if proc is not None:
                 return self._call_procedure(proc, values, sql, binds)
             # Not a call: a block that opens a REF CURSOR into a bind (#1456),
