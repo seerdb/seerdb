@@ -85,8 +85,9 @@ first. Decided in [#1861](https://github.com/seerdb/seerdb/issues/1861).
 The Mirror serves any client that speaks Oracle's thin protocol at the field
 version of Oracle 10.2 or later, and sqlplus (OCI) from 10.2. At
 `--allowed-logon-version 8` it serves JDBC thin 9.2 too, all but a few of its
-calls (*Known limits*). sqlplus / OCI 9.2 and Oracle 8i clients are not served
-yet ([#2770](https://github.com/seerdb/seerdb/issues/2770)). What is checked, and how
+calls (*Known limits*). sqlplus / OCI 9.2 logs in there, but its statements
+are not served yet, nor are Oracle 8i clients
+([#2770](https://github.com/seerdb/seerdb/issues/2770)). What is checked, and how
 (measured 2026-10-31):
 
 | client | checked by | result |
@@ -96,6 +97,7 @@ yet ([#2770](https://github.com/seerdb/seerdb/issues/2770)). What is checked, an
 | sqlplus 10.2 and 23.26 | `tools/sqlplus_survey.py`, compared with sqlplus against Oracle directly | the subset sqlplus uses for real database work |
 | JDBC thin 11.2 (ojdbc6 11.2.0.3) | hand-run Java programs over PostgreSQL, compared with the same programs against 11.2.0.2 (2026-11-28) | login, DDL and DML, queries, LOB columns (CLOB, NCLOB, BLOB, empty and NULL), temporary LOBs and LOB OUT binds, in the clear and under `--encryption requested` (AES-256 with SHA1, the strongest checksum it offers) |
 | JDBC thin 9.2 (ojdbc14), at `--allowed-logon-version 8` | hand-run Java programs over PostgreSQL and through a passthrough over 23ai, compared with the same programs against 11.2.0.2 (2026-11-29, 2026-11-30) | login, DDL, DML and its row counts, queries of NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP and RAW columns, NULLs, binds of those types, batches, PL/SQL blocks with IN, OUT and IN OUT binds, CLOB, NCLOB and BLOB columns read through `getClob` / `getBlob`, NULL LOB binds, commit and rollback, errors; not yet LOBs bound with a value, LOB writes, or other types |
+| sqlplus 9.2, at `--allowed-logon-version 8` | sqlplus on the 9i VM over PostgreSQL and through a passthrough over 23ai, compared with the same script against 11.2.0.2 (2026-11-30) | login, a wrong password, and EXIT; its statements are refused with ORA-03115 |
 
 - **Excluded from python-oracledb's run:** some feature areas aren't served at
   all (*Not served* below), so their test files are left out. Over PostgreSQL,
@@ -1489,10 +1491,12 @@ Oracle on purpose, such as JSON with duplicate keys, it's listed under
 
 One limit applies to the Mirror itself, whatever the backend: **the clients it
 serves.** Those are thin clients from 10.2 on, and sqlplus / OCI from 10.2 on,
-and JDBC thin 9.2 at `--allowed-logon-version 8`. sqlplus / OCI 9.2 and Oracle
-8i clients are not served yet. By default a thin client from before 10g, such
-as JDBC thin 9.2, is refused with ORA-28040 (*No matching authentication
-protocol*), as 18c and later refuse it. With `--allowed-logon-version 8` JDBC
+and JDBC thin 9.2 at `--allowed-logon-version 8`. sqlplus / OCI 9.2 logs in
+there, its 0x54 and VERSION calls answered, and each statement is refused with
+ORA-03115, the session going on. Oracle 8i clients are not served yet. By
+default a client from before 10g, JDBC thin 9.2 or sqlplus 9.2, is refused
+with ORA-28040 (*No matching authentication protocol*), as 18c and later
+refuse it. With `--allowed-logon-version 8` JDBC
 thin 9.2 logs in, as to 11.2.0.2, which the session presents, and its SQL
 statements are served: DDL, DML and queries of NUMBER, VARCHAR2, CHAR, DATE,
 TIMESTAMP and RAW columns, with binds of those types and batches, and PL/SQL

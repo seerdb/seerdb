@@ -99,6 +99,7 @@ from seerdb.common.tns import (
     _carried_cell,
     _physical_rowid,
     ddl_command_type,
+    decode_auth_oci,
     decode_bfile_locator,
     decode_client_piggyback,
     decode_marker_type,
@@ -160,6 +161,10 @@ from seerdb.common.tns import (
     encode_o7_out_row,
     encode_o7_rows,
     encode_o7_value,
+    encode_o9i_call_end,
+    encode_o9i_session_reply,
+    encode_o9i_status,
+    encode_o9i_version_reply,
     encode_out_bind_reexecute_thin,
     encode_out_bind_response_oci,
     encode_out_bind_response_thin,
@@ -318,11 +323,14 @@ from seerdb.server.auth import (
     AuthWalk,
     derive_conn_key,
     encode_challenge_oci,
+    encode_o3logon_result_oci,
+    encode_o3logon_sesskey_oci,
     encode_result_oci,
     find_fast_auth_osesskey,
     is_token_auth,
     make_challenge,
     make_o3logon_challenge,
+    o3logon_session_ids,
     parse_auth_alter_session,
     parse_auth_alter_session_oci,
     parse_auth_app_context,
@@ -702,6 +710,10 @@ def handle_login(
     # form of the data-type round (#265, §4.1.1). Each reply below answers the
     # round it is named for.
     sqlplus = opens_with_oci_ano(first)
+    # sqlplus 9.2 speaks field version 2. At --allowed-logon-version 8 it is
+    # served, as 11.2.0.2 serves it (#2770).
+    if sqlplus and allowed_logon_version <= _PRE10G_LOGON_VERSION:
+        min_field_version = FIELD_VERSION_9_2
     if sqlplus:
         # sqlplus is served without end-of-response, whatever the ACCEPT said.
         # A live 23ai marks its replies to sqlplus only on the fast-auth path
@@ -798,6 +810,11 @@ def handle_login(
             # -- but an OLDER one sends its own, lower, and must be served at
             # that: sqlplus 11.2 at a 12.1 Mirror cannot use the 12c-band login
             # and failed with ORA-28041 (#1291). A higher one keeps the Mirror's.
+            if (
+                client_field_version(capabilities) == FIELD_VERSION_9_2
+                and allowed_logon_version > _PRE10G_LOGON_VERSION
+            ):
+                _refuse_oci_pre10g_login(stream)
             spoken = sqlplus_field_version(
                 capabilities, field_version, min_field_version
             )
@@ -835,6 +852,10 @@ def handle_login(
         if sqlplus
         else parse_osesskey(osesskey, field_version)
     ).decode('utf-8')
+    if sqlplus and field_version < FIELD_VERSION_10_2:
+        # sqlplus 9.2, which logs in with O3LOGON (#2770).
+        _handle_oci_o3logon_login(stream, backend, user, request.service_name)
+        return user, True, None, field_version, 0
     # Hand the client's declared session identity to the backend BEFORE it
     # authenticates: that is where a passthrough opens its upstream connection,
     # and program / machine / terminal / osuser are login-time attributes there
@@ -1258,11 +1279,15 @@ def sqlplus_field_version(
     does -- sqlplus 23.26 sends 27 -- so a higher version keeps the Mirror's own.
     An older sqlplus sends its own, lower one, and is served at that: sqlplus
     11.2 at a 12.1 Mirror cannot use the 12c-band login (#1291). A block that
-    cannot be read keeps the Mirror's version too.
+    cannot be read keeps the Mirror's version too. sqlplus 9.2 is served at 2
+    when ``min_field_version`` says so, at --allowed-logon-version 8 (#2770);
+    a version between, 10.1's, never.
     """
     spoken = client_field_version(capabilities)
     if spoken is None or spoken >= field_version:
         return field_version
+    if spoken == min_field_version == FIELD_VERSION_9_2:
+        return spoken
     floor = max(min_field_version, _OCI_MIN_FIELD_VERSION)
     if spoken < floor:
         raise InterfaceError(
@@ -1321,6 +1346,7 @@ def _deny_login(
     sqlplus: bool = False,
     call_sequence: int = 0,
     pre10g: bool = False,
+    oci92_call: int = 0,
 ) -> NoReturn:
     # Reject a login the way Oracle does — an OER in place of the next auth
     # reply, which the client raises out of connect() — then drop the
@@ -1343,6 +1369,13 @@ def _deny_login(
         # status it reads: 11.2.0.2 answers its bad password so (#2770).
         _break_and_reset(stream)
         stream.write_packet(TNS_DATA, encode_fv2_error(ora_code, text))
+    elif oci92_call:
+        # And sqlplus 9.2, in a 9.2 OCI client's status, naming the login call
+        # it answers (#2770).
+        _break_and_reset(stream)
+        stream.write_packet(
+            TNS_DATA, encode_o9i_status(text, code=ora_code, call=oci92_call)
+        )
     elif sqlplus:
         # sqlplus reads a refusal in its own dialect, after the break / reset
         # marker exchange a live server opens it with. A thin OER is lost on it:
@@ -1374,6 +1407,20 @@ def _refuse_pre10g_login(stream: PacketStream) -> NoReturn:
         TNS_DATA, encode_fv2_error(ORA_NO_MATCHING_AUTH_PROTOCOL, _PRE10G_LOGIN_REFUSAL)
     )
     raise InterfaceError('refused a pre-10g login (O3LOGON) with ORA-28040')
+
+
+def _refuse_oci_pre10g_login(stream: PacketStream) -> NoReturn:
+    # sqlplus 9.2's login refused, as 18c refuses it (captured, #2770): its type
+    # round answered, its 0x76 read, then a break and a reset, the client's
+    # reset, and ORA-28040 in a 9.2 OCI client's status.
+    _expect_login_message(stream, 'OSESSKEY')
+    _deny_login(
+        stream,
+        'a pre-10g login (O3LOGON)',
+        ora_code=ORA_NO_MATCHING_AUTH_PROTOCOL,
+        message=_PRE10G_LOGIN_REFUSAL,
+        oci92_call=2,
+    )
 
 
 # The session strings of an O3LOGON call, by the name a backend knows each by.
@@ -1453,6 +1500,63 @@ def _handle_o3logon_login(
     stream.write_packet(TNS_DATA, encode_fv2_error(0, ''))
     logger.info('login OK (O3LOGON): %s', user)
     return user
+
+
+def _handle_oci_o3logon_login(
+    stream: PacketStream, backend: Backend, user: str, service_name: str | None
+) -> None:
+    """Log sqlplus 9.2 in, as 11.2.0.2 does (#2770): OCI's 0x76 and 0x73, its
+    0x76 already read, with O3LOGON inside. The 0x76 is answered with the
+    session key, and the 0x73, which carries the password, with the result.
+    11.2.0.2 gives sqlplus 9.2 a 16-byte key; it takes the 8-byte one JDBC thin
+    9.2 gets. Refusals and the decoy secret are as in the other logins."""
+    if lockout.is_locked(user):
+        _deny_login(
+            stream,
+            f'locked: {user!r}',
+            ora_code=ORA_ACCOUNT_LOCKED,
+            message=f'ORA-{ORA_ACCOUNT_LOCKED:05d}: the account is locked\n',
+            oci92_call=2,
+        )
+    secret = backend.authenticate(user)
+    known = secret is not None
+    if secret is None:
+        secret = _decoy_secret(user)
+    session, key = make_o3logon_challenge(user, secret)
+    stream.write_packet(TNS_DATA, encode_o3logon_sesskey_oci(key))
+    auth_body = _expect_login_message(stream, 'AUTH')
+    try:
+        pairs = {
+            bytes(pair['key']): bytes(pair['value'])
+            for pair in decode_auth_oci(auth_body)['pairs']
+        }
+    except (IndexError, Truncated, ValueError) as exc:
+        raise InterfaceError(f'unreadable AUTH call: {exc}') from None
+    if not known or not verify_o3logon_password(
+        session, pairs.get(b'AUTH_PASSWORD', b''), secret
+    ):
+        time.sleep(lockout.failed(user))
+        _deny_login(
+            stream,
+            f'wrong password or no such user: {user!r}',
+            message=_PRE10G_BAD_PASSWORD,
+            oci92_call=3,
+        )
+    lockout.succeeded(user)
+    _open_backend_session(
+        stream, backend, True, auth_body, FIELD_VERSION_9_2, service_name
+    )
+    # The session settings it asked for as it logged in, its time zone among
+    # them, as for a modern sqlplus (#2763).
+    statement = parse_auth_alter_session_oci(auth_body)
+    alter_session = getattr(backend, 'alter_session', None)
+    if statement and alter_session is not None:
+        try:
+            alter_session(statement)
+        except Exception as exc:  # noqa: BLE001 - never fail a good login
+            logger.info('login ALTER SESSION refused: %s', exc)
+    stream.write_packet(TNS_DATA, encode_o3logon_result_oci())
+    logger.info('login OK (O3LOGON, OCI): %s', user)
 
 
 # 11.2.0.2's words for a refused JDBC thin 9.2 login (captured).
@@ -1776,7 +1880,9 @@ def serve_session(
     )
     stream.settimeout(None)
     stream.allow_session_messages()
-    if not sqlplus and negotiated is not None and negotiated < FIELD_VERSION_10_2:
+    if negotiated is not None and negotiated < FIELD_VERSION_10_2:
+        if sqlplus:
+            return _Pre10gOciSession(stream).serve(user)
         return _serve_pre10g_thin_session(stream, backend, user)
     identity = _backend_identity(backend, identity)
     advertised = field_version
@@ -2516,6 +2622,76 @@ def _pre10g_refusal(what: str) -> _Pre10gRefusal:
         f'ORA-{ORA_UNSUPPORTED_NETWORK_DATATYPE:05d}: unsupported network '
         f'datatype or representation ({what})\n',
     )
+
+
+# The call sqlplus 9.2 makes before and after VERSION (captured; what it asks
+# isn't known, #2770).
+_O9I_SESSION_CALL = 0x54
+# A 9.2 OCI status's call status for an error (captured).
+_O9I_CALL_STATUS_ERROR = 5
+
+
+class _Pre10gOciSession:
+    """sqlplus 9.2's calls after its O3LOGON login (#2770), until its logoff or
+    EOF.
+
+    The session presents 11.2.0.2, as to JDBC thin 9.2, and answers as
+    11.2.0.2 answers sqlplus 9.2 (captured): its 0x54, before and after
+    VERSION, with the session's id and serial number; VERSION with 11.2.0.2's
+    banner; and its logoff. Its statements aren't served yet: each call, a
+    piggyback's too, is refused with ORA-03115 after a break and a reset, as
+    11.2.0.2 sends it an error, and the session goes on.
+    """
+
+    def __init__(self, stream: PacketStream) -> None:
+        self.stream = stream
+
+    def serve(self, user: str) -> str:
+        _DECODE_FIELD_VERSION.set(FIELD_VERSION_9_2)
+        _ENCODE_FIELD_VERSION.set(FIELD_VERSION_9_2)
+        write = functools.partial(self.stream.write_packet, TNS_DATA)
+        while True:
+            received = self.stream.read_packet()
+            if received is None:
+                return user
+            packet_type, body = received
+            if packet_type != TNS_DATA:
+                # A marker the client sends unasked has nothing to answer.
+                continue
+            function = (
+                body[1] if body[:1] == bytes([TTI_FUN]) and len(body) > 1 else None
+            )
+            if function == TTI_LOGOFF:
+                write(encode_o9i_call_end())
+                return user
+            if function == _O9I_SESSION_CALL:
+                write(encode_o9i_session_reply(*o3logon_session_ids()))
+            elif function == TTI_VERSION:
+                identity = IDENTITY_11_2
+                write(encode_o9i_version_reply(identity.banner, identity.version_no))
+            else:
+                self.refuse(body, function)
+
+    def refuse(self, body: bytes, function: int | None) -> None:
+        # The status names the call it answers by its sequence number: a
+        # function call's, or behind a piggyback, the call after it, which
+        # takes the next (captured).
+        sequence = body[2] if len(body) > 2 else 0
+        if body[:1] == bytes([TTI_MSG_TYPE_PIGGYBACK]):
+            sequence = (sequence + 1) & 0xFF
+        what = f'function {function:#04x}' if function is not None else 'message'
+        logger.info('sqlplus 9.2: unhandled %s; refusing', what)
+        _break_and_reset(self.stream)
+        self.stream.write_packet(
+            TNS_DATA,
+            encode_o9i_status(
+                f'ORA-{ORA_UNSUPPORTED_NETWORK_DATATYPE:05d}: unsupported network '
+                f'datatype or representation ({what})\n',
+                code=ORA_UNSUPPORTED_NETWORK_DATATYPE,
+                call_status=_O9I_CALL_STATUS_ERROR,
+                call=sequence,
+            ),
+        )
 
 
 def _serve_thin_session(

@@ -176,10 +176,12 @@ _ACCEPT_CONN_ID_LEN = 16
 # container magic (0xDEADBEEF) instead of TTI_PRO (0x01); the Mirror must answer
 # that request in the matching `deadbeef` dialect (#265).
 #
-# The version a client stamps its ANO container with: sqlplus / OCI's is zero,
-# a thin client's is its own release, 11.2.0.2 for python-oracledb and 10.2 for
-# JDBC thin 11.2 (#2854).
-_OCI_ANO_VERSION = bytes(4)
+# The version a client stamps its ANO container with: sqlplus / OCI's is zero
+# from 10.2 on, a thin client's is its own release, 11.2.0.2 for python-oracledb
+# and 10.2 for JDBC thin 11.2 (#2854). sqlplus 9.2 stamps its own too, 9.2.0.4
+# (`09 20 04 00`), and no thin client that negotiates ANO is older than 10g:
+# JDBC thin 9.2 sends none (#2770). So a stamp's first byte below 10 is OCI's.
+_THIN_ANO_FIRST_RELEASE = 0x0A
 
 
 def opens_with_oci_ano(first: bytes) -> bool:
@@ -198,9 +200,16 @@ def opens_with_oci_ano(first: bytes) -> bool:
     negotiates ANO stamps its own release there, which is how the two are told
     apart (:func:`is_ano_negotiation`). JDBC thin 11.2 opens with the container
     too, stamped 10.2 (``0a 20 00 00``), and taken for sqlplus it was answered
-    sqlplus's type reply and hung (#2854).
+    sqlplus's type reply and hung (#2854). sqlplus 9.2 stamps its own release,
+    9.2.0.4, and taken for a thin client it was answered a thin client's ANO
+    and PRO replies (#2770): a stamp from before 10g is OCI's.
     """
-    return first[:4] == ano.ANO_MAGIC_BYTES and first[6:10] == _OCI_ANO_VERSION
+    # Zero, OCI's stamp from 10.2 on, is below it too.
+    return (
+        first[:4] == ano.ANO_MAGIC_BYTES
+        and len(first) >= 10
+        and first[6] < _THIN_ANO_FIRST_RELEASE
+    )
 
 
 _SERVICE_RE = re.compile(rb'\(SERVICE_NAME\s*=\s*([^)\s]+)', re.IGNORECASE)
@@ -583,12 +592,13 @@ def is_ano_negotiation(pro_body: bytes) -> bool:
     (vs a TTI_PRO or the sqlplus/OCI ANO, both handled by other paths).
 
     A thin client stamps the container with its own release, and sqlplus with
-    zero (:func:`opens_with_oci_ano`). Any release counts, not only
-    python-oracledb's 11.2.0.2: JDBC thin 11.2 stamps 10.2 (#2854)."""
+    zero, or 9.2 with its own (:func:`opens_with_oci_ano`). Any release from
+    10g counts, not only python-oracledb's 11.2.0.2: JDBC thin 11.2 stamps 10.2
+    (#2854)."""
     return (
         pro_body[:4] == ano.ANO_MAGIC_BYTES
         and len(pro_body) >= 10
-        and pro_body[6:10] != _OCI_ANO_VERSION
+        and not opens_with_oci_ano(pro_body)
     )
 
 
@@ -672,7 +682,7 @@ def encode_oci_dty_reply(
 
 # What follows the capabilities in sqlplus's type request: the 11-byte time-zone
 # block, then a ub4 timezone-file version from 11.2 on, then the national
-# charset as a little-endian ub2.
+# charset as a little-endian ub2 from 10.2 on.
 _TYPE_REQUEST_TZ_BLOCK = 11
 _TYPE_REQUEST_NCHARSET = 2
 
@@ -683,14 +693,15 @@ def client_sends_tz_file_version(type_request: bytes) -> bool:
 
     Behind the compile and runtime capabilities sqlplus 11.2 sends the time-zone
     block, a ub4 timezone-file version and the national charset (17 bytes);
-    sqlplus 10.2 sends the block and the charset only (13). A request that cannot
-    be read keeps the 11.2 form, which every client the Mirror served before
-    received.
+    sqlplus 10.2 sends the block and the charset only (13), and sqlplus 9.2 the
+    block alone (11), and 11.2.0.2 sends neither a version: given one, sqlplus
+    9.2 answered with a break (#2770). A request that cannot be read keeps the
+    11.2 form, which every client the Mirror served before received.
     """
     head = decode_dty_request_head(type_request)
     if head is None or 'runtime_caps' not in head[0]:
         return True
-    return len(head[1]) != _TYPE_REQUEST_TZ_BLOCK + _TYPE_REQUEST_NCHARSET
+    return len(head[1]) > _TYPE_REQUEST_TZ_BLOCK + _TYPE_REQUEST_NCHARSET
 
 
 def client_field_version(dty_body: bytes) -> int | None:
