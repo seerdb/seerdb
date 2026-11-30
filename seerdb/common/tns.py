@@ -320,6 +320,7 @@ from seerdb.common.tns_consts import (
     TNS_TYPE_TIMESTAMPTZ,
     TNS_TYPE_UROWID,
     TNS_TYPE_VARCHAR,
+    TNS_TYPE_VARNUM,
     TNS_TYPE_VECTOR,
     TTI_ALL7,
     TTI_ALL8,
@@ -19682,25 +19683,65 @@ def _utf8_characters(Data: bytes, Count: int) -> tuple[bytes, bytes]:
 def decode_o7_all7(Body: bytes) -> dict[str, Any]:
     """A TTI_ALL7 call's fields (``_O7_ALL7``): its option word, cursor, SQL
     (``''`` for none), the rows it asks for, its define entries (``defines``,
-    ``_O7_OAC`` each) and, in ``binds``, the bytes of its binds, which the
-    Mirror does not read yet. Raises :class:`Truncated` on a call cut short."""
+    ``_O7_OAC`` each), its bind descriptors (``binds``, ``_O7_OAC`` each) and,
+    in ``bind_data``, the bytes after them, the binds' values, which
+    :func:`decode_o7_bind_rows` reads. Raises :class:`Truncated` on a call cut
+    short."""
     (Call, Rest) = _O7_ALL7_HEAD_FROM_THIN(Body)
     Sql = b''
     if Call['sql_present']:
         (Sql, Rest) = _utf8_characters(Rest, Call['sql_length'])
     (Tail, Rest) = _O7_ALL7_TAIL_FROM_THIN(Rest)
     Defines = []
-    if not Call['bind_count']:
-        for _ in range(Call['define_count']):
-            (Define, Rest) = _O7_OAC_FROM_THIN(Rest)
-            Defines.append(Define)
+    Binds = []
+    try:
+        # An execute with binds sends their descriptors and no defines.
+        for _ in range(Call['bind_count']):
+            (Bind, Rest) = _O7_OAC_FROM_THIN(Rest)
+            Binds.append(Bind)
+        if not Call['bind_count']:
+            for _ in range(Call['define_count']):
+                (Define, Rest) = _O7_OAC_FROM_THIN(Rest)
+                Defines.append(Define)
+    except IndexError:
+        raise Truncated('TTI_ALL7: its descriptors cut short') from None
     return {
         **Call,
         **Tail,
         'sql': bytes(Sql).decode('utf-8'),
         'defines': Defines,
-        'binds': bytes(Rest) if Call['bind_count'] else b'',
+        'binds': Binds,
+        'bind_data': bytes(Rest) if Call['bind_count'] else b'',
     }
+
+
+def decode_o7_bind_rows(
+    Data: bytes, Binds: list[dict[str, Any]], Count: int
+) -> list[list]:
+    """The ``Count`` rows of bind values after an ALL7's bind descriptors
+    (``Binds``): each a TTI_RXD and a value per bind, read as the 10g+ server
+    reads them -- one row for an execute, one per row of an array DML
+    (captured, ojdbc14 to 11.2.0.2, #2770). A VARNUM, which ojdbc14 binds a
+    number as, carries a NUMBER's bytes. Raises :class:`Truncated` on fewer
+    rows, or a row cut short: the rest is in the packets after."""
+    Types = [
+        (
+            TNS_TYPE_NUMBER if B['data_type'] == TNS_TYPE_VARNUM else B['data_type'],
+            B['csfrm'],
+            B['max_length'],
+            b'',
+        )
+        for B in Binds
+    ]
+    try:
+        (Rows, _) = _read_bind_rows(
+            Data, Types, [0] * len(Types), list(range(len(Types)))
+        )
+    except IndexError:
+        raise Truncated('TTI_ALL7: its bind values cut short') from None
+    if len(Rows) < Count:
+        raise Truncated(f'TTI_ALL7: {len(Rows)} of {Count} rows of binds')
+    return Rows
 
 
 # The describe call (TTI_DNY) on a cursor, as ojdbc14 sends it and seerdb's
@@ -19827,6 +19868,20 @@ def encode_o7_cell(Framed: bytes | None) -> bytes:
     if Framed is None:
         return bytes([0]) + _O7_EMPTY_CELL_TO_THIN({'indicator': -1})
     return Framed + _O7_EMPTY_CELL_TO_THIN({'indicator': 0})
+
+
+def encode_o7_value(Value: object, DataType: int) -> bytes:
+    """A 9i row's value as :func:`encode_value` frames it, but a TIMESTAMP
+    with no fraction of a second in 7 bytes, a DATE's, as Oracle keeps one:
+    11.2.0.2 sends ojdbc14 ``07 78 64 01 01 01 01 01`` for 2000-01-01
+    00:00:00.0 (captured, #2770)."""
+    if (
+        DataType == TNS_TYPE_TIMESTAMP
+        and isinstance(Value, datetime.datetime)
+        and not Value.microsecond
+    ):
+        return encode_value(Value, TNS_TYPE_DATE)
+    return encode_value(Value, DataType)
 
 
 def decode_fv2_exec_response(Data: bytes, Columns: list) -> tuple[list, int]:
