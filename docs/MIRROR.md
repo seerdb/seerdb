@@ -94,7 +94,7 @@ clients are not served, but for JDBC thin 9.2 in part at
 | seerdb | seerdb's integration suite, in CI on every change | over PostgreSQL: 615 passed when presenting 23ai, 570 when presenting 12.1 |
 | sqlplus 10.2 and 23.26 | `tools/sqlplus_survey.py`, compared with sqlplus against Oracle directly | the subset sqlplus uses for real database work |
 | JDBC thin 11.2 (ojdbc6 11.2.0.3) | hand-run Java programs over PostgreSQL, compared with the same programs against 11.2.0.2 (2026-11-28) | login, DDL and DML, queries, LOB columns (CLOB, NCLOB, BLOB, empty and NULL), temporary LOBs and LOB OUT binds, in the clear and under `--encryption requested` (AES-256 with SHA1, the strongest checksum it offers) |
-| JDBC thin 9.2 (ojdbc14), at `--allowed-logon-version 8` | hand-run Java programs over PostgreSQL and through a passthrough over 23ai, compared with the same programs against 11.2.0.2 (2026-11-29, 2026-11-30) | login, DDL, DML and its row counts, queries of NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP and RAW columns, NULLs, binds of those types, batches, PL/SQL blocks with IN, OUT and IN OUT binds, commit and rollback, errors; not yet LOBs or other types |
+| JDBC thin 9.2 (ojdbc14), at `--allowed-logon-version 8` | hand-run Java programs over PostgreSQL and through a passthrough over 23ai, compared with the same programs against 11.2.0.2 (2026-11-29, 2026-11-30) | login, DDL, DML and its row counts, queries of NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP and RAW columns, NULLs, binds of those types, batches, PL/SQL blocks with IN, OUT and IN OUT binds, CLOB, NCLOB and BLOB columns read through `getClob` / `getBlob`, NULL LOB binds, commit and rollback, errors; not yet LOBs bound with a value, LOB writes, or other types |
 
 - **Excluded from python-oracledb's run:** some feature areas aren't served at
   all (*Not served* below), so their test files are left out. Over PostgreSQL,
@@ -1495,11 +1495,19 @@ protocol*), as 18c and later refuse it. With `--allowed-logon-version 8` JDBC
 thin 9.2 logs in, as to 11.2.0.2, which the session presents, and its SQL
 statements are served: DDL, DML and queries of NUMBER, VARCHAR2, CHAR, DATE,
 TIMESTAMP and RAW columns, with binds of those types and batches, and PL/SQL
-blocks with IN, OUT and IN OUT binds of those types. A bind or a column of
-another type, LOBs among them, and any other call are refused with ORA-03115,
-and the session goes on
-([#2770](https://github.com/seerdb/seerdb/issues/2770)). Where its replies
-differ from 11.2.0.2's, the programs checked above give the same output:
+blocks with IN, OUT and IN OUT binds of those types. A query's CLOB, NCLOB
+and BLOB columns are served too, each LOB's length and content read through
+TTI_LOBOPS, and a statement binds a NULL of one. These are refused with
+ORA-03115, and the session goes on
+([#2770](https://github.com/seerdb/seerdb/issues/2770)):
+- a bind or a column of another type;
+- a LOB bound with a value, or written;
+- any other call.
+
+Where its replies differ from 11.2.0.2's, the programs checked above give the
+same output:
+- a LOB's locator, which names the Mirror's copy of its content, kept until
+  its cursor runs again or is freed;
 - a bind passed to a routine of the application's is IN OUT, where 11.2.0.2
   knows the routine's parameters;
 - over PostgreSQL, a block that doesn't compile fails after its IN binds'

@@ -7130,6 +7130,64 @@ A backend that can't parse a block without running it, the PostgreSQL one
 among them, has a compile error come after the values. The Mirror leaves the
 warnings 0.
 
+#### 19.8c ojdbc14's LOBs, the server's half (#2770)
+
+Read from ojdbc14's LOBs to 11.2.0.2 (captured 2026-11-30). The table had
+CLOB, NCLOB and BLOB columns, each holding a short value, an empty one, NULL
+and one longer than a packet:
+- each LOB read through `getClob` or `getBlob`;
+- two LOB columns fetched again, read through `getString` and `getBytes`;
+- a String and bytes bound into a CLOB and a BLOB column, then NULLs.
+
+seerdb's client reads the same calls (§19.5); this is the server's half.
+
+| call | 11.2.0.2's reply |
+|---|---|
+| the describe | a CLOB: type `0x70`, flags `0x80`, length 4000, character set 873, form 1; an NCLOB the same with 2000, form 2; a BLOB: `0x71`, flags 0, length 4000, character set 0 |
+| a fetch | each LOB's cell is a locator (`_O7_LOB_CELL`): its length as a ub4 (`01 56`, 86), the locator as a value (`56`, then the 86 bytes), the indicator 0. A NULL LOB's is `00 81 01` |
+| `TTI_LOBOPS` GET_LENGTH (op 1), the locator as the row gave it | the RPA: `08`, the locator's 84 bytes after their ub2 length (`00 54`), the length as a ub4; then the status |
+| `TTI_LOBOPS` READ (op 2): offset 1, amount the length | the content (`0e fe`, the chunks, `00`), then the RPA with the amount read, then the status |
+
+- **The calls:** ojdbc14 asks each LOB's length twice, then reads the whole
+  LOB in one READ, 6000 characters included. An empty LOB's length is 0, and
+  ojdbc14 doesn't read it. The request is `_O7_LOBOPS`.
+- **The amounts** count characters for a CLOB or an NCLOB, a character being
+  a UTF-16 unit (`U+1F600` counts 2), and bytes for a BLOB.
+- **The content's chunks:**
+  - An NCLOB's UTF-16BE and a BLOB's bytes go in chunks of 255.
+  - A CLOB's goes a UTF-16 unit per chunk, as a ub2 in the packed form: `02 01
+    61` for `a`, `02 01 e9` for `é`, `03 02 04 16` for `Ж`, and `U+1F600` as
+    `03 02 d8 3d 03 02 de 00`.
+  - A reply longer than the SDU runs on into the packets after.
+- **The status** after a LOB call has the last call's rows and iterations and
+  the session's rowid (§19.8a). It names no cursor and no command type.
+- **The locator** has 84 bytes after its length:
+  - the first 12 are the same in every locator of a kind: `00 01 02 0c 80 00 00
+    02 00 00 00 01` a CLOB's, with the variable-width bit `0x80` as a 10g+
+    locator's; `00 01 04 4c ...` an NCLOB's; `00 01 01 0c 00 00 00 01 ...` a
+    BLOB's;
+  - then the LOB's id (6 bytes), which counts up from LOB to LOB;
+  - then the object and column ids and the character set (873, 2000 or 0);
+  - then the start of the data, an SCN and a rowid.
+
+  A fetch of the same LOB again gives the same locator.
+- **ojdbc14's own behaviour:** `getString` on a CLOB column gives null, and
+  `getBytes` on a BLOB column gives the locator's 86 bytes, against 11.2.0.2
+  as against the Mirror.
+- **Binds:** `setString` and `setBytes` bind a VARCHAR of 4000 bytes and a RAW
+  of 2000, as into any column. `setNull` of a CLOB or a BLOB binds type
+  `0x70` or `0x71`, declared at 3876, with an empty value.
+
+The Mirror answers each call as above (`encode_o7_lob_cell`,
+`encode_o7_lobops_reply`, `encode_o7_lob_data`). Its locators
+(`mint_o7_lob_locator`) start with 11.2.0.2's 12 bytes for the kind. They
+carry a serial of the session's own where 11.2.0.2 has the id, the mark
+`seer` where it has the first object id, the character set, and zeros. A
+LOB's content is kept until its cursor runs again or is freed, and a
+locator the Mirror doesn't know is ORA-22275. The session serves GET_LENGTH
+and READ, at any offset and amount. Any other LOB operation, and a LOB bound
+with a value (a locator), are refused with ORA-03115.
+
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 
 8i's query dialect is **neither** 9i's `TTI_ALL7` four-call sequence (§19.1–19.3)

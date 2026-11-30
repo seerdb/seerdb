@@ -106,6 +106,7 @@ from seerdb.common.tns import (
     decode_o7_all7,
     decode_o7_bind_rows,
     decode_o7_cursor_call,
+    decode_o7_lobops,
     decode_ub4,
     encode_batch_errors_status,
     encode_challenge,
@@ -152,6 +153,9 @@ from seerdb.common.tns import (
     encode_o7_describe_reply,
     encode_o7_exec_rpa,
     encode_o7_iov,
+    encode_o7_lob_cell,
+    encode_o7_lob_data,
+    encode_o7_lobops_reply,
     encode_o7_opened,
     encode_o7_out_row,
     encode_o7_rows,
@@ -186,8 +190,10 @@ from seerdb.common.tns import (
     kod_type_record,
     kod_xmltype_record,
     max_string_size,
+    mint_o7_lob_locator,
     mint_temp_lob_locator,
     o7_fit_columns,
+    o7_lob_locator_serial,
     object_lob_contents,
     oci_is_xmltype,
     oci_lob_contents,
@@ -255,6 +261,8 @@ from seerdb.common.tns_consts import (
     TNS_FUNC_SET_SCHEMA,
     TNS_FUNC_TPC_TXN_SWITCH,
     TNS_KEYWORD_NUM_TXN_PRIORITY,
+    TNS_LOB_OP_GET_LENGTH,
+    TNS_LOB_OP_READ,
     TNS_MARKER,
     TNS_MARKER_TYPE_BREAK,
     TNS_MARKER_TYPE_RESET,
@@ -1825,10 +1833,12 @@ def _serve_pre10g_thin_session(
     (captured): the version call; autocommit on and off, commit and rollback;
     cursors opened, closed and freed; and through TTI_ALL7, SQL statements --
     DDL, DML, batches and queries, whose rows go in the batches each fetch
-    asks for -- and PL/SQL blocks. A query's columns and a call's binds must
-    be of a type served yet: NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP or RAW.
-    Other types and other calls are refused with ORA-03115, and the session
-    stays open.
+    asks for -- and PL/SQL blocks; and the LOBs a query's rows carry, their
+    lengths and their contents through TTI_LOBOPS. A query's columns and a
+    call's binds must be of a type served yet: NUMBER, VARCHAR2, CHAR, DATE,
+    TIMESTAMP or RAW, a column a CLOB, NCLOB or BLOB too, and a statement's
+    bind a NULL of one. Other types and other calls are refused with
+    ORA-03115, and the session stays open.
     """
     return _Pre10gThinSession(stream, backend).serve(user)
 
@@ -1844,6 +1854,8 @@ _PRE10G_SERVED_TYPES = frozenset(
         TNS_TYPE_DATE,
         TNS_TYPE_TIMESTAMP,
         TNS_TYPE_RAW,
+        TNS_TYPE_CLOB,
+        TNS_TYPE_BLOB,
     }
 )
 # The bind types a pre-10g thin session reads, each checked against ojdbc14's
@@ -1861,6 +1873,10 @@ _PRE10G_BIND_TYPES = frozenset(
         TNS_TYPE_RAW,
     }
 )
+# And in a statement, a LOB's when it is NULL: ojdbc14's setNull of a CLOB or
+# a BLOB, a CLOB or BLOB of 3876 bytes with no value (captured). Another's is
+# a locator, which isn't read yet.
+_PRE10G_NULL_BIND_TYPES = frozenset({TNS_TYPE_CLOB, TNS_TYPE_BLOB})
 # The widest bind it reads: past 4000 bytes a statement's bind is LONG-class,
 # its value sent after the others, which no capture has shown ojdbc14 doing.
 _PRE10G_BIND_LIMIT = 4000
@@ -1868,6 +1884,9 @@ _PRE10G_BIND_LIMIT = 4000
 _PRE10G_BLOCK_BIND_LIMIT = 32767
 # What a block that doesn't compile fails with, as a parse error does.
 _ORA_PLSQL_COMPILE_ERROR = 6550
+# The LOB column types a pre-10g thin session's rows carry as locators, and
+# the kind of each; a CLOB of the national character set is an NCLOB.
+_PRE10G_LOB_KINDS = {TNS_TYPE_CLOB: 'clob', TNS_TYPE_BLOB: 'blob'}
 # V$SQLCOMMAND's PL/SQL EXECUTE, a block's command type.
 _SQL_TYPE_PLSQL = 47
 # The longest TTI_ALL7 call a pre-10g thin session reads, as a modern session's
@@ -1968,6 +1987,16 @@ class _Pre10gThinSession:
         # 2 from a statement's failure on, on every cursor, until a DML fails;
         # what the value means isn't known.
         self.cursor_options = 0
+        # The rows and iterations of the last call's status, which a LOB
+        # call's status repeats (captured).
+        self.last_rows = 0
+        self.last_iterations = 0
+        # The LOBs the rows fetched carry, by the serial their locators name:
+        # each one's content -- UTF-16BE for a CLOB or an NCLOB --, its kind,
+        # and the cursor it came from, until that cursor runs again or is
+        # freed.
+        self.lobs: dict[int, tuple[bytes, str, int]] = {}
+        self.lob_serial = 0
 
     def serve(self, user: str) -> str:
         # Its replies are framed at the client's field version, 2.
@@ -2012,6 +2041,7 @@ class _Pre10gThinSession:
             iterations = 0
         elif refusal.statement:
             self.cursor_options = 2
+        self.last_rows, self.last_iterations = refusal.rows, iterations
         self.stream.write_packet(
             TNS_DATA,
             encode_fv2_status(
@@ -2048,6 +2078,7 @@ class _Pre10gThinSession:
             cursor = decode_o7_cursor_call(body)
             if function == _O7_FREE_FUNC:
                 self.cursors.pop(cursor, None)
+                self.drop_lobs(cursor)
             elif cursor in self.cursors:
                 self.cursors[cursor].close()
             write(FV2_CALL_END)
@@ -2060,6 +2091,8 @@ class _Pre10gThinSession:
             )
         elif function == TTI_ALL7:
             self.all7(body)
+        elif function == TTI_LOBOPS:
+            self.lob_call(body)
         else:
             what = f'function {function:#04x}' if function is not None else 'message'
             logger.info('pre-10g thin client: unhandled %s; refusing', what)
@@ -2072,8 +2105,11 @@ class _Pre10gThinSession:
         if not options & O7_NOT_PLSQL:
             self.block(call, state)
             return
-        for bind in call['binds']:
-            if bind['data_type'] not in _PRE10G_BIND_TYPES:
+        for at, bind in enumerate(call['binds']):
+            if bind['data_type'] in _PRE10G_NULL_BIND_TYPES:
+                if any(row[at] is not None for row in rows):
+                    raise _pre10g_refusal('a LOB bind')
+            elif bind['data_type'] not in _PRE10G_BIND_TYPES:
                 raise _pre10g_refusal(f'bind type {bind["data_type"]}')
             if bind['max_length'] > _PRE10G_BIND_LIMIT:
                 raise _pre10g_refusal(f'a bind of {bind["max_length"]} bytes')
@@ -2238,6 +2274,7 @@ class _Pre10gThinSession:
                 ORA_INVALID_CURSOR, f'ORA-{ORA_INVALID_CURSOR:05d}: invalid cursor\n'
             )
         state.close()
+        self.drop_lobs(self.current)
         if state.dml:
             self.execute_dml(state, rows)
             return
@@ -2295,7 +2332,9 @@ class _Pre10gThinSession:
             reply = encode_o7_rows(
                 [
                     [
-                        _pre10g_cell(value, column)
+                        self.lob_cell(cursor, value, column)
+                        if column.data_type in _PRE10G_LOB_KINDS
+                        else _pre10g_cell(value, column)
                         for value, column in zip(row, state.columns)
                     ]
                     for row in batch
@@ -2330,15 +2369,79 @@ class _Pre10gThinSession:
         # A call's status on `cursor`: its rows -- None for a DML's count --,
         # the command type, the rows of binds run, and what the session's
         # calls before left.
+        self.last_rows = state.rows_affected if rows is None else rows
+        self.last_iterations = state.iterations
         return encode_fv2_status(
             message,
             code=code,
-            rows=state.rows_affected if rows is None else rows,
+            rows=self.last_rows,
             cursor=cursor,
             sql_type=state.sql_type,
             cursor_options=self.cursor_options,
             iterations=state.iterations,
             **self.rowid,
+        )
+
+    def lob_cell(self, cursor: int, value: object, column: ColumnMeta) -> bytes:
+        # A LOB column's cell: a locator naming the content, kept until the
+        # cursor runs again, or NULL.
+        content = oci_lob_row_cells([column], (value,)).get(0)
+        if content is None:
+            return encode_o7_lob_cell(None)
+        kind = _PRE10G_LOB_KINDS[column.data_type]
+        if kind == 'clob' and content[2]:
+            kind = 'nclob'
+        self.lob_serial += 1
+        self.lobs[self.lob_serial] = (content[0], kind, cursor)
+        return encode_o7_lob_cell(mint_o7_lob_locator(kind, self.lob_serial))
+
+    def drop_lobs(self, cursor: int) -> None:
+        self.lobs = {
+            serial: lob for serial, lob in self.lobs.items() if lob[2] != cursor
+        }
+
+    def lob_call(self, body: bytes) -> None:
+        # A TTI_LOBOPS call on a LOB a row gave: its length, or the part of
+        # it the call asks for -- in characters for a CLOB or an NCLOB, in
+        # bytes for a BLOB --, then the RPA echoing the locator and the
+        # status, which repeats the last call's rows and iterations, as
+        # 11.2.0.2 answers ojdbc14 (captured).
+        try:
+            call = decode_o7_lobops(body)
+        except (Truncated, ValueError) as exc:
+            raise _pre10g_refusal(f'unreadable LOB call: {exc}') from None
+        operation = call['operation']
+        if operation not in (TNS_LOB_OP_GET_LENGTH, TNS_LOB_OP_READ):
+            raise _pre10g_refusal(f'LOB operation {operation:#x}')
+        locator = call['locator']
+        serial = o7_lob_locator_serial(locator)
+        lob = self.lobs.get(serial) if serial is not None else None
+        if lob is None:
+            raise _Pre10gRefusal(
+                ORA_INVALID_LOB_LOCATOR,
+                f'ORA-{ORA_INVALID_LOB_LOCATOR:05d}: invalid LOB locator specified\n',
+            )
+        content, kind, _cursor = lob
+        width = 1 if kind == 'blob' else 2
+        data = b''
+        if operation == TNS_LOB_OP_GET_LENGTH:
+            amount = len(content) // width
+        else:
+            start = (max(call['short_source_offset'], 1) - 1) * width
+            part = content[start : start + call['short_amount'] * width]
+            amount = len(part) // width
+            data = encode_o7_lob_data(part, kind)
+        self.stream.write_packet(
+            TNS_DATA,
+            data
+            + encode_o7_lobops_reply(locator, amount)
+            + encode_fv2_status(
+                '',
+                rows=self.last_rows,
+                cursor_options=self.cursor_options,
+                iterations=self.last_iterations,
+                **self.rowid,
+            ),
         )
 
     def cursor(self, cursor: int) -> _Pre10gCursor:

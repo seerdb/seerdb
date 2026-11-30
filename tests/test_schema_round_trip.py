@@ -421,6 +421,10 @@ _RECHUNKED_TEXT = {
     # 11g sends a pooled session's LONG in OCI's chunks of 255 bytes, where the
     # 9.2 codec writes 252 (#2466).
     ('_O8I_LONG_CELL', '_O9I'): ('long', 'value'),
+    # 11.2.0.2 sends ojdbc14 an error's message of up to 252 bytes as one
+    # value, where thin's codec writes one past 64 in its chunks; ojdbc14
+    # reads either (#2770).
+    ('_O7_STATUS_SHORT_TAIL', '_THIN'): ('when', 'code'),
 }
 
 
