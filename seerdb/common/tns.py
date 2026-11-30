@@ -326,6 +326,7 @@ from seerdb.common.tns_consts import (
     TTI_ALL8,
     TTI_AUTH,
     TTI_BVC,
+    TTI_CLOSE,
     TTI_DCB,
     TTI_DNY,
     TTI_DTY,
@@ -345,6 +346,8 @@ from seerdb.common.tns_consts import (
     TTI_OAC,
     TTI_OCCA,
     TTI_OER,
+    TTI_OPEN,
+    TTI_PARSE,
     TTI_PFN,
     TTI_PING,
     TTI_PRO,
@@ -358,6 +361,7 @@ from seerdb.common.tns_consts import (
     TTI_STRT,
     TTI_SVR_PIGGYBACK,
     TTI_TOKEN,
+    TTI_TXEN,
     TTI_UDS,
     TTI_VERSION,
     TTI_WRN,
@@ -22069,10 +22073,11 @@ def encode_o9i_login_reply(Pairs: list[tuple[bytes, bytes]], Call: int) -> bytes
     )
 
 
-def encode_o9i_call_end() -> bytes:
+def encode_o9i_call_end(CallStatus: int = 1) -> bytes:
     """The end of a call that returns nothing, a logoff's, to sqlplus 9.2:
-    ``09 01 00 00 00``, without the sequence 10.2's has."""
-    return _STA_O9I({'call_status': 1, 'has_sequence': False})
+    ``09 01 00 00 00``, without the sequence 10.2's has; ``CallStatus`` 2
+    while a transaction is open, as a cursor's close has it."""
+    return _STA_O9I({'call_status': CallStatus, 'has_sequence': False})
 
 
 def encode_o9i_session_reply(SessionId: int, SerialNum: int) -> bytes:
@@ -22093,6 +22098,150 @@ def encode_o9i_version_reply(Banner: bytes, Release: int) -> bytes:
     level (captured)."""
     Packed = _oci_version_trailer(Release)[: -len(_OCI_VERSION_CAPS)]
     return _oci_banner(Banner) + Packed + encode_o9i_call_end()
+
+
+# sqlplus 9.2's own queries at startup (SELECT USER FROM DUAL, its PRODUCT_PRIVS
+# check), which go through the v7 cursor calls rather than OALL8 (captured
+# against 11.2.0.2 on 2026-11-30, PROTOCOL.md §19.8f): TTI_OPEN opens a cursor,
+# TTI_PARSE parses the SQL on it, an ALL7 executes it, TTI_FETCH fetches, and
+# TTI_CLOSE ends the statement, the cursor staying open. After its DECODE check
+# sqlplus calls TTI_TXEN too. At 10.2's widths: 8-byte pointers, ub4 counts.
+O9I_STARTUP_FUNCTIONS = frozenset((TTI_OPEN, TTI_PARSE, TTI_ALL7, TTI_CLOSE, TTI_TXEN))
+# TTI_PARSE: the cursor, a ub4, the SQL's pointer, its length (three times the
+# text's, a conversion buffer's worth), a ub4, then the SQL as a value,
+# NUL-ended.
+_O9I_PARSE: wire_schema.Schema = (
+    ('const', bytes([TTI_FUN, TTI_PARSE])),
+    ('u8', 'seq'),
+    ('n4', 'cursor'),
+    ('n4', 'field_7'),
+    ('ptr', 'sql_present'),
+    ('n4', 'sql_length'),
+    ('n4', 'field_23'),
+    ('chr', 'sql'),
+)
+_O9I_PARSE_FROM_OCI = wire_schema.compile_decoder(_O9I_PARSE, _OCI)
+# The ALL7 that executes it: its option word, then the cursor; the defines
+# behind them are the columns' types, which the reply's rows carry anyway.
+_O9I_ALL7_HEAD: wire_schema.Schema = (
+    ('const', bytes([TTI_FUN, TTI_ALL7])),
+    ('u8', 'seq'),
+    ('n4', 'options'),
+    ('n4', 'cursor'),
+)
+_O9I_ALL7_HEAD_FROM_OCI = wire_schema.compile_decoder(_O9I_ALL7_HEAD, _OCI)
+_O9I_CLOSE: wire_schema.Schema = (
+    ('const', bytes([TTI_FUN, TTI_CLOSE])),
+    ('u8', 'seq'),
+    ('n4', 'cursor'),
+)
+_O9I_CLOSE_FROM_OCI = wire_schema.compile_decoder(_O9I_CLOSE, _OCI)
+# TTI_OPEN's reply, `08` and the cursor, and TTI_TXEN's, `08` and a ub4 2,
+# each before the call's end.
+_O9I_RPA_UB4: wire_schema.Schema = (('const', bytes([TTI_RPA])), ('n4', 'value'))
+_O9I_RPA_UB4_TO_OCI = wire_schema.compile_encoder(_O9I_RPA_UB4, _OCI)
+# The ALL7's RPA: a count, then that many ub4s, the SCN and 0.
+_O9I_EXEC_RPA: wire_schema.Schema = (
+    ('const', bytes([TTI_RPA])),
+    ('n2', 'count'),
+    ('each', 'values', 'count', (('n4', 'value'),)),
+)
+_O9I_EXEC_RPA_TO_OCI = wire_schema.compile_encoder(_O9I_EXEC_RPA, _OCI)
+# TTI_TXEN answered as 11.2.0.2 answers it: what the call asks and what the
+# reply's 2 and status word 5 mean aren't known.
+_O9I_TXEN_VALUE = 2
+_O9I_TXEN_STATUS = 5
+_O9I_STATUS_ERROR = 5
+
+
+def is_o9i_startup_call(Body: bytes) -> bool:
+    """Whether ``Body`` is one of sqlplus 9.2's startup calls
+    (:data:`O9I_STARTUP_FUNCTIONS`)."""
+    return len(Body) >= 2 and Body[0] == TTI_FUN and Body[1] in O9I_STARTUP_FUNCTIONS
+
+
+def decode_o9i_parse(Body: bytes) -> tuple[int, int, str]:
+    """sqlplus 9.2's TTI_PARSE: (its sequence number, the cursor, the SQL,
+    its NUL taken off). Raises :class:`Truncated` on a short call and
+    ``ValueError`` on another call."""
+    try:
+        (Call, _) = _O9I_PARSE_FROM_OCI(Body)
+    except IndexError:
+        raise Truncated('TTI_PARSE: cut short') from None
+    Sql = bytes(Call['sql']).rstrip(b'\x00').decode('utf-8')
+    return Call['seq'], Call['cursor'], Sql
+
+
+def decode_o9i_all7_cursor(Body: bytes) -> tuple[int, int]:
+    """sqlplus 9.2's ALL7 at startup: (its sequence number, the cursor)."""
+    (Call, _) = _O9I_ALL7_HEAD_FROM_OCI(Body)
+    return Call['seq'], Call['cursor']
+
+
+def decode_o9i_close(Body: bytes) -> tuple[int, int]:
+    """sqlplus 9.2's TTI_CLOSE: (its sequence number, the cursor)."""
+    (Call, _) = _O9I_CLOSE_FROM_OCI(Body)
+    return Call['seq'], Call['cursor']
+
+
+def _o9i_call_status() -> int:
+    # A success's status word: 2 while a transaction is open, else 1.
+    return (
+        _O9I_STATUS_IN_TRANSACTION
+        if _ENCODE_TXN_IN_PROGRESS.get()
+        else oci.OCI_OER_STATUS_SUCCESS
+    )
+
+
+def encode_o9i_opened(Cursor: int) -> bytes:
+    """TTI_OPEN answered: `08`, the cursor, then the call's end."""
+    return _O9I_RPA_UB4_TO_OCI({'value': Cursor}) + encode_o9i_call_end(
+        _o9i_call_status()
+    )
+
+
+def encode_o9i_parsed(Seq: int, Cursor: int, CommandType: int, Ran: bool) -> bytes:
+    """TTI_PARSE answered: the status, an iteration counted once the cursor
+    ``Ran`` a statement."""
+    return encode_o9i_status(
+        call_status=_o9i_call_status(),
+        cursor=Cursor,
+        sql_type=CommandType,
+        call=Seq,
+        iterations=int(Ran),
+    )
+
+
+def encode_o9i_executed(Seq: int, Cursor: int, CommandType: int, Scn: int) -> bytes:
+    """The ALL7 answered: its RPA, the SCN and 0, then the status."""
+    return _O9I_EXEC_RPA_TO_OCI(
+        {'count': 2, 'values': [{'value': Scn}, {'value': 0}]}
+    ) + encode_o9i_status(
+        call_status=_o9i_call_status(),
+        cursor=Cursor,
+        sql_type=CommandType,
+        call=Seq,
+        iterations=1,
+    )
+
+
+def encode_o9i_failed(Seq: int, Cursor: int, Code: int, Message: str) -> bytes:
+    """The ALL7 refused by the backend: the error's status."""
+    return encode_o9i_status(
+        Message, code=Code, call_status=_O9I_STATUS_ERROR, cursor=Cursor, call=Seq
+    )
+
+
+def encode_o9i_closed() -> bytes:
+    """TTI_CLOSE answered: the call's end."""
+    return encode_o9i_call_end(_o9i_call_status())
+
+
+def encode_o9i_txen_reply() -> bytes:
+    """TTI_TXEN answered as 11.2.0.2 answers it."""
+    return _O9I_RPA_UB4_TO_OCI({'value': _O9I_TXEN_VALUE}) + encode_o9i_call_end(
+        _O9I_TXEN_STATUS
+    )
 
 
 # A dedicated 11g session's password change in the native form, as OCI 11.2's

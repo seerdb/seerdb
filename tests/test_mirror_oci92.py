@@ -17,7 +17,9 @@ The session key is the Mirror's own, 8 bytes where 11.2.0.2 sends sqlplus 9.2
 16, so the password field of the 0x73 is made again for it, as sqlplus makes
 it. A statement's reply is compared through the client's 9.2 schemas, field by
 field (_shape): what the Mirror leaves zero or doesn't keep is named there.
-sqlplus's own startup calls (0x02, 0x03, 0x47, 0x05, 0x08) are not served yet.
+sqlplus's own startup queries go through the v7 cursor calls, 0x02 open, 0x03
+parse, an ALL7 (0x47), TTI_FETCH and 0x08 close, and it calls 0x68 after its
+DECODE check.
 """
 
 from __future__ import annotations
@@ -53,7 +55,6 @@ from seerdb.common.tns import (
     encode_o9i_version_reply,
 )
 from seerdb.common.tns_consts import (
-    ORA_UNSUPPORTED_NETWORK_DATATYPE,
     TNS_DATA,
     TNS_MARKER,
     TNS_MARKER_TYPE_BREAK,
@@ -286,10 +287,6 @@ def test_0x54_and_version_are_answered_as_11_2_answers_them() -> None:
         first = session.call(calls[5])
         version = session.call(calls[6])
         second = session.call(calls[7])
-        # The next call, opening a cursor for sqlplus's own query, isn't served
-        # yet: refused in 9.2's status, as the 10.2 path refuses what it
-        # doesn't serve.
-        refusal = session.call(calls[8])
         session.client.write_packet(TNS_DATA, bytes.fromhex('030909'))
         logoff = _read(session.client)
     finally:
@@ -301,11 +298,6 @@ def test_0x54_and_version_are_answered_as_11_2_answers_them() -> None:
     assert version == replies[6]
     banner = version[4 : 4 + version[3]]
     assert version == encode_o9i_version_reply(banner, 0x0B200200)
-    status = _O9I_STATUS_FROM_O9I(refusal)[0]
-    assert (status['call_status'], status['code']) == (
-        5,
-        ORA_UNSUPPORTED_NETWORK_DATATYPE,
-    )
     assert logoff == (TNS_DATA, replies[-1]) == (TNS_DATA, encode_o9i_call_end())
 
 
@@ -463,9 +455,10 @@ def _without_rows(shape: list[tuple]) -> list[tuple]:
     return [part[:2] + part[3:] if part[0] == 'status' else part for part in shape]
 
 
-def _run(calls: list[bytes]) -> list[bytes]:
-    # Log sqlplus 9.2 in, send `calls`, and return the Mirror's replies.
-    session = _Sqlplus92(results=_RESULTS)
+def _run(calls: list[bytes], results: dict[str, Result] | None = None) -> list[bytes]:
+    # Log sqlplus 9.2 in, send `calls`, and return the Mirror's replies, the
+    # backend answering from `results` (_RESULTS by default).
+    session = _Sqlplus92(results=_RESULTS if results is None else results)
     try:
         _, auth = _log_in(session)
         session.call(auth)
@@ -571,3 +564,88 @@ def test_a_clob_is_fetched_and_read_as_11_2_serves_it() -> None:
     data = 3 + len('a small clob') * 2 + 1
     assert content[:data] == theirs_read[:data]
     assert content[data : data + 1] == b'\x08'
+
+
+_STARTUP_RESULTS: dict[str, Result] = {
+    'SELECT USER FROM DUAL': Result(
+        columns=[ColumnMeta(b'USER', TNS_TYPE_VARCHAR, 30, 30)], rows=[('PYO',)]
+    ),
+    'SELECT CHAR_VALUE FROM SYSTEM.PRODUCT_PRIVS': Result(
+        columns=[ColumnMeta(b'CHAR_VALUE', TNS_TYPE_VARCHAR, 240, 240)], rows=[]
+    ),
+    # The statements it runs between the two, through OALL8.
+    'SELECT NULL FROM DUAL FOR UPDATE NOWAIT': Result(
+        columns=[ColumnMeta(b'NULL', TNS_TYPE_VARCHAR, 0, 0)], rows=[(None,)]
+    ),
+    'BEGIN DBMS_OUTPUT.DISABLE': Result(),
+    'SELECT ATTRIBUTE,SCOPE': Result(
+        columns=[ColumnMeta(b'ATTRIBUTE', TNS_TYPE_VARCHAR, 30, 30)], rows=[]
+    ),
+}
+
+
+def _startup_shape(reply: bytes) -> list[tuple]:
+    # A startup call's reply: the ALL7's RPA count (its SCN left out, the
+    # Mirror's own), then the status's fields, its pointer aside; or, with no
+    # status, the reply itself.
+    out: list[tuple] = []
+    rest = reply
+    if rest[:1] == b'\x08' and rest[1:3] == b'\x02\x00':
+        out.append(('RPA', 2))
+        rest = rest[11:]
+    if rest[:1] != b'\x04':
+        return [*out, ('reply', rest)]
+    status = _O9I_STATUS_FROM_O9I(rest)[0]
+    keep = ('call_status', 'code', 'cursor', 'sql_type', 'call', 'iterations')
+    message = bytes(status.get('message') or b'')
+    out.append(('status', *(status[k] for k in keep), message))
+    return out
+
+
+def test_its_startup_queries_are_answered_as_11_2_answers_them() -> None:
+    # A cursor opened; SELECT USER FROM DUAL parsed on it, executed, fetched
+    # and the cursor closed; four OALL8 calls, the first opening a transaction;
+    # then the PRODUCT_PRIVS check, which finds no row, the same way on the
+    # same cursor, its parse counting the cursor's first execute.
+    opened = next(i for i, (_, d) in enumerate(_SESSION) if d[:2] == b'\x03\x02')
+    exchange = _SESSION[opened : opened + 26]
+    (calls, theirs) = ([d for _, d in exchange[0::2]], [d for _, d in exchange[1::2]])
+    functions = bytes(call[1] for call in calls)
+    assert functions == bytes.fromhex('02034705086b69696903470508')
+    assert b'SELECT USER FROM DUAL' in calls[1]
+    assert b'PRODUCT_PRIVS' in calls[9]
+    replies = _run(calls, _STARTUP_RESULTS)
+    startup = [i for i, call in enumerate(calls) if call[0] == 0x03]
+    (mine, theirs) = ([replies[i] for i in startup], [theirs[i] for i in startup])
+    # The open, as 11.2.0.2's: `08`, cursor 1, the call's end.
+    assert mine[0] == theirs[0]
+    fetches = [calls[i][1] == 0x05 for i in startup]
+    for mine_reply, their_reply, fetch in zip(
+        mine[1:], theirs[1:], fetches[1:], strict=True
+    ):
+        if fetch and their_reply[:1] == b'\x04':
+            # The end of the fetch, read as a statement's (_shape), its rows
+            # aside: 11.2.0.2 counts the cursor's, 0, the Mirror marks the
+            # status as after rows, 1, as in a query's.
+            assert _without_rows(_shape(mine_reply)) == _without_rows(
+                _shape(their_reply)
+            )
+        elif fetch:
+            # The row, `PYO`, under a header naming its one column. Left out:
+            # the header's opaque pair, `02 01` from 11.2.0.2, `02 00` as in a
+            # query's TTI_FETCH; and the status, 11.2.0.2 sending the one row
+            # asked and the Mirror the row with ORA-01403, as it ends every
+            # fetch -- sqlplus closes the cursor either way.
+            (mine_shape, their_shape) = (_shape(mine_reply), _shape(their_reply))
+            assert mine_shape[0][:2] == their_shape[0][:2] == ('RXH', 1)
+            assert mine_shape[1] == their_shape[1] == ('rows', b'\x07\x03PYO')
+        else:
+            assert _startup_shape(mine_reply) == _startup_shape(their_reply)
+
+
+def test_its_0x68_is_answered_as_11_2_answers_it() -> None:
+    (call, theirs) = [d for _, d in _after(b'\x03\x68')[:2]]
+    # 11.2.0.2's call is behind a piggyback that closes a cursor.
+    call = call[call.index(b'\x03\x68') :]
+    (mine,) = _run([call])
+    assert mine == theirs

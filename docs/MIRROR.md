@@ -85,7 +85,7 @@ first. Decided in [#1861](https://github.com/seerdb/seerdb/issues/1861).
 The Mirror serves any client that speaks Oracle's thin protocol at the field
 version of Oracle 10.2 or later, and sqlplus (OCI) from 10.2. At
 `--allowed-logon-version 8` it serves JDBC thin 9.2 too, all but a few of its
-calls (*Known limits*), and sqlplus / OCI 9.2 but for its startup queries.
+calls (*Known limits*), and sqlplus / OCI 9.2.
 Oracle 8i clients are not served yet
 ([#2770](https://github.com/seerdb/seerdb/issues/2770)). What is checked, and how
 (measured 2026-10-31):
@@ -97,7 +97,7 @@ Oracle 8i clients are not served yet
 | sqlplus 10.2 and 23.26 | `tools/sqlplus_survey.py`, compared with sqlplus against Oracle directly | the subset sqlplus uses for real database work |
 | JDBC thin 11.2 (ojdbc6 11.2.0.3) | hand-run Java programs over PostgreSQL, compared with the same programs against 11.2.0.2 (2026-11-28) | login, DDL and DML, queries, LOB columns (CLOB, NCLOB, BLOB, empty and NULL), temporary LOBs and LOB OUT binds, in the clear and under `--encryption requested` (AES-256 with SHA1, the strongest checksum it offers) |
 | JDBC thin 9.2 (ojdbc14), at `--allowed-logon-version 8` | hand-run Java programs over PostgreSQL and through a passthrough over 23ai, compared with the same programs against 11.2.0.2 (2026-11-29, 2026-11-30) | login, DDL, DML and its row counts, queries of NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP and RAW columns, NULLs, binds of those types, batches, PL/SQL blocks with IN, OUT and IN OUT binds, CLOB, NCLOB and BLOB columns read through `getClob` / `getBlob`, NULL LOB binds, commit and rollback, errors; not yet LOBs bound with a value, LOB writes, or other types |
-| sqlplus 9.2, at `--allowed-logon-version 8` | sqlplus on the 9i VM over PostgreSQL and through a passthrough over 23ai, compared with the same script against 11.2.0.2 (2026-11-30) | login and a wrong password; queries, a CLOB column, DDL, DESCRIBE, DML, VARIABLE binds, a PL/SQL block with an OUT bind and PRINT, commit, errors; the same output as against 11.2.0.2 but for two messages at startup, its own queries not being served yet |
+| sqlplus 9.2, at `--allowed-logon-version 8` | sqlplus on the 9i VM over PostgreSQL and through a passthrough over 23ai, compared with the same script against 11.2.0.2 (2026-11-30) | login and a wrong password; queries, a CLOB column, DDL, DESCRIBE, DML, VARIABLE binds, a PL/SQL block with an OUT bind and PRINT, commit, errors; its own startup queries; the same output as against 11.2.0.2 |
 
 - **Excluded from python-oracledb's run:** some feature areas aren't served at
   all (*Not served* below), so their test files are left out. Over PostgreSQL,
@@ -1492,9 +1492,8 @@ Oracle on purpose, such as JSON with duplicate keys, it's listed under
 One limit applies to the Mirror itself, whatever the backend: **the clients it
 serves.** Those are thin clients from 10.2 on, and sqlplus / OCI from 10.2 on,
 and JDBC thin 9.2 at `--allowed-logon-version 8`. sqlplus / OCI 9.2 is served
-there too, its statements as 10.2's are. Its own startup queries, which go
-through older calls, are refused with ORA-03115, so it prints ORA-01001 and
-SP2-0557 as it starts, and goes on. Oracle 8i clients are not served yet. By
+there too, its statements as 10.2's are, and its own startup queries through
+the older cursor calls they use. Oracle 8i clients are not served yet. By
 default a client from before 10g, JDBC thin 9.2 or sqlplus 9.2, is refused
 with ORA-28040 (*No matching authentication protocol*), as 18c and later
 refuse it. With `--allowed-logon-version 8` JDBC
