@@ -73,6 +73,7 @@ from seerdb.common.tns import (
     _LOB_EMIT_LOG,
     _O7_CLOSE_FUNC,
     _O7_FREE_FUNC,
+    _O9I_FETCH_BY_ALL8,
     _SERVER_RUNTIME_CAPS,
     _STATE_KEY_EDITION,
     _THIN_OBJ_LOB_LOCATOR,
@@ -161,7 +162,6 @@ from seerdb.common.tns import (
     encode_o7_out_row,
     encode_o7_rows,
     encode_o7_value,
-    encode_o9i_call_end,
     encode_o9i_session_reply,
     encode_o9i_status,
     encode_o9i_version_reply,
@@ -199,6 +199,7 @@ from seerdb.common.tns import (
     mint_temp_lob_locator,
     o7_fit_columns,
     o7_lob_locator_serial,
+    o9i_fetch_as_oci,
     object_lob_contents,
     oci_is_xmltype,
     oci_lob_contents,
@@ -1880,10 +1881,10 @@ def serve_session(
     )
     stream.settimeout(None)
     stream.allow_session_messages()
-    if negotiated is not None and negotiated < FIELD_VERSION_10_2:
-        if sqlplus:
-            return _Pre10gOciSession(stream).serve(user)
+    if not sqlplus and negotiated is not None and negotiated < FIELD_VERSION_10_2:
         return _serve_pre10g_thin_session(stream, backend, user)
+    # sqlplus 9.2 (field version 2) goes on as 10.2's does, the codec writing
+    # its replies in 9.2's forms (#2770).
     identity = _backend_identity(backend, identity)
     advertised = field_version
     # Serve the session at the version the client actually negotiated, not the
@@ -2627,71 +2628,6 @@ def _pre10g_refusal(what: str) -> _Pre10gRefusal:
 # The call sqlplus 9.2 makes before and after VERSION (captured; what it asks
 # isn't known, #2770).
 _O9I_SESSION_CALL = 0x54
-# A 9.2 OCI status's call status for an error (captured).
-_O9I_CALL_STATUS_ERROR = 5
-
-
-class _Pre10gOciSession:
-    """sqlplus 9.2's calls after its O3LOGON login (#2770), until its logoff or
-    EOF.
-
-    The session presents 11.2.0.2, as to JDBC thin 9.2, and answers as
-    11.2.0.2 answers sqlplus 9.2 (captured): its 0x54, before and after
-    VERSION, with the session's id and serial number; VERSION with 11.2.0.2's
-    banner; and its logoff. Its statements aren't served yet: each call, a
-    piggyback's too, is refused with ORA-03115 after a break and a reset, as
-    11.2.0.2 sends it an error, and the session goes on.
-    """
-
-    def __init__(self, stream: PacketStream) -> None:
-        self.stream = stream
-
-    def serve(self, user: str) -> str:
-        _DECODE_FIELD_VERSION.set(FIELD_VERSION_9_2)
-        _ENCODE_FIELD_VERSION.set(FIELD_VERSION_9_2)
-        write = functools.partial(self.stream.write_packet, TNS_DATA)
-        while True:
-            received = self.stream.read_packet()
-            if received is None:
-                return user
-            packet_type, body = received
-            if packet_type != TNS_DATA:
-                # A marker the client sends unasked has nothing to answer.
-                continue
-            function = (
-                body[1] if body[:1] == bytes([TTI_FUN]) and len(body) > 1 else None
-            )
-            if function == TTI_LOGOFF:
-                write(encode_o9i_call_end())
-                return user
-            if function == _O9I_SESSION_CALL:
-                write(encode_o9i_session_reply(*o3logon_session_ids()))
-            elif function == TTI_VERSION:
-                identity = IDENTITY_11_2
-                write(encode_o9i_version_reply(identity.banner, identity.version_no))
-            else:
-                self.refuse(body, function)
-
-    def refuse(self, body: bytes, function: int | None) -> None:
-        # The status names the call it answers by its sequence number: a
-        # function call's, or behind a piggyback, the call after it, which
-        # takes the next (captured).
-        sequence = body[2] if len(body) > 2 else 0
-        if body[:1] == bytes([TTI_MSG_TYPE_PIGGYBACK]):
-            sequence = (sequence + 1) & 0xFF
-        what = f'function {function:#04x}' if function is not None else 'message'
-        logger.info('sqlplus 9.2: unhandled %s; refusing', what)
-        _break_and_reset(self.stream)
-        self.stream.write_packet(
-            TNS_DATA,
-            encode_o9i_status(
-                f'ORA-{ORA_UNSUPPORTED_NETWORK_DATATYPE:05d}: unsupported network '
-                f'datatype or representation ({what})\n',
-                code=ORA_UNSUPPORTED_NETWORK_DATATYPE,
-                call_status=_O9I_CALL_STATUS_ERROR,
-                call=sequence,
-            ),
-        )
 
 
 def _serve_thin_session(
@@ -3069,6 +3005,20 @@ def _serve_oci_session(
         if packet_type != TNS_DATA:
             continue
         watch.arm()
+        if (
+            _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
+            and body[:1] == bytes([TTI_FUN])
+            and body[1:2] in (bytes([_O9I_SESSION_CALL]), bytes([TTI_VERSION]))
+        ):
+            # sqlplus 9.2's 0x54 and VERSION, as 11.2.0.2 answers them (#2770).
+            if body[1] == _O9I_SESSION_CALL:
+                reply = encode_o9i_session_reply(*o3logon_session_ids())
+            else:
+                reply = encode_o9i_version_reply(
+                    IDENTITY_11_2.banner, IDENTITY_11_2.version_no
+                )
+            stream.write_packet(TNS_DATA, reply)
+            continue
         if is_version_call_oci(body):
             # What sqlplus prints after "Connected to:" — the release this
             # session introduced itself as (naming the Mirror itself is a
@@ -3106,6 +3056,12 @@ def _serve_oci_session(
             # stripped, never a piggyback's own (§36.1). Publish it for the
             # encoders the same way the thin path publishes its counter (#842).
             _ENCODE_OCI_CALL_SEQ.set(body[2])
+        if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+            # sqlplus 9.2 fetches with an OALL8, served as 10.2's TTI_FETCH,
+            # its reply in the OALL8's form (#2770).
+            as_fetch = o9i_fetch_as_oci(body)
+            _O9I_FETCH_BY_ALL8.set(as_fetch is not None)
+            body = as_fetch or body
         if len(body) >= 2 and body[0] == TTI_FUN:
             if body[1] == TTI_ALL8:
                 streamed = (
@@ -3567,6 +3523,9 @@ def _answer_query_oci(
             # sends none of its own, then prints "Commit complete." (#2011). A
             # commit that fails is the statement's error, as on a live server.
             backend.commit()
+        # Whether a transaction is now open, which sqlplus 9.2's replies say
+        # and 10.2's don't (#2770).
+        _mark_transaction(request.sql, request.autocommit)
     except BackendError as err:
         # A statement the backend can't run comes back as its ORA error, as a
         # live server's does, and the session continues. Only a SELECT's error

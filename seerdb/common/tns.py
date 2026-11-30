@@ -726,6 +726,12 @@ _ENCODE_TXN_IN_PROGRESS = contextvars.ContextVar(
     'encode_txn_in_progress', default=False
 )
 
+# Set while the Mirror answers sqlplus 9.2's fetch that came as an OALL8 of the
+# fetch option alone, where its others come as TTI_FETCH (#2770). 11.2.0.2
+# answers the two differently: the OALL8's rows with the execute's row header
+# and an RPA before the status, TTI_FETCH's with a fetch's header and none.
+_O9I_FETCH_BY_ALL8 = contextvars.ContextVar('o9i_fetch_by_all8', default=False)
+
 # Set True for the duration of an execute that requested array-DML row counts
 # (oracledb arraydmlrowcounts, #18). It tells decode_token_rpa_piggyback to
 # expect the `ub4 count | count×ub4` row-count block the server appends to the
@@ -1444,6 +1450,10 @@ class _OciCodec:
         raw = data.encode('utf-8') if isinstance(data, str) else data
         if len(raw) > TNS_MAX_SHORT_LENGTH:
             return _OciCodec._chunked(raw)
+        if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+            # To sqlplus 9.2 a ub1 length whatever the length, as 11.2.0.2
+            # sends it, where thin's chunks of 64 below 12.1 are (#2770).
+            return bytes([len(raw)]) + raw
         return encode_chr(raw)
 
     @staticmethod
@@ -6721,6 +6731,34 @@ def reexecute_cursor_oci(payload: bytes) -> int | None:
         return None
 
 
+_FETCH_TO_OCI = wire_schema.compile_encoder(_FETCH, _OCI)
+# The al8i4 entry of an OALL8 that holds the rows to fetch.
+_AL8I4_FETCH_ROWS = 1
+
+
+def o9i_fetch_as_oci(payload: bytes) -> bytes | None:
+    """sqlplus 9.2's fetch -- an OALL8 of the fetch option alone, with no SQL,
+    its cursor in the header and the rows in its second al8i4 entry, which
+    starts where the SQL would (captured against 11.2.0.2, #2770) -- as the
+    TTI_FETCH 10.2 sends for it: ``03 05 <seq>``, the cursor and the rows.
+    None for any other message."""
+    if payload[:2] != bytes([TTI_FUN, TTI_ALL8]):
+        return None
+    try:
+        (cursor, al8i4_at, head) = _oci_all8_head(payload, sql_present=False)
+    except (InterfaceError, ValueError, IndexError):
+        return None
+    if head['options'] != TNS_EXEC_OPTION_FETCH:
+        return None
+    at = al8i4_at + 4 * _AL8I4_FETCH_ROWS
+    if len(payload) < at + 4:
+        return None
+    rows = int.from_bytes(payload[at : at + 4], 'little')
+    return _FETCH_TO_OCI(
+        {'seq': head['seq'], 'token_number': None, 'cursor': cursor, 'rows': rows}
+    )
+
+
 def fetch_cursor_oci(payload: bytes) -> int | None:
     """The cursor an OCI ``TTI_FETCH`` names, or None for a message that is
     not one."""
@@ -7264,7 +7302,12 @@ def encode_fetch_terminator_oci(sequence: int, *, rowcount: int = 0) -> bytes:
             'rowcount': rowcount,
         }
     )
-    return oer + bytes([len(_OCI_END_OF_FETCH_MSG)]) + _OCI_END_OF_FETCH_MSG
+    end = oer + bytes([len(_OCI_END_OF_FETCH_MSG)]) + _OCI_END_OF_FETCH_MSG
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        # To sqlplus 9.2 behind an RPA when its fetch came as an OALL8, as
+        # 11.2.0.2 sends it (#2770).
+        return _o9i_fetch_rpa() + end
+    return end
 
 
 # On the wire the auth-result values (session key, salt, proof) are
@@ -11984,6 +12027,27 @@ _OCI_RXH_FROM_OCI = wire_schema.compile_decoder(_OCI_RXH, _OCI)
 def _oci_rxh_of(
     unpinned_2: int, unpinned_3: int, unpinned_4: int, unpinned_10: int
 ) -> bytes:
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        # sqlplus 9.2's (_O9I_RXH, #2770): 11.2.0.2 writes 06 where 10.2 has
+        # 0 behind the 0x22 an execute's rows open with, and the rows asked, 1
+        # as 11.2.0.2 sends them for an execute's first batch.
+        return _O9I_RXH_TO_O9I(
+            {
+                'flags': 0x01,
+                'opaque_2': bytes(
+                    [unpinned_2, _O9I_RXH_EXECUTE if unpinned_2 == 0x22 else 0]
+                ),
+                'columns': unpinned_4,
+                'rows_asked': 1,
+                'opaque_12': bytes(14),
+                'vector_length': 0,
+                'opaque_28': bytes(14),
+                'rowid_length': 0,
+                'opaque_44': bytes(6),
+                'vector': b'',
+                'rowid': b'',
+            }
+        )
     return _OCI_RXH_OCI(
         {
             'flags': 0x01,
@@ -12100,6 +12164,8 @@ _OCI_OER_ROWS = {
 def _oci_oer(fields: dict, *, wide: bool | None = None) -> bytes:
     """An OCI OER (_OCI_OER) from ``fields``, in the band the session speaks
     unless ``wide`` says which."""
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        return _o9i_oer(fields)
     if wide is None:
         wide = _ENCODE_FIELD_VERSION.get() >= FIELD_VERSION_12_1
     return _OCI_OER_OCI(
@@ -12118,6 +12184,36 @@ def _oci_oer(fields: dict, *, wide: bool | None = None) -> bytes:
             'oci_12c': wide,
             'oci_pre12c': not wide,
         }
+    )
+
+
+# A 9.2 status's word while a transaction is open (captured).
+_O9I_STATUS_IN_TRANSACTION = 2
+
+
+def _o9i_oer(fields: dict) -> bytes:
+    # sqlplus 9.2's status (_O9I_STATUS, #2770) from a 10.2 one's fields: the
+    # same facts at 9.2's places -- the status word, the rows, the error's code,
+    # offset and command type, the warnings and the answered call -- and no
+    # message, which the caller adds as for 10.2. A success's status word is
+    # 2 while the session holds a transaction open and 1 otherwise, as
+    # 11.2.0.2's are; an error's is the error's.
+    status = fields['status']
+    if status in (oci.OCI_OER_STATUS_SUCCESS, _O9I_STATUS_IN_TRANSACTION):
+        status = (
+            _O9I_STATUS_IN_TRANSACTION
+            if _ENCODE_TXN_IN_PROGRESS.get()
+            else oci.OCI_OER_STATUS_SUCCESS
+        )
+    return _o9i_status_head(
+        call_status=status,
+        rows=fields.get('row_kind', 0),
+        code=fields.get('error_code', 0),
+        position=fields.get('error_pos', 0),
+        sql_type=fields.get('command_type', 0),
+        warnings=fields.get('warn_flags', 0),
+        call=fields.get('call_sequence', 0),
+        iterations=1,
     )
 
 
@@ -12199,6 +12295,30 @@ _OCI_STATUS_FRAME_OCI = wire_schema.compile_encoder(_OCI_STATUS_FRAME, _OCI)
 def _oci_status_frame_prefix(
     cursor_id: int = 0, *, row_producing: bool = False, dml: bool = False, mark: int = 0
 ) -> bytes:
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        # sqlplus 9.2's RPA (_O8I_RPA, #2770): the same six values, as ub4s --
+        # the SCN, 0, then where 10.2's frame has its marks, 11.2.0.2's cursor
+        # and the transaction it left open -- and no NLS pairs.
+        return _O8I_RPA_TO_O9I(
+            {
+                'count': 6,
+                'parameters': [
+                    {'value': v}
+                    for v in (
+                        0,
+                        0,
+                        0x02 if row_producing else mark,
+                        int(dml or _ENCODE_TXN_IN_PROGRESS.get()),
+                        0,
+                        0,
+                    )
+                ],
+                'transaction_length': 0,
+                'transaction': b'',
+                'pair_count': 0,
+                'pairs': [],
+            }
+        )
     return _OCI_STATUS_FRAME_OCI(
         {
             'cursor_id': cursor_id,
@@ -12216,7 +12336,7 @@ _OCI_STATUS_FRAME_PREFIX = _oci_status_frame_prefix(row_producing=True)
 # status — carried from the live capture; its meaning in the describe context is
 # unclear, but it is fixed across captures.
 def _oci_lob_describe_status(sequence: int) -> bytes:
-    return _OCI_STATUS_FRAME_PREFIX + encode_oci_oer(
+    return _oci_status_frame_prefix(row_producing=True) + encode_oci_oer(
         oci.OCI_OER_STATUS_SUCCESS, sequence=sequence, error_pos=14
     )
 
@@ -12282,6 +12402,10 @@ def _oci_dml_status_frame(
         'unpinned_80': 0x0D,  # carried row/SCN byte
         'rowcount': rowcount,
     }
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        # sqlplus 9.2's: its RPA and status, which carries the row count, with
+        # no trailer (#2770).
+        return _oci_status_frame_prefix(row_producing=True, dml=True) + _oci_oer(fields)
     return _OCI_DML_FRAME_PREFIX + _oci_oer(fields) + _OCI_DML_FRAME_TRAILER
 
 
@@ -12328,7 +12452,7 @@ def _oci_outbind_header(bind_count: int) -> bytes:
 # `begin :n := 42; end;` shows it carrying the call's sequence (11) like every
 # other reply, so it now takes the shared builder unmodified (#884).
 def _oci_outbind_tail(sequence: int) -> bytes:
-    return _OCI_STATUS_FRAME_PREFIX + _oci_outbind_oer(sequence)
+    return _oci_status_frame_prefix(row_producing=True) + _oci_outbind_oer(sequence)
 
 
 def _oci_outbind_oer(sequence: int) -> bytes:
@@ -12345,9 +12469,13 @@ def _oci_tti_sta(call_status: int, sequence: int) -> bytes:
     (ub4 LE) and the OER **end-to-end sequence** (ub2 LE): the same free-running
     per-session server counter the full OER carries at offset 5 (§36), not a row
     count or a length. The commit and logoff acks sqlplus waits for share this
-    shape."""
+    shape. sqlplus 9.2's has no sequence (#2770)."""
     return _STA_OCI(
-        {'call_status': call_status, 'has_sequence': 1, 'sequence': sequence}
+        {
+            'call_status': call_status,
+            'has_sequence': _ENCODE_FIELD_VERSION.get() >= FIELD_VERSION_10_2,
+            'sequence': sequence,
+        }
     )
 
 
@@ -13028,6 +13156,9 @@ _OCI_ALL8_NARROW_12C = _OCI_ALL8_NARROW._replace(after_defines=48 + 64)
 # look like one, so the session's field version says which form it is, as for
 # the 12c growth.
 _OCI_ALL8_10_2 = _OCI_ALL8_NARROW._replace(after_defines=48 - 28)
+# sqlplus 9.2, to 11.2.0.2, with 20 fewer still: the SQL at 128, its length
+# byte straight after the define count (#2770).
+_OCI_ALL8_9_2 = _OCI_ALL8_NARROW._replace(after_defines=0)
 
 
 def _oci_all8_form(payload: bytes, *, sql_present: bool = True) -> _OciAll8Form:
@@ -13040,6 +13171,8 @@ def _oci_all8_form(payload: bytes, *, sql_present: bool = True) -> _OciAll8Form:
         for ind in pointers if sql_present else pointers[1:]:
             if not oci.pointer_present(payload[ind : ind + 8]):
                 raise InterfaceError(f'OCI OALL8: no pointer at offset {ind}')
+        if _DECODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+            return _OCI_ALL8_9_2
         return _OCI_ALL8_10_2
     if (
         sql_present
@@ -13548,6 +13681,8 @@ def encode_describe_oci(columns: list[ColumnMeta]) -> bytes:
     the TTI_DCB token: a zeroed cursor-uuid preamble, the max-row-size and column
     count, one fixed-shape block per column, then a zeroed opaque trailer.
     """
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        return _o9i_describe(columns)
     out = bytearray([TTI_DCB])
     # The preamble's length is a ub4, but a ub1 to sqlplus 10.2: 11g sends it
     # `10 17` and then the 23 bytes, where 11.2 gets `10 17 00 00 00` (#1764).
@@ -13789,6 +13924,67 @@ _OCI_DESC_TRAILER_FRAME: wire_schema.Schema = (
     ('when', 'oci_12c', (('pad', 8),)),
 )
 _OCI_DESC_TRAILER_FRAME_OCI = wire_schema.compile_encoder(_OCI_DESC_TRAILER_FRAME, _OCI)
+
+
+def _swapped(
+    schema: wire_schema.Schema, swaps: dict[tuple, tuple]
+) -> wire_schema.Schema:
+    # `schema` with each of its fields `swaps` names replaced by the fields it
+    # maps to, at the top level.
+    out: list = []
+    for item in schema:
+        out.extend(swaps.get(item, (item,)))
+    return tuple(out)
+
+
+# The DESCRIBE reply to sqlplus 9.2, as 11.2.0.2 sends it (#2770): 10.2's with
+# shorter zero runs -- 72 bytes in the header where 10.2 has 96, 36 in each
+# column block behind the form where 10.2 has 16, the 0x24 mark and 45, and in
+# the last block 43 where 10.2 has 19 and 48 -- and an 87-byte trailer frame, its
+# run 70 where 10.2's is 103. Read from 11.2.0.2's reply and written back the
+# same (captured 2026-11-30).
+_O9I_DESC_HEAD = _swapped(_OCI_DESC_HEAD, {('pad', 96): (('pad', 72),)})
+_O9I_DESC_BLOCK = _swapped(
+    tuple(
+        field
+        for field in _OCI_DESC_BLOCK
+        if field
+        not in (
+            ('u8', 'mark'),
+            ('when', 'has_mark_zero', (('pad', 1),)),
+            ('when', 'oci_12c', (('pad', 20),)),
+            ('pad', 45),
+        )
+    ),
+    {
+        ('pad', 16): (('pad', 36),),
+        ('when', 'last', (('pad', 19),)): (),
+        ('pad', 48): (
+            ('when', 'more', (('pad', 48),)),
+            ('when', 'last', (('pad', 43),)),
+        ),
+    },
+)
+_O9I_DESC_TRAILER_FRAME = _swapped(
+    _OCI_DESC_TRAILER_FRAME,
+    {
+        ('pad', 103): (('pad', 70),),
+        ('when', 'has_last_zero', (('pad', 1),)): (),
+    },
+)
+_O9I_DESC_HEAD_OCI = wire_schema.compile_encoder(_O9I_DESC_HEAD, _OCI)
+_O9I_DESC_BLOCK_OCI = wire_schema.compile_encoder(_O9I_DESC_BLOCK, _OCI)
+_O9I_DESC_TRAILER_FRAME_OCI = wire_schema.compile_encoder(_O9I_DESC_TRAILER_FRAME, _OCI)
+# A LOB read's reply to it: 10.2's with the amount a ub4.
+_O9I_LOB_READ_REPLY_OCI = wire_schema.compile_encoder(
+    _swapped(_LOB_READ_REPLY, {('n8', 'amount'): (('n4', 'amount'),)}), _OCI
+)
+# A LOB column's size in it: its locator's, 86 bytes.
+_O9I_LOCATOR_SIZE = 86
+# The trailer frame's two carried bytes, as 11.2.0.2 sends them to sqlplus 9.2
+# for a five-column table; their meaning is unknown.
+_O9I_DESC_TR_OPAQUE = 0x8A
+_O9I_DESC_TR_UNPINNED_9 = 0x03
 # The OER's carried fields. The status byte is 0x05 — the value the execute
 # path names OCI_OER_STATUS_ERROR — yet this is a *successful* DESCRIBE with
 # error code 0, so it is carried as the describe's terminal status rather than
@@ -13831,6 +14027,21 @@ def _oci_desc_trailer(column_count: int, opaque: int) -> bytes:
     # sequence of the call being answered, which is only known per message
     # (#884). Freezing it at import would pin every DESCRIBE reply to whatever
     # the context held when the module loaded.
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        # sqlplus 9.2's: its frame, then a success status (#2770).
+        frame = _O9I_DESC_TRAILER_FRAME_OCI(
+            {
+                'column_count': column_count & 0xFF,
+                'unpinned_4': 0x04,
+                'opaque': _O9I_DESC_TR_OPAQUE,
+                'unpinned_9': _O9I_DESC_TR_UNPINNED_9,
+                'unpinned_11': 0x01,
+                'oci_12c': False,
+            }
+        )
+        return frame + encode_oci_oer(
+            oci.OCI_OER_STATUS_SUCCESS, sequence=_OCI_DESC_OER_SEQUENCE, command_type=0
+        )
     return _oci_desc_trailer_frame(column_count, opaque) + encode_oci_oer(
         _OCI_DESC_STATUS,
         sequence=_OCI_DESC_OER_SEQUENCE,
@@ -13905,7 +14116,13 @@ def _oci_desc_block(col: ColumnMeta, *, last: bool, timestamp: bytes) -> bytes:
         # national flag in the precision makes sqlplus halve it to the declared
         # character count; the character length itself goes in the scale.
         (size, precision, scale) = (col.data_length, 0x80, col.max_size)
-    return _OCI_DESC_BLOCK_OCI(
+    pre10g = field_version < FIELD_VERSION_10_2
+    if pre10g and col.data_type in (TNS_TYPE_CLOB, TNS_TYPE_BLOB):
+        # 11.2.0.2 describes a LOB to sqlplus 9.2 with its locator's size, and
+        # a CLOB with the database's character set (#2770).
+        size = _O9I_LOCATOR_SIZE
+        is_char = col.data_type == TNS_TYPE_CLOB
+    return (_O9I_DESC_BLOCK_OCI if pre10g else _OCI_DESC_BLOCK_OCI)(
         {
             'lead': 0x7A if wide else 0x5C,
             'size': size & 0xFF,
@@ -13946,8 +14163,9 @@ def encode_describe_reply_oci(
     # block; a caller may pin it (the byte-for-byte capture test does).
     if timestamp is None:
         timestamp = _oci_desc_timestamp()
+    pre10g = _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
     out = bytearray(
-        _OCI_DESC_HEAD_OCI(
+        (_O9I_DESC_HEAD_OCI if pre10g else _OCI_DESC_HEAD_OCI)(
             {
                 'time': timestamp,
                 'schema_chars': len(schema),
@@ -13989,7 +14207,10 @@ def parse_describe_oci(body: bytes) -> str:
 
 def _oci_dcb_tail(numcols: int) -> bytes:
     # The describe's trailer (_DESCRIBE_TRAILER), then the row header the
-    # inline row follows (_OCI_RXH), carrying the column count.
+    # inline row follows (_OCI_RXH), carrying the column count. sqlplus 9.2's
+    # describe ends with its own (_O9I_DESCRIBE, #2770).
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        return _oci_rxh_of(0x22, 0, numcols, 0)
     return _describe_trailer(oci=True) + _oci_rxh_of(0x22, 0, numcols, 0)
 
 
@@ -14023,7 +14244,7 @@ _OCI_MORE_ROWS_FLAG = 0x1E
 def _oci_row_status(sequence: int, *, more: bool = False, rowcount: int = 0) -> bytes:
     # The status frame (offset 11 a required sentinel), then the rows OER, which
     # the 12c band widens (#1282).
-    return _OCI_STATUS_FRAME_PREFIX + _oci_oer(
+    return _oci_status_frame_prefix(row_producing=True) + _oci_oer(
         {
             **_OCI_OER_ROWS,
             'sequence': sequence,
@@ -14049,9 +14270,10 @@ def encode_fetch_batch_oci(
     ends with the ORA-01403 terminator. A batch with rows still to come
     (``more``) ends with a plain success status instead, as a live 11g's does, so
     the client fetches again (#1284). ``sequence`` is the live per-session OER
-    counter.
+    counter. To sqlplus 9.2 with its fetch's row header (#2770).
     """
-    out = bytearray(_oci_rxh())
+    pre10g = _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
+    out = bytearray(_o9i_fetch_rxh(len(columns)) if pre10g else _oci_rxh())
     for row in rows:
         if len(row) != len(columns):
             raise InterfaceError('row width does not match the column count')
@@ -14059,10 +14281,44 @@ def encode_fetch_batch_oci(
             _encode_oci_value(v, col, i) for i, (v, col) in enumerate(zip(row, columns))
         )
     if more:
+        if pre10g:
+            out += _o9i_fetch_rpa()
         out += encode_oci_oer(oci.OCI_OER_STATUS_SUCCESS, sequence=sequence)
     else:
         out += encode_fetch_terminator_oci(sequence)
     return bytes(out)
+
+
+def _o9i_fetch_rxh(columns: int) -> bytes:
+    # A fetch's row header to sqlplus 9.2 (_O9I_RXH, #2770): the execute's
+    # when the fetch came as an OALL8, else the one 11.2.0.2 answers TTI_FETCH
+    # with, `02 00` and a 1 in the fourth byte behind the rows asked.
+    by_all8 = _O9I_FETCH_BY_ALL8.get()
+    return _O9I_RXH_TO_O9I(
+        {
+            'flags': 0x01,
+            'opaque_2': bytes([0x22, _O9I_RXH_EXECUTE]) if by_all8 else b'\x02\x00',
+            'columns': columns,
+            'rows_asked': 1,
+            'opaque_12': bytes(14) if by_all8 else b'\x00\x00\x00\x01' + bytes(10),
+            'vector_length': 0,
+            'opaque_28': bytes(14),
+            'rowid_length': 0,
+            'opaque_44': bytes(6),
+            'vector': b'',
+            'rowid': b'',
+        }
+    )
+
+
+def _o9i_fetch_rpa() -> bytes:
+    # The RPA before a fetch's status to sqlplus 9.2, when the fetch came as an
+    # OALL8; none for TTI_FETCH (#2770).
+    return (
+        _oci_status_frame_prefix(row_producing=True)
+        if _O9I_FETCH_BY_ALL8.get()
+        else b''
+    )
 
 
 def encode_reexec_row_oci(
@@ -14213,7 +14469,11 @@ def encode_lob_describe_oci(columns: list[ColumnMeta], *, sequence: int) -> byte
     locator rows come on the follow-up fetch). Matching this exactly is what makes
     sqlplus set up its LOB define correctly and accept the locator row rather than
     break (an ordinary describe, with the inline-row DCB tail, is rejected).
-    ``sequence`` is the live per-session OER counter for the execute status."""
+    ``sequence`` is the live per-session OER counter for the execute status.
+    sqlplus 9.2's describe carries its own end, and the status follows it
+    (#2770)."""
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        return bytes(encode_describe_oci(columns)) + _oci_lob_describe_status(sequence)
     return (
         bytes(encode_describe_oci(columns))
         # Built per reply: its width follows the session's field version.
@@ -14462,6 +14722,10 @@ def encode_ddl_status_oci(
         category=1,
         warn_flags=_OCI_OER_WARN_COMPILATION if compilation_warning else 0,
     )
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        # sqlplus 9.2's RPA and status (#2770). The session's NLS pairs, which
+        # 11.2.0.2 sends it in an RPA, are left out yet.
+        return _oci_status_frame_prefix(0x5BEB) + bytes(oer)
     if not session_pairs:
         return _OCI_DDL_FRAME_PREFIX + bytes(oer)
     if _ENCODE_FIELD_VERSION.get() >= FIELD_VERSION_11_2:
@@ -14748,7 +15012,10 @@ def encode_ping_status_oci(sequence: int) -> bytes:
 
 
 def encode_logoff_status_oci() -> bytes:
-    """OCI reply acknowledging a client logoff (TTI_LOGOFF)."""
+    """OCI reply acknowledging a client logoff (TTI_LOGOFF); to sqlplus 9.2,
+    9.2's short call end (#2770)."""
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        return encode_o9i_call_end()
     return _OCI_LOGOFF_STATUS
 
 
@@ -14967,7 +15234,16 @@ def encode_lob_read_response_oci(
     # The echoed locator as the row cell carries it, its byte size consistent
     # with the content.
     locator = _oci_lob_locator_cell(is_clob, national, slot=slot, byte_size=total_bytes)
-    return _LOB_READ_REPLY_OCI(
+    encode = _LOB_READ_REPLY_OCI
+    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
+        # To sqlplus 9.2 a CLOB's characters in UTF-16 little-endian, the
+        # client's own order, as 11.2.0.2 sends them, and the amount a ub4
+        # (#2770). An NCLOB's national character set is big-endian whatever
+        # the client.
+        encode = _O9I_LOB_READ_REPLY_OCI
+        if is_clob and not national:
+            content = content.decode('utf-16-be').encode('utf-16-le')
+    return encode(
         {
             'lob_data': _oci_lob_data(content),
             'locator': bytes(locator),
@@ -15161,14 +15437,18 @@ def encode_lob_fetch_rows_oci(
     so the cursor is not yet drained; a following fetch draws the 1403 terminator.
     ``sequence`` is the live per-session OER counter for the status. Each LOB's
     locator carries its column index, so a read names which of the row's LOBs it
-    wants (#1430)."""
-    out = bytearray(_oci_lob_rxh())
+    wants (#1430). sqlplus 9.2's row header carries the column count, as an
+    execute's does (#2770)."""
+    pre10g = _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
+    out = bytearray(_o9i_fetch_rxh(len(columns)) if pre10g else _oci_lob_rxh())
     for row in rows:
         if len(row) != len(columns):
             raise InterfaceError('row width does not match the column count')
         out += bytes([TTI_RXD]) + b''.join(
             _encode_oci_value(v, col, i) for i, (v, col) in enumerate(zip(row, columns))
         )
+    if pre10g:
+        out += _o9i_fetch_rpa()
     return bytes(out) + _oci_lob_fetch_status(sequence)
 
 
@@ -21684,7 +21964,10 @@ def encode_auth_reply_oci(Pairs: list[tuple[bytes, bytes, int]]) -> bytes:
 # 11.2.0.2 gives it a 16-byte key; it takes the 8-byte one ojdbc14 gets, which
 # `make_o3logon_challenge` makes. Each reply's status is a 9.2 OCI client's
 # (`_O9I_STATUS`), 2 bytes shorter than 10.2's.
-_O9I_STATUS_TO_O9I = wire_schema.compile_encoder(_O9I_STATUS, _O9I)
+# The message goes after it as OCI frames a value (`_oci_error_text`): a one-byte
+# length up to 252 bytes, as 11.2.0.2 sends it, where the schema's `chr` would
+# chunk anything past 64.
+_O9I_STATUS_HEAD_TO_O9I = wire_schema.compile_encoder(_O9I_STATUS[:-1], _O9I)
 _STA_O9I = wire_schema.compile_encoder(_STA, _O9I)
 # The fields of `_O9I_STATUS` a caller may set, every other 0, and what 11.2.0.2
 # carries in every one it sends: call status 1, sequence 1, the constant 310,
@@ -21710,22 +21993,72 @@ _O9I_SESSION_REPLY: wire_schema.Schema = (
 _O9I_SESSION_REPLY_TO_O9I = wire_schema.compile_encoder(_O9I_SESSION_REPLY, _O9I)
 
 
+# Its statements' replies, from the 10.2 path's own encoders, which write these
+# below 10.2: the describe (_O9I_DESCRIBE, at OCI's widths), the row header
+# (_O9I_RXH) and the RPA (8i's, _O8I_RPA), read from 11.2.0.2's replies to
+# sqlplus 9.2 and written back the same (captured 2026-11-30).
+_O9I_DESCRIBE_TO_OCI = wire_schema.compile_encoder(_O9I_DESCRIBE, _OCI)
+_O9I_RXH_TO_O9I = wire_schema.compile_encoder(_O9I_RXH, _O9I)
+_O8I_RPA_TO_O9I = wire_schema.compile_encoder(_O8I_RPA, _O9I)
+# The byte behind 0x22 in an execute's row header.
+_O9I_RXH_EXECUTE = 0x06
+# The describe's preamble, 23 bytes 11.2.0.2 fills, its lead byte before the
+# columns, and its time, 7 bytes, which sqlplus doesn't read.
+_O9I_DESCRIBE_PREAMBLE = 23
+_O9I_DESCRIBE_COLUMNS_LEAD = 0x51
+_O9I_DESCRIBE_DATE = 7
+
+
+def _o9i_describe(columns: list[ColumnMeta]) -> bytes:
+    # A query's DCB to sqlplus 9.2: the 10.2 describe's columns at 9.2's
+    # layout, without 10.2's trailer, a DATE with a length of 1, as 11.2.0.2
+    # describes one to it and to JDBC thin 9.2. A column of no length, such as
+    # a NULL literal through a passthrough, gets 1: 11.2.0.2 sends it no row
+    # with the describe, the Mirror does, and sqlplus 9.2 crashed on a row its
+    # buffer had no room for.
+    values = _describe_columns_values_oci(columns)
+    values['columns'] = [
+        (
+            {**value, 'buffer_size': 1}
+            if column.data_type == TNS_TYPE_DATE
+            or (not value['buffer_size'] and column.data_type not in _OCI_UNSIZED_TYPES)
+            else value
+        )
+        for column, value in zip(columns, values['columns'])
+    ]
+    values['max_row_size'] = max(values['max_row_size'], 1)
+    return _O9I_DESCRIBE_TO_OCI(
+        {
+            'preamble_length': _O9I_DESCRIBE_PREAMBLE,
+            'preamble': bytes(_O9I_DESCRIBE_PREAMBLE),
+            **values,
+            'columns_lead': _O9I_DESCRIBE_COLUMNS_LEAD,
+            'date_length': _O9I_DESCRIBE_DATE,
+            'date': bytes(_O9I_DESCRIBE_DATE),
+            **_DESCRIBE_GIVEN,
+        }
+    )
+
+
 def encode_o9i_status(message: str = '', **fields: int) -> bytes:
     """A status as 11.2.0.2 sends sqlplus 9.2 one (``_O9I_STATUS``): ``code``
     and its ``message``, the ``call`` it answers, and any of its other fields,
     every one not given 0 but those 11.2.0.2 always sets."""
+    Head = _o9i_status_head(**fields)
+    if not fields.get('code'):
+        return Head
+    return Head + _oci_error_text(message.encode('utf-8'))
+
+
+def _o9i_status_head(**fields: int) -> bytes:
+    # `_O9I_STATUS` without its message, which goes after it as OCI frames one.
     unknown = set(fields) - _O9I_STATUS_FIELDS
     if unknown:
         raise ValueError(f'not a status field: {", ".join(sorted(unknown))}')
     values: dict[str, Any] = dict.fromkeys(_O9I_STATUS_FIELDS, 0)
     values.update(_O9I_STATUS_FIXED, **fields)
-    values.update(
-        batch_codes=[],
-        batch_offsets=[],
-        batch_messages=[],
-        message=message.encode('utf-8'),
-    )
-    return _O9I_STATUS_TO_O9I(values)
+    values.update(batch_codes=[], batch_offsets=[], batch_messages=[])
+    return _O9I_STATUS_HEAD_TO_O9I(values)
 
 
 def encode_o9i_login_reply(Pairs: list[tuple[bytes, bytes]], Call: int) -> bytes:

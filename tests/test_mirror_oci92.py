@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: 2026 Peter Lemenkov <lemenkov@gmail.com>
 # SPDX-License-Identifier: MIT
 
-"""sqlplus 9.2's login, served at --allowed-logon-version 8 (#2770).
+"""sqlplus 9.2, served at --allowed-logon-version 8 (#2770).
 
 sqlplus 9.2 (OCI 9.2) logs in to 11.2.0.2 as OCI does, 0x76 then 0x73, with
-O3LOGON inside, and calls 0x54 around VERSION. The tests replay its calls to
-11.2.0.2 against the Mirror and compare the replies with 11.2.0.2's:
+O3LOGON inside, and calls 0x54 around VERSION; its statements go as 10.2's
+do, through OALL8, in 9.2's forms. The tests replay its calls to 11.2.0.2
+against the Mirror and compare the replies with 11.2.0.2's:
 
 - sqlplus92_session_11g.txt (2026-11-30): the login and a script's session;
 - sqlplus92_bad_password_11g.txt: a wrong password, refused with ORA-01017;
@@ -14,25 +15,41 @@ O3LOGON inside, and calls 0x54 around VERSION. The tests replay its calls to
 
 The session key is the Mirror's own, 8 bytes where 11.2.0.2 sends sqlplus 9.2
 16, so the password field of the 0x73 is made again for it, as sqlplus makes
-it. Its statements are not served yet: each is refused with ORA-03115.
+it. A statement's reply is compared through the client's 9.2 schemas, field by
+field (_shape): what the Mirror leaves zero or doesn't keep is named there.
+sqlplus's own startup calls (0x02, 0x03, 0x47, 0x05, 0x08) are not served yet.
 """
 
 from __future__ import annotations
 
+import datetime
 import os
+import re
 import socket
 import struct
 import threading
 from binascii import hexlify, unhexlify
+from decimal import Decimal
 from typing import Any
 
+from seerdb.common import wire_schema
 from seerdb.common.crypto import des_verifier, o3logon
 from seerdb.common.tns import (
+    _DESCRIBE_GIVEN,
+    _O8I_RPA,
+    _O9I,
+    _O9I_DESC_BLOCK,
+    _O9I_DESC_HEAD,
+    _O9I_DESC_TRAILER_FRAME,
+    _O9I_DESCRIBE,
+    _O9I_RXH,
+    _O9I_STATUS,
+    _OCI,
+    ColumnMeta,
     decode_marker_type,
     encode_marker_body,
     encode_o9i_call_end,
     encode_o9i_session_reply,
-    encode_o9i_status,
     encode_o9i_version_reply,
 )
 from seerdb.common.tns_consts import (
@@ -41,7 +58,12 @@ from seerdb.common.tns_consts import (
     TNS_MARKER,
     TNS_MARKER_TYPE_BREAK,
     TNS_MARKER_TYPE_RESET,
+    TNS_TYPE_CLOB,
+    TNS_TYPE_DATE,
+    TNS_TYPE_NUMBER,
+    TNS_TYPE_VARCHAR,
 )
+from seerdb.server.backend import Result
 from seerdb.server.framing import PacketStream
 from seerdb.server.handshake import client_sends_tz_file_version, opens_with_oci_ano
 from seerdb.server.session import serve_session
@@ -61,6 +83,10 @@ def _exchange(name: str) -> list[tuple[str, bytes]]:
     return out
 
 
+_O9I_STATUS_FROM_O9I = wire_schema.compile_decoder(_O9I_STATUS, _O9I)
+_O9I_DESCRIBE_FROM_OCI = wire_schema.compile_decoder(_O9I_DESCRIBE, _OCI)
+_O9I_RXH_FROM_O9I = wire_schema.compile_decoder(_O9I_RXH, _O9I)
+_O8I_RPA_FROM_O9I = wire_schema.compile_decoder(_O8I_RPA, _O9I)
 _SESSION = _exchange('sqlplus92_session_11g.txt')
 _BAD = _exchange('sqlplus92_bad_password_11g.txt')
 _REFUSED_18C = _exchange('sqlplus92_refused_18c.txt')
@@ -75,7 +101,11 @@ def _replies(exchange: list[tuple[str, bytes]]) -> list[bytes]:
 
 
 class _Backend:
-    def __init__(self) -> None:
+    """What 11.2.0.2 gave each statement of the captured session, by the
+    statement's start."""
+
+    def __init__(self, results: dict[str, Result] | None = None) -> None:
+        self.results = results or {}
         self.ran: list[str] = []
 
     def authenticate(self, user: str) -> str | None:
@@ -83,7 +113,10 @@ class _Backend:
 
     def execute(self, sql: str, binds: Any = ()) -> Any:
         self.ran.append(sql)
-        raise AssertionError(f'no statement is served yet: {sql!r}')
+        for start, result in self.results.items():
+            if sql.startswith(start):
+                return result
+        raise AssertionError(f'no result for {sql!r}')
 
     def commit(self) -> None:
         self.ran.append('commit')
@@ -101,8 +134,10 @@ def _read(stream: PacketStream) -> tuple[int, bytes]:
 class _Sqlplus92:
     """sqlplus 9.2 at a Mirror over a socket pair, through its type round."""
 
-    def __init__(self, allowed_logon_version: int = 8) -> None:
-        self.backend = _Backend()
+    def __init__(
+        self, allowed_logon_version: int = 8, results: dict[str, Result] | None = None
+    ) -> None:
+        self.backend = _Backend(results)
         self.left, self.right = socket.socketpair()
         self.result: list[Any] = []
 
@@ -251,11 +286,10 @@ def test_0x54_and_version_are_answered_as_11_2_answers_them() -> None:
         first = session.call(calls[5])
         version = session.call(calls[6])
         second = session.call(calls[7])
-        # The next call, opening a cursor, isn't served yet.
-        refusal = session.refused(calls[8])
-        # Nor is a statement behind a close piggyback.
-        piggyback = next(c for c in calls if c[:2] == b'\x11\x69')
-        refused_again = session.refused(piggyback)
+        # The next call, opening a cursor for sqlplus's own query, isn't served
+        # yet: refused in 9.2's status, as the 10.2 path refuses what it
+        # doesn't serve.
+        refusal = session.call(calls[8])
         session.client.write_packet(TNS_DATA, bytes.fromhex('030909'))
         logoff = _read(session.client)
     finally:
@@ -267,19 +301,10 @@ def test_0x54_and_version_are_answered_as_11_2_answers_them() -> None:
     assert version == replies[6]
     banner = version[4 : 4 + version[3]]
     assert version == encode_o9i_version_reply(banner, 0x0B200200)
-    message = (
-        f'ORA-{ORA_UNSUPPORTED_NETWORK_DATATYPE:05d}: unsupported network '
-        'datatype or representation (function 0x02)\n'
-    )
-    assert refusal == encode_o9i_status(
-        message, code=ORA_UNSUPPORTED_NETWORK_DATATYPE, call_status=5, call=calls[8][2]
-    )
-    # A piggyback's status names the call behind it, the next sequence number.
-    assert refused_again == encode_o9i_status(
-        message.replace('function 0x02', 'message'),
-        code=ORA_UNSUPPORTED_NETWORK_DATATYPE,
-        call_status=5,
-        call=piggyback[2] + 1,
+    status = _O9I_STATUS_FROM_O9I(refusal)[0]
+    assert (status['call_status'], status['code']) == (
+        5,
+        ORA_UNSUPPORTED_NETWORK_DATATYPE,
     )
     assert logoff == (TNS_DATA, replies[-1]) == (TNS_DATA, encode_o9i_call_end())
 
@@ -328,3 +353,221 @@ def test_its_ano_is_told_from_a_thin_clients() -> None:
 
 def test_its_type_request_asks_no_time_zone_file_version() -> None:
     assert not client_sends_tz_file_version(_calls(_SESSION)[2])
+
+
+# --- Its statements, as 11.2.0.2 answered them ------------------------------
+_BANNER = 'Oracle Database 11g Express Edition Release 11.2.0.2.0 - 64bit Production'
+_E2E92 = [
+    ColumnMeta(b'ID', TNS_TYPE_NUMBER, 22, 22, charset=0, csfrm=0, precision=9),
+    ColumnMeta(b'NAME', TNS_TYPE_VARCHAR, 40, 40),
+    ColumnMeta(
+        b'AMOUNT', TNS_TYPE_NUMBER, 22, 22, charset=0, csfrm=0, precision=10, scale=2
+    ),
+    ColumnMeta(b'BORN', TNS_TYPE_DATE, 7, 7, charset=0, csfrm=0),
+    ColumnMeta(b'NOTE', TNS_TYPE_CLOB, 4000, 0),
+]
+_RESULTS: dict[str, Result] = {
+    'SELECT banner': Result(
+        columns=[ColumnMeta(b'BANNER', TNS_TYPE_VARCHAR, 80, 80)], rows=[(_BANNER,)]
+    ),
+    'CREATE TABLE': Result(),
+    'SELECT * FROM pyoracle_e2e92 WHERE 1 = 0': Result(columns=_E2E92, rows=[]),
+    'INSERT INTO pyoracle_e2e92 VALUES (1': Result(rowcount=1),
+    'SELECT id, name, amount, born, note': Result(
+        columns=_E2E92,
+        rows=[
+            (
+                1,
+                'first',
+                Decimal('12.34'),
+                datetime.datetime(2026, 11, 29),
+                'a small clob',
+            ),
+            (2, 'second', None, None, None),
+            (3, None, None, None, None),
+        ],
+    ),
+}
+
+
+def _after(needle: bytes) -> list[tuple[str, bytes]]:
+    # The captured call carrying `needle` and everything after it.
+    at = next(
+        i
+        for i, (kind, data) in enumerate(_SESSION)
+        if kind == 'call' and needle in data
+    )
+    return _SESSION[at:]
+
+
+def _shape(reply: bytes) -> list[tuple]:
+    # A statement's reply read with the client's 9.2 schemas, the fields
+    # sqlplus acts on kept: each column the describe gives, the row header's
+    # columns and opaque pair, each row's bytes, the RPA's transaction flag and
+    # the status's call status, rows, code, command type and iterations. Left
+    # out: the describe's preamble and time and the row header's pointer,
+    # which 11.2.0.2 fills and the Mirror leaves zero; the RPA's SCN and
+    # cursor, and the status's cursor and object offsets, which the Mirror
+    # doesn't keep (docs/PROTOCOL.md 19.8e).
+    out: list[tuple] = []
+    rest = reply
+    if rest[:1] == b'\x10':
+        (describe, rest) = _O9I_DESCRIBE_FROM_OCI(rest, _DESCRIBE_GIVEN)
+        out.append(
+            (
+                'DCB',
+                [
+                    (
+                        bytes(c['name']),
+                        c['data_type'],
+                        c['buffer_size'],
+                        c['charset'],
+                        c['csfrm'],
+                        c['precision'],
+                        c['scale'],
+                    )
+                    for c in describe['columns']
+                ],
+            )
+        )
+    if rest[:1] == b'\x06':
+        (header, rest) = _O9I_RXH_FROM_O9I(rest)
+        out.append(('RXH', header['columns'], bytes(header['opaque_2'])))
+    if rest[:1] == b'\x07':
+        # Up to the RPA, or with none, the status: `04`, its call status as a
+        # ub4 and its sequence, 1.
+        end = re.search(rb'\x08\x06\x00|\x04[\x01\x02\x05]\x00\x00\x00\x01', rest)
+        assert end is not None
+        out.append(('rows', rest[: end.start()]))
+        rest = rest[end.start() :]
+    if rest[:1] == b'\x08':
+        (rpa, rest) = _O8I_RPA_FROM_O9I(rest)
+        out.append(('RPA', rpa['count'], rpa['parameters'][3]['value']))
+    status = _O9I_STATUS_FROM_O9I(rest)[0]
+    out.append(
+        (
+            'status',
+            status['call_status'],
+            status['rows'],
+            status['code'],
+            status['sql_type'],
+            status['iterations'],
+            bytes(status.get('message') or b''),
+        )
+    )
+    return out
+
+
+def _without_rows(shape: list[tuple]) -> list[tuple]:
+    # A shape with its status's row count left out.
+    return [part[:2] + part[3:] if part[0] == 'status' else part for part in shape]
+
+
+def _run(calls: list[bytes]) -> list[bytes]:
+    # Log sqlplus 9.2 in, send `calls`, and return the Mirror's replies.
+    session = _Sqlplus92(results=_RESULTS)
+    try:
+        _, auth = _log_in(session)
+        session.call(auth)
+        return [session.call(call) for call in calls]
+    finally:
+        session.client.write_packet(TNS_DATA, bytes.fromhex('030909'))
+        _read(session.client)
+        session.close()
+
+
+def test_a_query_and_its_fetch_are_answered_as_11_2_answers_them() -> None:
+    exchange = _after(b'SELECT banner FROM v$version')
+    (query, theirs, fetch, theirs_fetched) = [data for _, data in exchange[:4]]
+    (mine, mine_fetched) = _run([query, fetch])
+    assert _shape(mine) == _shape(theirs)
+    assert _shape(mine_fetched) == _shape(theirs_fetched)
+
+
+def test_ddl_and_dml_are_answered_as_11_2_answers_them() -> None:
+    (create, theirs_created) = [
+        d for _, d in _after(b'CREATE TABLE pyoracle_e2e92')[:2]
+    ]
+    (insert, theirs_inserted) = [
+        d for _, d in _after(b"INSERT INTO pyoracle_e2e92 VALUES (1, 'first'")[:2]
+    ]
+    (created, inserted) = _run([create, insert])
+    assert _shape(created) == _shape(theirs_created)
+    assert _shape(inserted) == _shape(theirs_inserted)
+
+
+_DESC_HEAD = wire_schema.compile_decoder(_O9I_DESC_HEAD, _OCI)
+_DESC_BLOCK = wire_schema.compile_decoder(_O9I_DESC_BLOCK, _OCI)
+_DESC_FRAME = wire_schema.compile_decoder(_O9I_DESC_TRAILER_FRAME, _OCI)
+
+
+def _describe_shape(reply: bytes) -> list[tuple]:
+    # A DESCRIBE reply read with the 9.2 schemas: the table, each column's
+    # type, size, precision, nullability, character set and form, the
+    # trailer's column count and the status. Left out: the describe time and
+    # the object numbers, the Mirror's own.
+    (head, rest) = _DESC_HEAD(reply, {'oci_12c': False})
+    out: list[tuple] = [('table', bytes(head['schema']), bytes(head['table']))]
+    count = head['column_count_plus_one'] - 1
+    for index in range(count):
+        last = index == count - 1
+        given = {'oci_12c': False, 'last': last, 'more': 0 if last else 1}
+        (block, rest) = _DESC_BLOCK(rest, given)
+        out.append(
+            (bytes(block['name']),)
+            + tuple(block[k] for k in ('data_type', 'size', 'precision', 'nullable'))
+            + (block['charset'], block['csfrm'])
+        )
+    (frame, rest) = _DESC_FRAME(rest, {'oci_12c': False})
+    status = _O9I_STATUS_FROM_O9I(rest)[0]
+    out.append(('frame', frame['column_count'], frame['unpinned_4']))
+    out.append(('status', status['call_status'], status['code'], status['iterations']))
+    return out
+
+
+def test_describe_is_answered_as_11_2_answers_it() -> None:
+    (call, theirs) = [d for _, d in _after(b'\x03\x77')[:2]]
+    (mine,) = _run([call])
+    shape = _describe_shape(mine)
+    assert shape == _describe_shape(theirs)
+    # A CLOB as 11.2.0.2 describes it: its locator's size and the database's
+    # character set.
+    assert shape[5] == (b'NOTE', TNS_TYPE_CLOB, 86, 0, 1, 873, 1)
+
+
+def test_a_clob_is_fetched_and_read_as_11_2_serves_it() -> None:
+    exchange = [d for _, d in _after(b'SELECT id, name, amount, born, note')[:12]]
+    (query, theirs_described, fetch, theirs_row, read, theirs_read) = exchange[:6]
+    # Then the rest, each by TTI_FETCH: a row without a LOB, one of NULLs, and
+    # the end of the fetch.
+    (fetches, theirs_fetched) = (exchange[6::2], exchange[7::2])
+    # After an INSERT, as in the captured session, so a transaction is open.
+    insert = _after(b"INSERT INTO pyoracle_e2e92 VALUES (1, 'first'")[0][1]
+    (_, described, row, content, *fetched) = _run(
+        [insert, query, fetch, read, *fetches]
+    )
+    assert _shape(described) == _shape(theirs_described)
+    # A row fetched by TTI_FETCH has a fetch's row header and no RPA; the end,
+    # ORA-01403, no RPA either. Left out: the third row, whose header names
+    # the columns it repeats in a bit vector, where the Mirror sends them all;
+    # and each status's rows, 11.2.0.2's counting the cursor's, the Mirror's
+    # the call's.
+    for mine, theirs in (
+        (fetched[0], theirs_fetched[0]),
+        (fetched[2], theirs_fetched[2]),
+    ):
+        assert _without_rows(_shape(mine)) == _without_rows(_shape(theirs))
+    # The row header but its opaque tail -- 11.2.0.2's `00 00 c0 00 00 00`, a
+    # pointer in its other headers, the Mirror's zero -- then the row up to its
+    # LOB's locator, which is the Mirror's own.
+    (mine_header, mine_row) = _O9I_RXH_FROM_O9I(row)
+    (their_header, their_row) = _O9I_RXH_FROM_O9I(theirs_row)
+    del mine_header['opaque_44'], their_header['opaque_44']
+    assert mine_header == their_header
+    lob_at = bytes(their_row).index(b'\x56\x00\x00\x00\x56')
+    assert bytes(mine_row)[:lob_at] == bytes(their_row)[:lob_at]
+    # The content as 11.2.0.2 sends it: UTF-16 little-endian, one chunk, then
+    # the RPA echoing the locator.
+    data = 3 + len('a small clob') * 2 + 1
+    assert content[:data] == theirs_read[:data]
+    assert content[data : data + 1] == b'\x08'
