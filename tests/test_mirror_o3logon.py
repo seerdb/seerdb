@@ -250,8 +250,9 @@ def test_ojdbc14_logs_in_and_asks_the_version() -> None:
         assert session.call(_password_call(key, _PASSWORD)) == (TNS_DATA, _LOGIN_REPLY)
         assert session.call(_VERSION_CALL) == (TNS_DATA, _VERSION_REPLY)
         assert session.call(bytes.fromhex('030c00')) == (TNS_DATA, FV2_CALL_END)
-        # A call not served yet is refused, and the session stays open.
-        kind, refusal = session.call(bytes.fromhex('0302000100'))
+        # A call not served yet, a LOB operation, is refused, and the session
+        # stays open.
+        kind, refusal = session.call(bytes.fromhex('036000010156'))
         assert kind == TNS_DATA
         assert f'ORA-{ORA_UNSUPPORTED_NETWORK_DATATYPE:05d}'.encode() in refusal
         assert session.call(bytes.fromhex('030900')) == (TNS_DATA, FV2_CALL_END)

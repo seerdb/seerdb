@@ -84,7 +84,9 @@ first. Decided in [#1861](https://github.com/seerdb/seerdb/issues/1861).
 
 The Mirror serves any client that speaks Oracle's thin protocol at the field
 version of Oracle 10.2 or later, and sqlplus (OCI) from 10.2. Oracle 8i and 9i
-clients are not served. What is checked, and how (measured 2026-10-31):
+clients are not served, but for JDBC thin 9.2 in part at
+`--allowed-logon-version 8` (*Known limits*). What is checked, and how
+(measured 2026-10-31):
 
 | client | checked by | result |
 |---|---|---|
@@ -92,6 +94,7 @@ clients are not served. What is checked, and how (measured 2026-10-31):
 | seerdb | seerdb's integration suite, in CI on every change | over PostgreSQL: 615 passed when presenting 23ai, 570 when presenting 12.1 |
 | sqlplus 10.2 and 23.26 | `tools/sqlplus_survey.py`, compared with sqlplus against Oracle directly | the subset sqlplus uses for real database work |
 | JDBC thin 11.2 (ojdbc6 11.2.0.3) | hand-run Java programs over PostgreSQL, compared with the same programs against 11.2.0.2 (2026-11-28) | login, DDL and DML, queries, LOB columns (CLOB, NCLOB, BLOB, empty and NULL), temporary LOBs and LOB OUT binds, in the clear and under `--encryption requested` (AES-256 with SHA1, the strongest checksum it offers) |
+| JDBC thin 9.2 (ojdbc14), at `--allowed-logon-version 8` | a hand-run Java program over PostgreSQL and through a passthrough over 23ai, compared with the same program against 11.2.0.2 (2026-11-29) | login, DDL, DML and its row counts, queries of NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP and RAW columns, NULLs, commit and rollback, errors; not yet binds, PL/SQL or other column types |
 
 - **Excluded from python-oracledb's run:** some feature areas aren't served at
   all (*Not served* below), so their test files are left out. Over PostgreSQL,
@@ -1489,9 +1492,17 @@ serves.** Those are thin clients from 10.2 on, and sqlplus / OCI from 10.2 on.
 Oracle 8i and 9i clients are not served. A thin client from before 10g, such as
 JDBC thin 9.2, is refused with ORA-28040 (*No matching authentication
 protocol*), as 18c and later refuse it. With `--allowed-logon-version 8` JDBC
-thin 9.2 logs in, as to 11.2.0.2, which the session presents, and its version
-call is answered; its statements are not served yet, and each is refused with
-ORA-03115 ([#2770](https://github.com/seerdb/seerdb/issues/2770)).
+thin 9.2 logs in, as to 11.2.0.2, which the session presents, and its SQL
+statements without binds are served: DDL, DML and queries of NUMBER, VARCHAR2,
+CHAR, DATE, TIMESTAMP and RAW columns. A statement with binds, a PL/SQL block,
+a query with a column of another type and any other call are refused with
+ORA-03115, and the session goes on
+([#2770](https://github.com/seerdb/seerdb/issues/2770)). Three fields of its
+statuses differ from 11.2.0.2's; the program checked above gives the same
+output with them:
+- the SCN, a counter of the session's own;
+- the offset of the statement's first object name, left 0;
+- over PostgreSQL, the rowid of the last row a DML touched, which is 0.
 
 ## Troubleshooting
 
