@@ -38,7 +38,6 @@ from seerdb.common.tns import (
     ColumnMeta,
     _o7_oac,
     decode_marker_type,
-    decode_o7_all7,
     encode_fv2_status,
     encode_marker_body,
 )
@@ -330,6 +329,66 @@ _ERR14_RESULTS: dict[str, _Answer] = {
 }
 
 
+# --- ... and for each of the blocks -----------------------------------------
+def _given(binds: list) -> list:
+    # A block's binds as the backend gets them: each a BindVar, its value the
+    # client's, None for an OUT.
+    return [b.value for b in binds]
+
+
+def _in_out(binds: list) -> Result:
+    number, text = _given(binds)
+    return Result(out_binds=[number * 2, text + '!'])
+
+
+_NOSUCHPROC = BackendError(
+    "line 1, column 7:\nPLS-00201: identifier 'NOSUCHPROC' must be declared\n"
+    'ORA-06550: line 1, column 7:\nPL/SQL: Statement ignored',
+    ora_code=6550,
+    error_offset=6,
+)
+_P14_RESULTS: dict[str, _Answer] = {
+    **_NLS_RESULTS,
+    'CREATE TABLE': Result(),
+    'BEGIN NULL; END;': Result(),
+    'BEGIN INSERT INTO pyoracle_p14': lambda binds: Result(out_binds=_given(binds)),
+    'BEGIN :1 := 42;': Result(
+        out_binds=[
+            42,
+            'text café',
+            datetime.datetime(2026, 11, 30),
+            datetime.datetime(2026, 11, 30, 10, 11, 12, 500000),
+            b'\x01\x02\xff',
+            None,
+            Decimal('12.5'),
+        ]
+    ),
+    'BEGIN :1 := :1 * 2;': _in_out,
+    'BEGIN :1 := UPPER(:2); END;': lambda binds: Result(
+        out_binds=['LOWER', _given(binds)[1]]
+    ),
+    'BEGIN UPDATE pyoracle_p14': lambda binds: Result(out_binds=[0, 2]),
+    'BEGIN RAISE_APPLICATION_ERROR': BackendError(
+        'boom here\nORA-06512: at line 1', ora_code=20001
+    ),
+    'BEGIN :1 := 7;': Result(out_binds=[7]),
+    'BEGIN :1 := 8;': Result(out_binds=[8]),
+    'BEGIN :1 := 1 / 0;': BackendError(
+        'divisor is equal to zero\nORA-06512: at line 1', ora_code=1476
+    ),
+    'BEGIN :1 := 9;': Result(out_binds=[9]),
+    'DROP TABLE': Result(),
+}
+
+
+class _BlocksBackend(_Backend):
+    # One that parses a statement without running it, as the passthrough
+    # does: a block that doesn't compile fails at its call.
+    def parse(self, sql: str) -> None:
+        if 'nosuchproc' in sql:
+            raise _NOSUCHPROC
+
+
 def _read(stream: PacketStream) -> tuple[int, bytes]:
     packet = stream.read_packet()
     assert packet is not None, 'the Mirror closed the connection'
@@ -414,27 +473,37 @@ def _status_at(data: bytes, offset: int) -> dict[str, Any] | None:
 # What a status of the Mirror's differs from 11.2.0.2's in, which ojdbc14
 # doesn't act on: a statement's first object name's offset, which it leaves 0;
 # and two fields 11.2.0.2 set after an ORA-12899 and kept, which it leaves 0
-# too (one capture). An error's offset is kept: it is the backend's.
+# too (one capture). An error's offset is kept: it is the backend's. Of an
+# error's, the warnings 11.2.0.2 set for RAISE_APPLICATION_ERROR's (0x41) and
+# not for ORA-01476's, left 0.
 _NOT_KEPT = ('position', 'array_error', 'array_error_2')
-_ERROR_NOT_KEPT = ('array_error', 'array_error_2')
+_ERROR_NOT_KEPT = ('array_error', 'array_error_2', 'warnings')
 
 
 def _kept(status: dict[str, Any], skip: tuple[str, ...] = _NOT_KEPT) -> dict[str, Any]:
     return {k: v for k, v in status.items() if k not in skip}
 
 
-def _same_execute_reply(got: bytes, want: bytes) -> None:
-    # An execute's reply: the RPA, its SCN the Mirror's own, then the status.
-    (got_rpa, got_rest) = _EXEC_RPA_FROM_THIN(got)
-    (want_rpa, want_rest) = _EXEC_RPA_FROM_THIN(want)
-    assert got_rpa['count'] == want_rpa['count'] == 2
-    assert got_rpa['values'][1] == want_rpa['values'][1]
-    assert _kept(_status(got_rest)) == _kept(_status(want_rest))
+def _tail_at(data: bytes, offset: int) -> tuple[int | None, dict[str, Any]] | None:
+    # What runs from `offset` to the end of `data`: a status, or an execute's
+    # RPA and a status -- the RPA's second value, then the status -- or None.
+    status = _status_at(data, offset)
+    if status is not None:
+        return (None, status)
+    try:
+        (rpa, rest) = _EXEC_RPA_FROM_THIN(data[offset:])
+    except (IndexError, ValueError):
+        return None
+    status = _status_at(rest, 0)
+    if status is None or rpa['count'] != 2:
+        return None
+    return (rpa['values'][1]['value'], status)
 
 
 def _same_reply(got: bytes, want: bytes) -> None:
-    # Byte for byte, or the same up to a status that differs only in what
-    # _NOT_KEPT names: the rows before it are the same bytes.
+    # Byte for byte, or the same bytes up to an execute's RPA, whose SCN is
+    # the Mirror's own, and a status that differs only in what _NOT_KEPT
+    # names.
     if got == want:
         return
     common = next(
@@ -442,9 +511,10 @@ def _same_reply(got: bytes, want: bytes) -> None:
         min(len(got), len(want)),
     )
     for offset in range(common, -1, -1):
-        mine, theirs = _status_at(got, offset), _status_at(want, offset)
+        mine, theirs = _tail_at(got, offset), _tail_at(want, offset)
         if mine is not None and theirs is not None:
-            assert _kept(mine) == _kept(theirs), f'at {offset}'
+            assert mine[0] == theirs[0], f'the RPA at {offset}'
+            assert _kept(mine[1]) == _kept(theirs[1]), f'the status at {offset}'
             return
     raise AssertionError(f'\n got {got.hex()}\nwant {want.hex()}')
 
@@ -495,12 +565,7 @@ def _replay(session: _Session, exchange: list[tuple[str, bytes]]) -> int:
             i += 4
             checked += 1
             continue
-        got, want = session.call(call), exchange[i + 1][1]
-        is_execute = call[:2] == b'\x03\x47' and decode_o7_all7(call)['sql']
-        if is_execute and want[:1] == b'\x08':
-            _same_execute_reply(got, want)
-        else:
-            _same_reply(got, want)
+        _same_reply(session.call(call), exchange[i + 1][1])
         checked += 1
         i += 2
     return checked
@@ -563,6 +628,61 @@ def test_an_errors_state_is_carried_as_11_2_carries_it() -> None:
     assert checked == 66
 
 
+def test_ojdbc14s_blocks_are_answered_as_11_2_answers_them() -> None:
+    backend = _BlocksBackend(_P14_RESULTS)
+    session = _Session(backend)
+    try:
+        checked = _replay(session, _exchange('jdbc14_blocks_11g.txt'))
+    finally:
+        user = session.close()
+    assert user == 'pyo'
+    assert checked == 59
+    blocks = {sql: _given(binds) for sql, binds in backend.bound if binds}
+    # The IN values as P14.java set them, an OUT bind's as None, every bind a
+    # BindVar of the type and size the client declared.
+    assert blocks['BEGIN INSERT INTO pyoracle_p14 VALUES (:1, :2); END;'] == [2, None]
+    assert blocks["BEGIN :1 := :1 * 2; :2 := :2 || '!'; END;"] == [5, 'again']
+    assert blocks['BEGIN :1 := UPPER(:2); END;'] == [None, 'lower']
+    bound = dict(backend.bound)['BEGIN :1 := UPPER(:2); END;']
+    assert [(b.tns_type, b.max_size) for b in bound] == [
+        (TNS_TYPE_VARCHAR, 32767),
+        (TNS_TYPE_VARCHAR, 32767),
+    ]
+    # The block that doesn't compile never ran: its parse refused it.
+    assert not any('nosuchproc' in sql for sql in backend.ran)
+
+
+def test_a_blocks_io_vector_is_11_2s() -> None:
+    from seerdb.common.tns import encode_o7_iov
+
+    assert encode_o7_iov(['OUT', 'IN']) == bytes.fromhex('0b050102000101001020')
+    assert encode_o7_iov(['IN OUT', 'IN OUT']) == bytes.fromhex('0b050102000101003030')
+    assert encode_o7_iov(['OUT'] * 7) == bytes.fromhex('0b05010700010100') + b'\x10' * 7
+
+
+def test_a_block_that_does_not_compile_fails_after_its_values_without_a_parse() -> None:
+    # A backend that can't parse without running, as the PostgreSQL one: the
+    # vector goes out, the client's values come, and the block's compile
+    # error then fails it, as a parse error does a statement.
+    backend = _Backend({'BEGIN nosuchproc': _NOSUCHPROC})
+    session = _Session(backend)
+    try:
+        session.call(bytes.fromhex('0302000100'))
+        call = _ascii_all7(0x0429, 1, 'BEGIN nosuchproc(:1); END;', binds=1)
+        iov = session.call(call + _o7_oac(6, 22, 1, 873))
+        status = _status(session.refused(bytes.fromhex('0702c102')))
+    finally:
+        session.close()
+    # An argument of a routine it doesn't know: IN OUT, which loses nothing.
+    assert iov == bytes.fromhex('0b05010100010100') + b'\x30'
+    assert (status['code'], status['cursor_options'], status['position']) == (
+        6550,
+        2,
+        6,
+    )
+    assert backend.ran == ['BEGIN nosuchproc(:1); END;']
+
+
 def _ascii_all7(
     options: int, cursor: int, sql: str = '', rows: int = 1, binds: int = 0
 ) -> bytes:
@@ -622,13 +742,12 @@ def _bound_insert(oac: bytes, value: bytes) -> bytes:
 @pytest.mark.parametrize(
     ('call', 'what'),
     [
-        (_ascii_all7(0x0021, 1, 'BEGIN NULL; END;'), 'PL/SQL blocks'),
         # A BINARY_DOUBLE, which ojdbc14 doesn't bind a double as.
         (_bound_insert(_o7_oac(101, 8, 0, 31), bytes(8)), 'bind type 101'),
         # A string declared past 4000 bytes, which a statement takes as LONG.
         (_bound_insert(_o7_oac(1, 32767, 1, 873), b'x'), 'a bind of 32767 bytes'),
     ],
-    ids=['plsql', 'binary-double', 'long-class'],
+    ids=['binary-double', 'long-class'],
 )
 def test_what_is_not_served_yet_is_refused_and_the_session_goes_on(
     call: bytes, what: str

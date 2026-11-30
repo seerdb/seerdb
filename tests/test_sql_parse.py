@@ -486,15 +486,55 @@ class TestPlsqlBindDirections(unittest.TestCase):
 
     def test_what_might_be_written_is_in_out(self):
         # A call argument takes the routine's mode, which the text doesn't say:
-        # 23ai answers IN for put_line's and OUT for get_line's, and upper's
-        # inside an expression IN. Each is IN OUT here, which loses nothing.
+        # 23ai answers IN for put_line's and OUT for get_line's. Each is IN OUT
+        # here, which loses nothing.
         self.assertEqual(self.directions('begin p(:a, :b); end;', 2), ['IN OUT'] * 2)
-        self.assertEqual(
-            self.directions('begin :r := upper(:a); end;', 2), ['OUT', 'IN OUT']
-        )
         self.assertEqual(
             self.directions('begin if f(:a) then null; end if; end;', 1), ['IN OUT']
         )
+        # A package's upper is a routine of its own.
+        self.assertEqual(
+            self.directions('begin :r := pkg.upper(:a); end;', 2), ['OUT', 'IN OUT']
+        )
+        self.assertEqual(
+            self.directions('begin p(upper(:a), :b); end;', 2), ['IN', 'IN OUT']
+        )
+
+    def test_a_call_of_a_standard_routine_reads_its_binds(self):
+        # STANDARD's routines take IN parameters only. 23ai answers upper's
+        # inside an expression IN, and 11.2.0.2 the same to ojdbc14, and
+        # RAISE_APPLICATION_ERROR's message IN (#2770).
+        self.assertEqual(
+            self.directions('begin :r := upper(:a); end;', 2), ['OUT', 'IN']
+        )
+        self.assertEqual(
+            self.directions(
+                "begin raise_application_error(-20001, 'boom ' || :a); end;", 1
+            ),
+            ['IN'],
+        )
+        self.assertEqual(
+            self.directions('begin :r := nvl(substr(:a, 1, :n), :d); end;', 4),
+            ['OUT', 'IN', 'IN', 'IN'],
+        )
+
+    def test_numbered_binds_are_names_when_asked(self):
+        # As JDBC thin 9.2 binds them: `:1` twice is one bind (#2770).
+        from seerdb.common.sqltext import plsql_bind_directions
+
+        def numbered(sql: str, count: int) -> list[str] | None:
+            return plsql_bind_directions(sql, count, numbered=True)
+
+        self.assertEqual(
+            numbered("begin :1 := :1 * 2; :2 := :2 || '!'; end;", 2), ['IN OUT'] * 2
+        )
+        self.assertEqual(
+            numbered(
+                "begin update t set n = 'x' where id > :1; :2 := sql%rowcount; end;", 2
+            ),
+            ['IN', 'OUT'],
+        )
+        self.assertIsNone(numbered('begin :1 := 2; end;', 2))
         # Part of a bind written, or a bind that opens a statement as a call.
         self.assertEqual(self.directions('begin :r(1) := 2; end;', 1), ['IN OUT'])
         self.assertEqual(self.directions('begin :r.f := 2; end;', 1), ['IN OUT'])

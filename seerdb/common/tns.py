@@ -19903,6 +19903,42 @@ def encode_o7_value(Value: object, DataType: int) -> bytes:
     return encode_value(Value, DataType)
 
 
+# --- JDBC thin 9.2's PL/SQL blocks, the server's half (#2770) ---------------
+# A block with binds comes as a TTI_ALL7 call (0x0429; 0x0428 run again) with
+# the binds' descriptors and no values. 11.2.0.2 answers with the I/O vector
+# (`_O7_IOV`, then a direction byte per bind); the client sends a row of the
+# IN and IN OUT binds' values, and none when every bind is OUT; and the reply
+# is a row of the OUT and IN OUT binds' values, then the RPA and the status
+# (captured 2026-11-30, PROTOCOL.md §19.8b).
+_O7_IOV_TO_THIN = wire_schema.compile_encoder(_O7_IOV, _THIN)
+_O7_DIRECTION = {
+    'IN': TNS_BIND_DIR_INPUT,
+    'OUT': TNS_BIND_DIR_OUTPUT,
+    'IN OUT': TNS_BIND_DIR_INPUT_OUTPUT,
+}
+
+
+def encode_o7_iov(Directions: list[str]) -> bytes:
+    """A block's I/O vector: ``0b 05 01 02 00 01 01 00 10 20`` for an OUT and an
+    IN bind, as 11.2.0.2 sends ojdbc14 one. The binds count as requests, and
+    256 of them as an iteration (``_O7_IOV``)."""
+    return _O7_IOV_TO_THIN(
+        {
+            'flags': 5,
+            'requests': len(Directions) % 256,
+            'iterations': len(Directions) // 256,
+            'iterations_this_time': 1,
+            'buffer_length': 0,
+        }
+    ) + bytes(_O7_DIRECTION[D] for D in Directions)
+
+
+def encode_o7_out_row(Cells: list[bytes]) -> bytes:
+    """The row of a block's OUT and IN OUT values: ``07``, then each as
+    :func:`encode_o7_cell` gives it."""
+    return bytes([TTI_RXD]) + b''.join(Cells)
+
+
 def decode_fv2_exec_response(Data: bytes, Columns: list) -> tuple[list, int]:
     # (rows, ora_code) of a 9i execute+fetch reply, as decode_fv2_exec_status
     # reads it.

@@ -421,9 +421,62 @@ _SQL_STATEMENT_HEADS = frozenset(
 _PLSQL_CONDITION_HEADS = frozenset(
     {'IF', 'ELSIF', 'WHILE', 'FOR', 'CASE', 'WHEN', 'EXIT'}
 )
+# Routines of STANDARD whose parameters are all IN, so a bind anywhere in a
+# call of one is read: 11.2.0.2 reports `:1 := UPPER(:2)`'s `:2`, and
+# RAISE_APPLICATION_ERROR(-20001, 'boom ' || :1)'s `:1`, IN (#2770).
+_IN_ONLY_ROUTINES = frozenset(
+    {
+        'ABS',
+        'ASCII',
+        'CEIL',
+        'CHR',
+        'COALESCE',
+        'CONCAT',
+        'DECODE',
+        'FLOOR',
+        'GREATEST',
+        'INITCAP',
+        'INSTR',
+        'LEAST',
+        'LENGTH',
+        'LOWER',
+        'LPAD',
+        'LTRIM',
+        'MOD',
+        'NVL',
+        'NVL2',
+        'POWER',
+        'RAISE_APPLICATION_ERROR',
+        'REPLACE',
+        'ROUND',
+        'RPAD',
+        'RTRIM',
+        'SIGN',
+        'SQRT',
+        'SUBSTR',
+        'TO_CHAR',
+        'TO_DATE',
+        'TO_NUMBER',
+        'TO_TIMESTAMP',
+        'TRANSLATE',
+        'TRIM',
+        'TRUNC',
+        'UPPER',
+    }
+)
 
 
-def plsql_bind_directions(SQL: str, num_binds: int) -> list[str] | None:
+def _bind_entry(Name: str) -> tuple[str, bool]:
+    # A placeholder's name in its lookup form (bind_placeholders): a quoted one
+    # as written, any other folded to upper.
+    if Name.startswith('"'):
+        return (Name[1:-1], True)
+    return (Name.upper(), False)
+
+
+def plsql_bind_directions(
+    SQL: str, num_binds: int, numbered: bool = False
+) -> list[str] | None:
     """Per bind position of a PL/SQL block, the direction a server would report
     for it -- 'IN', 'OUT' or 'IN OUT' (#1783). None when it cannot say.
 
@@ -445,11 +498,24 @@ def plsql_bind_directions(SQL: str, num_binds: int) -> list[str] | None:
     loses its value (#1363), and OUT for a read one loses its input, while IN
     OUT costs nothing. A position's binds are its name's occurrences (a block
     binds each name once); a numbered bind, or a count other than the client's,
-    gives up.
+    gives up -- but with ``numbered``, a numbered bind is a name like any other,
+    as JDBC thin 9.2 binds one: `:1 := :1 * 2` is one bind, which 11.2.0.2
+    reports IN OUT (#2770).
     """
-    Names = bind_placeholders(SQL, dedupe=True)
-    if len(Names) != num_binds or placeholder_count(SQL) != num_binds:
-        return None
+    Pattern = _ANY_BIND_RE if numbered else _NAMED_BIND_RE
+    if numbered:
+        Names = []
+        for T in sql_tokens(SQL):
+            if T.kind == 'bind' and Pattern.fullmatch(SQL, T.start, T.end):
+                Entry = _bind_entry(SQL[T.start + 1 : T.end])
+                if Entry not in Names:
+                    Names.append(Entry)
+        if len(Names) != num_binds:
+            return None
+    else:
+        Names = bind_placeholders(SQL, dedupe=True)
+        if len(Names) != num_binds or placeholder_count(SQL) != num_binds:
+            return None
     Position = {Entry: I for I, Entry in enumerate(Names)}
     Reads = [False] * num_binds
     Writes = [False] * num_binds
@@ -458,8 +524,12 @@ def plsql_bind_directions(SQL: str, num_binds: int) -> list[str] | None:
     IntoSeen = False  # inside an embedded SQL statement's INTO list
     AfterAssign = False  # past the `:=` of the current statement
     Depth = 0  # parentheses open since the statement or its assignment began
+    # What each open parenthesis belongs to: a routine STANDARD defines with IN
+    # parameters only, or anything else ('').
+    Calls: list[str] = []
     Target: int | None = None  # a bind opening a statement, until its `:=`
     Prev = ''
+    Before = ''  # the token before Prev
     for T in sql_tokens(SQL):
         Text = SQL[T.start : T.end]
         if T.kind in ('space', 'comment'):
@@ -469,7 +539,7 @@ def plsql_bind_directions(SQL: str, num_binds: int) -> list[str] | None:
             # makes it the whole assignment target; `:b(1) :=` or `:b.f :=`
             # writes part of it, and a call `:b(...)` is no write.
             if Text == ':' and Prev != ':':
-                Prev = Text
+                Before, Prev = Prev, Text
                 continue
             if not (Text == '=' and Prev == ':'):
                 Reads[Target] = True
@@ -478,9 +548,10 @@ def plsql_bind_directions(SQL: str, num_binds: int) -> list[str] | None:
         Word = Text.upper() if T.kind == 'word' else ''
         if Text == ';' or Word in _PLSQL_STATEMENT_STARTS:
             Head, AtStart, IntoSeen, AfterAssign, Depth = None, True, False, False, 0
+            Calls = []
             if Word == 'ELSIF':
                 Head, AtStart = Word, False  # its condition follows straight on
-            Prev = Text
+            Before, Prev = Prev, Text
             continue
         Opens = AtStart
         if AtStart:
@@ -491,17 +562,18 @@ def plsql_bind_directions(SQL: str, num_binds: int) -> list[str] | None:
         elif Word == 'FROM':
             IntoSeen = False  # a SELECT's INTO list ends at its FROM
         elif Prev == ':' and Text == '=':
-            AfterAssign, Depth = True, 0
+            AfterAssign, Depth, Calls = True, 0, []
         elif Text == '(':
             Depth += 1
+            # A routine of STANDARD's, named bare: `pkg.upper(` is another.
+            Builtin = Prev.upper() in _IN_ONLY_ROUTINES and Before != '.'
+            Calls.append(Prev.upper() if Builtin else '')
         elif Text == ')':
             Depth -= 1
-        if T.kind == 'bind' and _NAMED_BIND_RE.fullmatch(SQL, T.start, T.end):
-            Name = SQL[T.start + 1 : T.end]
-            Entry = (
-                (Name[1:-1], True) if Name.startswith('"') else (Name.upper(), False)
-            )
-            At = Position[Entry]
+            if Calls:
+                Calls.pop()
+        if T.kind == 'bind' and Pattern.fullmatch(SQL, T.start, T.end):
+            At = Position[_bind_entry(SQL[T.start + 1 : T.end])]
             if Head in _SQL_STATEMENT_HEADS:
                 if IntoSeen:
                     Writes[At] = True
@@ -511,9 +583,13 @@ def plsql_bind_directions(SQL: str, num_binds: int) -> list[str] | None:
                 Target = At
             elif Depth == 0 and (AfterAssign or Head in _PLSQL_CONDITION_HEADS):
                 Reads[At] = True
+            elif any(Calls):
+                # Inside a call of a routine whose parameters are all IN, at any
+                # depth: whatever holds the bind is an IN argument's value.
+                Reads[At] = True
             else:
                 Reads[At] = Writes[At] = True
-        Prev = Text
+        Before, Prev = Prev, Text
     if Target is not None:
         Reads[Target] = Writes[Target] = True
     return [
