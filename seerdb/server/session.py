@@ -47,6 +47,7 @@ from seerdb.common.features import (
 )
 from seerdb.common.oci import (
     OCI_CMD_COMMIT,
+    OCI_CMD_PLSQL,
     OCI_CMD_ROLLBACK,
     OCI_E2E_VALUES_OFF,
     OCI_E2E_VALUES_OFF_12C,
@@ -110,6 +111,8 @@ from seerdb.common.tns import (
     decode_o7_bind_rows,
     decode_o7_cursor_call,
     decode_o7_lobops,
+    decode_o8i_all7_binds,
+    decode_o8i_bind_row,
     decode_o8i_exec,
     decode_o9i_all7_cursor,
     decode_o9i_close,
@@ -167,6 +170,7 @@ from seerdb.common.tns import (
     encode_o7_out_row,
     encode_o7_rows,
     encode_o7_value,
+    encode_o8i_bind_request,
     encode_o8i_exec_reply,
     encode_o9i_closed,
     encode_o9i_executed,
@@ -2715,7 +2719,20 @@ class _O9iStartupCursors:  # protocol: oracle
                 (seq, cursor) = decode_o8i_exec(body)
                 self._run_parsed(stream, backend, seq, cursor)
                 return None
-            (seq, cursor) = decode_o9i_all7_cursor(body)
+            bound = decode_o8i_all7_binds(body) if _OCI_8I_SESSION.get() else None
+            binds: list[object] = []
+            if bound is not None:
+                # sqlplus 8.1.7's ALL7 with its SQL and binds: their values
+                # asked for, and sent as a row (#2770).
+                (seq, cursor, sql, meta) = bound
+                write(encode_o8i_bind_request(len(meta)))
+                received = stream.read_packet()
+                if received is None:
+                    return None
+                binds = decode_o8i_bind_row(received[1], meta)
+                self.sql[cursor] = sql
+            else:
+                (seq, cursor) = decode_o9i_all7_cursor(body)
         except (Truncated, ValueError, IndexError) as exc:
             _refuse_unhandled_oci(
                 stream, f'OCI call {body[:2].hex()}: {exc}', _OciSequence()
@@ -2723,7 +2740,7 @@ class _O9iStartupCursors:  # protocol: oracle
             return None
         sql = self.sql.get(cursor, '')
         try:
-            result = backend.execute(sql, ())
+            result = backend.execute(sql, binds)
         except BackendError as err:
             message = err.ora_message + '\n'
             write(encode_o9i_failed(seq, cursor, err.ora_code, message))
@@ -2762,6 +2779,8 @@ def _o9i_command_type(sql: str) -> int:
     verb = sql.strip().rstrip(';').strip().upper()
     if verb in _OCI_TXN_COMMAND_TYPE:
         return _OCI_TXN_COMMAND_TYPE[verb]
+    if is_plsql(sql):
+        return OCI_CMD_PLSQL
     return _SQL_TYPE_SELECT if is_query(sql) else ddl_command_type(sql) or 0
 
 

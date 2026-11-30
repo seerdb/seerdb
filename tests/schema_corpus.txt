@@ -8,7 +8,7 @@
 # came from. Regenerate after a schema or a capture changes. A message
 # the Mirror builds as the test runs carries its time (an OCI describe
 # head's), so that line changes on each regeneration.
-# 3602 messages; left out:
+# 3607 messages; left out:
 #   213 random or cut-short bytes, not messages
 _ACCEPT_FLAGS2	_THIN	6	{}	0000000000	tests/test_server_session.py::test_live_seerdb_login_at_a_higher_field_version[7]
 _ACCEPT_FLAGS2	_THIN	6	{}	0002000000	tests/test_server_session.py::test_live_seerdb_login_at_a_higher_field_version[16]
@@ -1772,6 +1772,11 @@ _O7_VECTORS	_THIN	6	{"buffer_length":0,"flags":5,"iterations":0,"iterations_this
 _O7_VECTORS	_THIN	6	{"buffer_length":0,"flags":2,"iteration":0,"iterations":10,"requests":1}	0101010100	tests/test_tns_decode.py::TestFv2ExecResponse::test_a_row_header_with_a_bit_vector_is_refused
 _O7_VECTORS	_THIN	11	{}	0000	tests/test_capture_replay.py::TestUrowidCaptureDecode::test_decodes_the_urowid_rows
 _O7_VECTORS	_THIN	24	{}	0101010000	tests/test_tns_decode.py::TestTnsCommandDecoders::test_decode_rxh_bit_vector_reuse
+_O8I_ALL7_BINDS	_O8I	2	{}	0347093080000001000000000000000000000000000107000000010200000000010100000000000000000000000001000000000000000000000000000000000000000000000001	tests/test_mirror_oci81.py::test_its_startup_query_is_answered_as_11_2_answers_it
+_O8I_ALL7_BINDS	_O8I	2	{}	03471a29040000010000000135000000000000000001070000000102000000000000000000010100000035424547494e2044424d535f4150504c49434154494f4e5f494e464f2e5345545f4d4f44554c45283a312c4e554c4c293b20454e443b02000000010000000000000000000000000000000000000000000000	tests/test_mirror_oci81.py::test_set_module_is_answered_as_11_2_answers_it
+_O8I_BIND_OAC	_O8I	2	{}	010300002800000000000000100000000000000000001f0001	tests/test_mirror_oci81.py::test_a_blocks_out_binds_are_answered_as_11_2_answers_them
+_O8I_BIND_OAC	_O8I	2	{}	012100000800000000000000000000000000000000001f0000	tests/test_mirror_oci81.py::test_set_module_is_answered_as_11_2_answers_it
+_O8I_BIND_OAC	_O8I	2	{}	02030000160000000000000000000000000000000000000000	tests/test_mirror_oci81.py::test_a_blocks_out_binds_are_answered_as_11_2_answers_them
 _O8I_CELL	_O8I	2	{}	02787900000000	tests/test_tns_encode.py::TestO8iQueryMessages::test_dcb_null_column
 _O8I_CELL	_O8I	2	{}	027a7a00000000	tests/test_tns_encode.py::TestO8iQueryMessages::test_duplicate_column_compression
 _O8I_CELL	_O8I	2	{}	02c10200000000	tests/test_tns_encode.py::TestO8iQueryMessages::test_8i_long_multi_chunk_decode

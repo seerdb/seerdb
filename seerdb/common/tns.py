@@ -13326,6 +13326,11 @@ def parse_exec_oci(payload: bytes) -> ExecRequest:
         # times it, never less, so it only caps the read.
         raw_sql, chunks_len = _read_chunked_sql(payload[sql_off - 1 :], declared)
         sql_end = sql_off - 1 + chunks_len
+        if _OCI_8I_SESSION.get() and payload[sql_end : sql_end + 1] == b'\x00':
+            # sqlplus 8.1.7 declares the text's own length, so the chunks end
+            # at it before their zero-length end, which 8i always writes
+            # (#2770); the binds follow that.
+            sql_end += 1
     elif marker in (declared, declared // 3):
         # The byte length, as an AL32UTF8 client declares it, or a third of the
         # conversion-buffer length any other client declares (#1427).
@@ -13469,6 +13474,44 @@ def _oci_read_lob_bind(data: bytes) -> tuple[bytes | None, bytes]:
     raise DataError('OCI LOB bind: chunks do not add up to its length')
 
 
+# sqlplus 8.1.7's bind descriptor, 25 bytes, as seerdb writes one to an 8i
+# server (_encode_8i_bind_oac) and sqlplus 8.1.7 to 11.2.0.2 (captured,
+# #2770): the type, a flag, two zeros, the maximum size and the maximum array
+# length as little-endian ub4s, seven zeros, the character set as a
+# big-endian ub4, a zero and the form.
+_O8I_BIND_OAC: wire_schema.Schema = (
+    ('u8', 'data_type'),
+    ('u8', 'flags'),
+    ('bytes', 'pad_2', 2),
+    ('n4', 'max_length'),
+    ('n4', 'max_array'),
+    ('bytes', 'pad_12', 7),
+    ('be4', 'charset'),
+    ('u8', 'pad_23'),
+    ('u8', 'csfrm'),
+)
+_O8I_BIND_OAC_FROM_O8I = wire_schema.compile_decoder(_O8I_BIND_OAC, _O8I)
+
+
+def _o8i_bind_descriptors(
+    tail: bytes, bind_count: int
+) -> tuple[list[tuple[int, int, bytes, int]], int]:
+    # :func:`_oci_bind_descriptors` for sqlplus 8.1.7 (_O8I_BIND_OAC).
+    meta: list[tuple[int, int, bytes, int]] = []
+    rest = tail
+    for _ in range(bind_count):
+        try:
+            (oac, rest) = _O8I_BIND_OAC_FROM_O8I(rest)
+        except (IndexError, DataError, Truncated):
+            return [], 0
+        if oac['data_type'] not in _OCI_BIND_TYPES:
+            return [], 0
+        meta.append(
+            (oac['data_type'], oac['max_length'], b'', oac['csfrm'] or _CSFRM_DB)
+        )
+    return meta, len(tail) - len(rest)
+
+
 def _oci_bind_descriptors(
     tail: bytes, bind_count: int
 ) -> tuple[list[tuple[int, int, bytes, int]], int]:
@@ -13479,6 +13522,8 @@ def _oci_bind_descriptors(
     given = {'oci_12c': _DECODE_FIELD_VERSION.get() >= FIELD_VERSION_12_1}
     meta: list[tuple[int, int, bytes, int]] = []
     rest = tail
+    if _OCI_8I_SESSION.get():
+        return _o8i_bind_descriptors(tail, bind_count)
     for _ in range(bind_count):
         try:
             (oac, rest) = _OAC_FROM_OCI(rest, given)
@@ -15062,7 +15107,12 @@ def encode_out_bind_response_oci(
     """
     types = types or [(0, b'')] * len(values)
     inputs = inputs or [False] * len(values)
-    header = _oci_outbind_header(len(values))
+    # To sqlplus 8.1.7 the block's reply opens with 8i's I/O vector (#2770).
+    header = (
+        _o8i_iov_reply(len(values))
+        if _OCI_8I_SESSION.get()
+        else _oci_outbind_header(len(values))
+    )
     define_markers = bytes(
         _OCI_OUTBIND_IN_OUT_MARKER if given else _OCI_OUTBIND_DEFINE_MARKER
         for given in inputs
@@ -15103,9 +15153,30 @@ def _oci_scalar_out_value(value: object, form: int = _CSFRM_DB) -> bytes:
         value = value.encode('utf-16-be')
     if isinstance(value, (str, bytes)):
         raw = value.encode('utf-8') if isinstance(value, str) else value
+        if _OCI_8I_SESSION.get():
+            # To sqlplus 8.1.7 in 8i's 64-byte chunks (#2770).
+            return _O8I.chr(raw)
         if len(raw) > TNS_MAX_SHORT_LENGTH:
             return _oci_value_bytes(raw)
     return encode_value(value, 0)
+
+
+_O8I_IOV_O8I = wire_schema.compile_encoder(_O8I_IOV, _O8I)
+_O8I_IOV_FLAGS = 0x05
+
+
+def _o8i_iov_reply(bind_count: int) -> bytes:
+    # The I/O vector a block's reply to sqlplus 8.1.7 opens with, as 11.2.0.2
+    # sends it (_O8I_IOV, #2770): flags 5, the binds as requests, one
+    # iteration this time.
+    return _O8I_IOV_O8I(
+        {
+            'flags': _O8I_IOV_FLAGS,
+            'requests': bind_count,
+            'iterations': 0,
+            'iterations_this_time': 1,
+        }
+    )
 
 
 def parse_exec_by_cursor_oci(payload: bytes, types: list[int]) -> tuple[int, list]:
@@ -22423,11 +22494,14 @@ def encode_o9i_parsed(Seq: int, Cursor: int, CommandType: int, Ran: bool) -> byt
 
 
 def encode_o9i_executed(Seq: int, Cursor: int, CommandType: int, Scn: int) -> bytes:
-    """The ALL7 answered: its RPA, the SCN and 0, then the status."""
+    """The ALL7 answered: its RPA, the SCN and 0, then the status, a PL/SQL
+    block's counting its one row, as 11.2.0.2's does (sqlplus 8.1.7's
+    SET_MODULE, captured)."""
     return _O9I_EXEC_RPA_TO_OCI(
         {'count': 2, 'values': [{'value': Scn}, {'value': 0}]}
     ) + encode_o9i_status(
         call_status=_o9i_call_status(),
+        rows=int(CommandType == oci.OCI_CMD_PLSQL),
         cursor=Cursor,
         sql_type=CommandType,
         call=Seq,
@@ -22475,6 +22549,84 @@ def encode_o8i_exec_reply(Seq: int, Cursor: int, CommandType: int) -> bytes:
         call=Seq,
         iterations=1,
     )
+
+
+# sqlplus 8.1.7 runs DBMS_APPLICATION_INFO.SET_MODULE with an ALL7 that
+# carries its SQL and a bind, on a cursor it opened (captured against
+# 11.2.0.2, #2770): the option word, the cursor, the SQL's pointer and length,
+# fixed fields, the defines' and the binds' pointers and counts, the SQL
+# framed as 8i frames text, 28 bytes, then each bind's descriptor
+# (_O8I_BIND_OAC). 11.2.0.2 asks for the values with an I/O vector, each
+# bind marked IN (`20`), and sqlplus sends them as a row; the RPA and the
+# status follow. sqlplus 8.1.7's other ALL7s, its startup queries' defines,
+# lay their pointers out a byte differently, and the Mirror reads only their
+# cursor (decode_o9i_all7_cursor).
+_O8I_ALL7_BINDS: wire_schema.Schema = (
+    ('const', bytes([TTI_FUN, TTI_ALL7])),
+    ('u8', 'seq'),
+    ('n4', 'options'),
+    ('n4', 'cursor'),
+    ('ptr', 'sql_present'),
+    ('n4', 'sql_length'),
+    ('n4', 'field_16'),
+    ('ptr', 'field_20'),
+    ('ptr', 'field_21'),
+    ('n4', 'field_22'),
+    ('ptr', 'field_26'),
+    ('n4', 'field_27'),
+    ('ptr', 'field_31'),
+    ('ptr', 'defines_present'),
+    ('n4', 'define_count'),
+    ('ptr', 'binds_present'),
+    ('n4', 'bind_count'),
+    ('chr', 'sql'),
+    ('bytes', 'tail', 28),
+)
+_O8I_ALL7_BINDS_FROM_O8I = wire_schema.compile_decoder(_O8I_ALL7_BINDS, _O8I)
+_O8I_IOV_IN_MARKER = 0x20
+
+
+def decode_o8i_all7_binds(
+    Body: bytes,
+) -> tuple[int, int, str, list[tuple[int, int, bytes, int]]] | None:
+    """sqlplus 8.1.7's ALL7 that carries its SQL and binds: (its sequence
+    number, the cursor, the SQL, each bind's (type, size, type id, form)), or
+    ``None`` for any other ALL7."""
+    try:
+        (Call, Rest) = _O8I_ALL7_BINDS_FROM_O8I(Body)
+    except (IndexError, ValueError, DataError, Truncated):
+        return None
+    if not (Call['sql_present'] and Call['binds_present'] and Call['bind_count']):
+        return None
+    (Meta, Used) = _o8i_bind_descriptors(bytes(Rest), Call['bind_count'])
+    if len(Meta) != Call['bind_count'] or Used != len(Rest):
+        return None
+    Sql = bytes(Call['sql']).rstrip(b'\x00').decode('utf-8')
+    return Call['seq'], Call['cursor'], Sql, Meta
+
+
+def encode_o8i_bind_request(Count: int) -> bytes:
+    """The I/O vector asking sqlplus 8.1.7 for ``Count`` IN values."""
+    return _o8i_iov_reply(Count) + bytes([_O8I_IOV_IN_MARKER] * Count)
+
+
+def decode_o8i_bind_row(
+    Body: bytes, Meta: list[tuple[int, int, bytes, int]]
+) -> list[object]:
+    """sqlplus 8.1.7's row of the values an I/O vector asked for: `07`, then
+    each as 8i frames it. Raises :class:`Truncated` on a row cut short and
+    ``ValueError`` on another message."""
+    if Body[:1] != bytes([TTI_RXD]):
+        raise ValueError('not a row of bind values')
+    Rest = Body[1:]
+    Values = []
+    try:
+        for Each in Meta:
+            (Value, Rest) = _oci_bind_value(Each, Rest)
+            Values.append(Value)
+    except IndexError:
+        raise Truncated('bind values: the row ends first') from None
+    return Values
 
 
 def encode_o9i_txen_reply() -> bytes:

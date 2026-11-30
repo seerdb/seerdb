@@ -7476,10 +7476,42 @@ the describe's preamble and time, the SCN, the RPA's cursor, the status's
 error position and call, a DML's rowid and error details, and, as for sqlplus
 9.2, a fetch that ends with ORA-01403 at once.
 
+**Binds.** An OALL8 with binds carries them after its al8i4 entries: one
+25-byte descriptor per bind, then `07` and the values. A long SQL's chunks end
+in a zero-length chunk, and the binds come after it: sqlplus 8.1.7 declares
+the text's own length, so the chunks reach that length before the end chunk.
+The descriptor is the one seerdb writes to an 8i server (`_O8I_BIND_OAC`):
+
+| bytes | field |
+|---|---|
+| 1 | type |
+| 1 | flag |
+| 2 | zeros |
+| 4 (little-endian) | maximum size |
+| 4 (little-endian) | maximum array length |
+| 7 | zeros |
+| 4 (big-endian) | character set |
+| 1 | zero |
+| 1 | form |
+
+A value is framed as 8i frames text. An OUT bind's slot holds `fd 01`.
+
+A block's reply:
+- 8i's I/O vector (`_O8I_IOV`: flags 5, the binds as requests, one iteration
+  this time);
+- one marker per bind, `10` for OUT, `30` for IN OUT;
+- `07` and each OUT value as 8i's OUT cell (`_O8I_OUT_CELL`), the value and
+  a ub2 indicator;
+- the RPA and the status.
+
+sqlplus 8.1.7 runs `DBMS_APPLICATION_INFO.SET_MODULE` with an ALL7 that
+carries its SQL (framed as text), 28 bytes, and the bind descriptors
+(`_O8I_ALL7_BINDS`). 11.2.0.2 answers with the I/O vector, each bind marked
+IN (`20`). sqlplus sends the values as a row (`07` and each value), and
+11.2.0.2 then sends the RPA and the status, command type 47 with rows 1.
+
 Not served yet, each refused with ORA-03115, the session going on:
 - DESCRIBE (0x77);
-- statements with binds, by OALL8 and by the ALL7 (its
-  `DBMS_APPLICATION_INFO.SET_MODULE`);
 - LOB and LONG columns.
 
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
