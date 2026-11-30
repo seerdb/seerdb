@@ -104,6 +104,7 @@ from seerdb.common.tns import (
     decode_marker_type,
     decode_o3logon_call,
     decode_o7_all7,
+    decode_o7_bind_rows,
     decode_o7_cursor_call,
     decode_ub4,
     encode_batch_errors_status,
@@ -152,6 +153,7 @@ from seerdb.common.tns import (
     encode_o7_exec_rpa,
     encode_o7_opened,
     encode_o7_rows,
+    encode_o7_value,
     encode_out_bind_reexecute_thin,
     encode_out_bind_response_oci,
     encode_out_bind_response_thin,
@@ -171,7 +173,6 @@ from seerdb.common.tns import (
     encode_status_with_rowcounts,
     encode_sync_piggyback,
     encode_token_result,
-    encode_value,
     encode_version_banner_oci,
     encode_version_reply,
     fetch_cursor_oci,
@@ -272,6 +273,7 @@ from seerdb.common.tns_consts import (
     TNS_TYPE_TIMESTAMP,
     TNS_TYPE_TIMESTAMPLTZ,
     TNS_TYPE_VARCHAR,
+    TNS_TYPE_VARNUM,
     TNS_TYPE_VECTOR,
     TNS_VERSION_MIN_LARGE_SDU,
     TNS_VERSION_MIN_OOB_CHECK,
@@ -1816,12 +1818,12 @@ def _serve_pre10g_thin_session(
     The session presents 11.2.0.2, the newest release that serves the client,
     whatever the backend runs on, and answers as 11.2.0.2 answers ojdbc14
     (captured): the version call; autocommit on and off, commit and rollback;
-    cursors opened, closed and freed; and through TTI_ALL7, SQL statements
-    without binds -- DDL, DML and queries, whose rows go in the batches each
-    fetch asks for. A query's columns must be of a type served yet: NUMBER,
-    VARCHAR2, CHAR, DATE, TIMESTAMP or RAW. Binds, PL/SQL blocks, other column
-    types and other calls are refused with ORA-03115, and the session stays
-    open.
+    cursors opened, closed and freed; and through TTI_ALL7, SQL statements --
+    DDL, DML, batches and queries, whose rows go in the batches each fetch
+    asks for. A query's columns and a statement's binds must be of a type
+    served yet: NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP or RAW. PL/SQL blocks,
+    other types and other calls are refused with ORA-03115, and the session
+    stays open.
     """
     return _Pre10gThinSession(stream, backend).serve(user)
 
@@ -1839,6 +1841,24 @@ _PRE10G_SERVED_TYPES = frozenset(
         TNS_TYPE_RAW,
     }
 )
+# The bind types a pre-10g thin session reads, each checked against ojdbc14's
+# binds to 11.2.0.2 (#2770): a String binds as VARCHAR, a NULL CHAR as CHAR,
+# every number as VARNUM, a Date as DATE, a Timestamp as TIMESTAMP and bytes
+# as RAW. A call with another is refused.
+_PRE10G_BIND_TYPES = frozenset(
+    {
+        TNS_TYPE_VARCHAR,
+        TNS_TYPE_CHAR,
+        TNS_TYPE_NUMBER,
+        TNS_TYPE_VARNUM,
+        TNS_TYPE_DATE,
+        TNS_TYPE_TIMESTAMP,
+        TNS_TYPE_RAW,
+    }
+)
+# The widest bind it reads: past 4000 bytes a statement's bind is LONG-class,
+# its value sent after the others, which no capture has shown ojdbc14 doing.
+_PRE10G_BIND_LIMIT = 4000
 # The longest TTI_ALL7 call a pre-10g thin session reads, as a modern session's
 # messages are bounded (GHSA-5827-wqfh-x2v3).
 _PRE10G_CALL_LIMIT = 1 << 20
@@ -1847,6 +1867,12 @@ _Ran = TypeVar('_Ran')
 _SQL_TYPE_SELECT = 3
 # 11.2.0.2 counts no iteration for an ALTER SESSION, and one for the rest.
 _SQL_TYPE_ALTER_SESSION = 42
+# V$SQLCOMMAND's INSERT, UPDATE, DELETE and MERGE: a DML, whose status counts
+# the rows of binds it ran.
+_SQL_TYPES_DML = frozenset({2, 6, 7, 189})
+# The rowid a status carries after a DML failed with no row applied, in it and
+# in every status after, until a DML touches a row (captured).
+_PRE10G_NO_ROWID = {'rowid_object': 0xFFFFFFFF}
 
 
 class _Pre10gCursor:
@@ -1861,10 +1887,10 @@ class _Pre10gCursor:
         self.fetched = 0
         # A DML's row count, which its status reports.
         self.rows_affected = 0
-        # 11.2.0.2 sets the status's cursor options to 2 on a cursor a statement
-        # failed on, from that error on, until the cursor is freed (captured,
-        # twice); what the value means isn't known.
-        self.options = 0
+        # The rows of binds the last execute ran, which its status counts: 3
+        # for a batch of three, 1 for an UPDATE of three rows, 0 for an ALTER
+        # SESSION (captured).
+        self.iterations = 0
 
     def parse(self, sql: str) -> None:
         self.sql = sql
@@ -1876,20 +1902,42 @@ class _Pre10gCursor:
     def close(self) -> None:
         self.columns, self.rows, self.fetched, self.rows_affected = [], [], 0, 0
 
+    @property
+    def dml(self) -> bool:
+        return self.sql_type in _SQL_TYPES_DML
+
 
 class _Pre10gRefusal(Exception):
-    """A pre-10g thin client's call refused: the ORA code and its message."""
+    """A pre-10g thin client's call refused: the ORA code and its message, the
+    error's offset in the statement, and for a statement that failed, how: a
+    DML's rows of binds applied first (``applied``) and the rows they touched,
+    or ``statement`` for any other."""
 
-    def __init__(self, code: int, message: str) -> None:
+    def __init__(
+        self,
+        code: int,
+        message: str,
+        *,
+        position: int = 0,
+        applied: int | None = None,
+        rows: int = 0,
+        statement: bool = False,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.position = position
+        self.applied = applied
+        self.rows = rows
+        self.statement = statement
 
 
 class _Pre10gThinSession:
     """The state of one pre-10g thin session (#2770): its cursors, autocommit,
-    the SCN its executes report, and the rowid of the last row a DML touched,
-    which 11.2.0.2 repeats in every status after it."""
+    the SCN its executes report, and what 11.2.0.2 repeats in every status
+    after the call that set it, whatever its cursor (captured): the rowid of
+    the last row a DML touched, and the cursor options a failed statement
+    leaves."""
 
     def __init__(self, stream: PacketStream, backend: Backend) -> None:
         self.stream = stream
@@ -1900,6 +1948,9 @@ class _Pre10gThinSession:
         self.autocommit = False
         self.scn = 0
         self.rowid: dict[str, int] = {}
+        # 2 from a statement's failure on, on every cursor, until a DML fails;
+        # what the value means isn't known.
+        self.cursor_options = 0
 
     def serve(self, user: str) -> str:
         # Its replies are framed at the client's field version, 2.
@@ -1923,24 +1974,37 @@ class _Pre10gThinSession:
             try:
                 self.answer(function, body)
             except _Pre10gRefusal as refusal:
-                # A statement's error comes after a break and a reset, as
-                # 11.2.0.2 sends ojdbc14 one (captured), naming its cursor.
-                _break_and_reset(self.stream)
-                state = self.cursors.get(self.current)
-                if state is not None:
-                    state.options = 2
-                self.stream.write_packet(
-                    TNS_DATA,
-                    encode_fv2_status(
-                        refusal.message,
-                        code=refusal.code,
-                        cursor=self.current,
-                        sql_type=state.sql_type if state else 0,
-                        cursor_options=state.options if state else 0,
-                        iterations=1,
-                        **self.rowid,
-                    ),
-                )
+                self.refuse(refusal)
+
+    def refuse(self, refusal: _Pre10gRefusal) -> None:
+        # A call's error comes after a break and a reset, as 11.2.0.2 sends
+        # ojdbc14 one, naming its cursor (captured). A DML that failed counts
+        # the rows of binds it applied first, and with none applied leaves no
+        # rowid; any other statement leaves cursor options 2.
+        _break_and_reset(self.stream)
+        state = self.cursors.get(self.current)
+        iterations = 1
+        if refusal.applied is not None:
+            self.cursor_options = 0
+            iterations = refusal.applied
+            if not refusal.applied:
+                self.rowid = dict(_PRE10G_NO_ROWID)
+        elif refusal.statement:
+            self.cursor_options = 2
+        self.stream.write_packet(
+            TNS_DATA,
+            encode_fv2_status(
+                refusal.message,
+                code=refusal.code,
+                rows=refusal.rows,
+                cursor=self.current,
+                position=refusal.position,
+                sql_type=state.sql_type if state else 0,
+                cursor_options=self.cursor_options,
+                iterations=iterations,
+                **self.rowid,
+            ),
+        )
 
     def answer(self, function: int | None, body: bytes) -> None:
         write = functools.partial(self.stream.write_packet, TNS_DATA)
@@ -1981,17 +2045,25 @@ class _Pre10gThinSession:
             write(_pre10g_unsupported(what))
 
     def all7(self, body: bytes) -> None:
-        call = self.whole_call(body)
+        call, rows = self.whole_call(body)
         options, cursor = call['options'], call['cursor']
         state = self.cursor(cursor)
-        if call['bind_count']:
-            raise _pre10g_refusal('bind variables')
         if not options & O7_NOT_PLSQL:
             raise _pre10g_refusal('PL/SQL blocks')
+        for bind in call['binds']:
+            if bind['data_type'] not in _PRE10G_BIND_TYPES:
+                raise _pre10g_refusal(f'bind type {bind["data_type"]}')
+            if bind['max_length'] > _PRE10G_BIND_LIMIT:
+                raise _pre10g_refusal(f'a bind of {bind["max_length"]} bytes')
         if options & TNS_EXEC_OPTION_PARSE:
             state.parse(call['sql'])
         if options & TNS_EXEC_OPTION_EXECUTE:
-            self.execute(state)
+            self.execute(state, rows)
+            if options & TNS_EXEC_OPTION_FETCH:
+                # A query run again on its cursor with new binds (0x8068): its
+                # first rows are the reply, as a fetch's (captured).
+                self.fetch(cursor, state, call['rows'] or 1)
+                return
             self.scn += 1
             self.stream.write_packet(
                 TNS_DATA,
@@ -2003,12 +2075,26 @@ class _Pre10gThinSession:
         else:
             raise _pre10g_refusal(f'TTI_ALL7 options {options:#06x}')
 
-    def whole_call(self, body: bytes) -> dict:
-        # A TTI_ALL7 call, read on into the packets after this one while it is
-        # cut short: a long statement spans several at the SDU.
+    def whole_call(self, body: bytes) -> tuple[dict, list[list]]:
+        # A TTI_ALL7 call and its rows of binds -- one empty row for none --,
+        # read on into the packets after this one while it is cut short: a
+        # long statement, or a batch's rows, span several at the SDU. An
+        # execute sends a row per execution, and one that fetches too asks
+        # for rows in that field, so it sends one.
         while True:
             try:
-                return decode_o7_all7(body)
+                call = decode_o7_all7(body)
+                if not call['bind_count']:
+                    return call, [[]]
+                count = (
+                    call['rows']
+                    if call['options'] & TNS_EXEC_OPTION_EXECUTE
+                    and not call['options'] & TNS_EXEC_OPTION_FETCH
+                    else 1
+                )
+                return call, decode_o7_bind_rows(
+                    call['bind_data'], call['binds'], count
+                )
             except Truncated:
                 if len(body) > _PRE10G_CALL_LIMIT:
                     raise _pre10g_refusal('a call too long') from None
@@ -2019,13 +2105,23 @@ class _Pre10gThinSession:
             except ValueError as exc:
                 raise _pre10g_refusal(f'unreadable call: {exc}') from None
 
-    def execute(self, state: _Pre10gCursor) -> None:
+    def execute(self, state: _Pre10gCursor, rows: list[list]) -> None:
+        # Run the cursor's statement, a DML once per row of binds, anything
+        # else with the first.
         if not state.sql:
             raise _Pre10gRefusal(
                 ORA_INVALID_CURSOR, f'ORA-{ORA_INVALID_CURSOR:05d}: invalid cursor\n'
             )
-        result = self.run(lambda: self.backend.execute(state.sql))
         state.close()
+        if state.dml:
+            self.execute_dml(state, rows)
+            return
+        try:
+            result = self.run(lambda: self.backend.execute(state.sql, rows[0]))
+        except _Pre10gRefusal as refusal:
+            refusal.statement = True
+            raise
+        state.iterations = 0 if state.sql_type == _SQL_TYPE_ALTER_SESSION else 1
         if result.columns:
             unserved = [
                 c.data_type
@@ -2037,9 +2133,30 @@ class _Pre10gThinSession:
             state.columns, state.rows = list(result.columns), list(result.rows)
             return
         state.rows_affected = result.rowcount
-        if result.last_rowid is not None:
-            fields = ('rowid_object', 'rowid_file', 'rowid_block', 'rowid_slot')
-            self.rowid = dict(zip(fields, _physical_rowid(result.last_rowid)))
+        if self.autocommit:
+            self.run(self.backend.commit)
+
+    def execute_dml(self, state: _Pre10gCursor, rows: list[list]) -> None:
+        # A DML, once per row of binds: an array DML that fails keeps the rows
+        # before, and its error counts them, as 11.2.0.2's does (captured).
+        state.iterations = 0
+        for row in rows:
+            try:
+                result = self.run(
+                    functools.partial(self.backend.execute, state.sql, row)
+                )
+            except _Pre10gRefusal as refusal:
+                refusal.applied = state.iterations
+                refusal.rows = state.rows_affected
+                raise
+            state.iterations += 1
+            state.rows_affected += result.rowcount
+            if result.last_rowid is not None:
+                fields = ('rowid_object', 'rowid_file', 'rowid_block', 'rowid_slot')
+                self.rowid = dict(zip(fields, _physical_rowid(result.last_rowid)))
+            elif result.rowcount:
+                # A row touched, and a backend with no rowid for it.
+                self.rowid = {}
         if self.autocommit:
             self.run(self.backend.commit)
 
@@ -2084,16 +2201,16 @@ class _Pre10gThinSession:
         message: str = '',
     ) -> bytes:
         # A call's status on `cursor`: its rows -- None for a DML's count --,
-        # the command type, and the last DML's rowid.
-        iterations = 0 if state.sql_type == _SQL_TYPE_ALTER_SESSION else 1
+        # the command type, the rows of binds run, and what the session's
+        # calls before left.
         return encode_fv2_status(
             message,
             code=code,
             rows=state.rows_affected if rows is None else rows,
             cursor=cursor,
             sql_type=state.sql_type,
-            cursor_options=state.options,
-            iterations=iterations,
+            cursor_options=self.cursor_options,
+            iterations=state.iterations,
             **self.rowid,
         )
 
@@ -2111,7 +2228,9 @@ class _Pre10gThinSession:
         try:
             return call()
         except BackendError as err:
-            raise _Pre10gRefusal(err.ora_code, err.ora_message + '\n') from None
+            raise _Pre10gRefusal(
+                err.ora_code, err.ora_message + '\n', position=err.error_offset or 0
+            ) from None
         except Exception as exc:  # noqa: BLE001 - an error, never a dropped session
             logger.exception('pre-10g thin client: backend call failed')
             raise _Pre10gRefusal(
@@ -2125,7 +2244,7 @@ def _pre10g_cell(value: object, column: ColumnMeta) -> bytes:
     value, column = _carried_cell(value, column)
     if value is None:
         return encode_o7_cell(None)
-    return encode_o7_cell(encode_value(value, column.data_type))
+    return encode_o7_cell(encode_o7_value(value, column.data_type))
 
 
 def _pre10g_unsupported(what: str) -> bytes:

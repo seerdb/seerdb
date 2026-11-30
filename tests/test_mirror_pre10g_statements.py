@@ -4,18 +4,26 @@
 """JDBC thin 9.2's statements, served at --allowed-logon-version 8 (#2770).
 
 ojdbc14 runs every statement through TTI_ALL7 on a cursor TTI_OOPEN gave it: a
-parse and execute, and for a query the describe (TTI_DNY) and fetches of the
-rows each asks for. The test replays ojdbc14's own calls to 11.2.0.2
-(jdbc14_statements_11g.txt, captured 2026-11-29) against the Mirror, with a
-backend that gives 11.2.0.2's results, and compares each reply with 11.2.0.2's.
+parse and execute, its binds' descriptors and values with it, and for a query
+the describe (TTI_DNY) and fetches of the rows each asks for. The tests replay
+ojdbc14's own calls to 11.2.0.2 against the Mirror, with a backend that gives
+11.2.0.2's results, and compare each reply with 11.2.0.2's:
+
+- jdbc14_statements_11g.txt (2026-11-29): statements without binds;
+- jdbc14_binds_11g.txt (2026-11-30): statements with binds, array DML, a
+  query run again with new binds, and errors of both;
+- jdbc14_errors_11g.txt (2026-11-30): what an error leaves in the statuses
+  after it, on every cursor.
 """
 
 from __future__ import annotations
 
 import datetime
 import os
+import re
 import socket
 import threading
+from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 
@@ -28,6 +36,7 @@ from seerdb.common.tns import (
     _O7_STATUS_SHORT_TAIL_FROM_THIN,
     _THIN,
     ColumnMeta,
+    _o7_oac,
     decode_marker_type,
     decode_o7_all7,
     encode_fv2_status,
@@ -60,10 +69,8 @@ _DTY_REQUEST = load_capture('jdbc14_dty_request_11g.hexdump')
 _EXEC_RPA_FROM_THIN = wire_schema.compile_decoder(_O7_EXEC_RPA, _THIN)
 
 
-def _exchange() -> list[tuple[str, bytes]]:
-    path = os.path.join(
-        os.path.dirname(__file__), 'captures', 'jdbc14_statements_11g.txt'
-    )
+def _exchange(name: str) -> list[tuple[str, bytes]]:
+    path = os.path.join(os.path.dirname(__file__), 'captures', name)
     out = []
     with open(path) as f:
         for line in f:
@@ -74,27 +81,75 @@ def _exchange() -> list[tuple[str, bytes]]:
     return out
 
 
-# --- What 11.2.0.2 gave for each statement ----------------------------------
+# A backend's answer to a statement: a result, an error, or what gives one
+# from the statement's binds.
+_Answer = Result | BackendError | Callable[[list], Result | BackendError]
+
+
+class _Backend:
+    def __init__(self, results: dict[str, _Answer] | None = None) -> None:
+        self.results = _RESULTS if results is None else results
+        self.ran: list[str] = []
+        # Each statement run and the binds it came with.
+        self.bound: list[tuple[str, list]] = []
+
+    def authenticate(self, user: str) -> str | None:
+        return _PASSWORD if user.upper() == 'PYO' else None
+
+    def execute(self, sql: str, binds: Any = ()) -> Result:
+        self.ran.append(sql)
+        self.bound.append((sql, list(binds)))
+        for start, answer in self.results.items():
+            if sql.startswith(start):
+                result = answer(list(binds)) if callable(answer) else answer
+                if isinstance(result, BackendError):
+                    raise result
+                return result
+        raise AssertionError(f'no result for {sql!r}')
+
+    def commit(self) -> None:
+        self.ran.append('commit')
+
+    def rollback(self) -> None:
+        self.ran.append('rollback')
+
+
+def _error(code: int, message: str, offset: int) -> BackendError:
+    return BackendError(message, ora_code=code, error_offset=offset)
+
+
+def _number(name: bytes, precision: int = 0, scale: int = 0) -> ColumnMeta:
+    return ColumnMeta(
+        name,
+        TNS_TYPE_NUMBER,
+        22,
+        22,
+        charset=0,
+        csfrm=0,
+        precision=precision,
+        scale=scale,
+    )
+
+
+# --- What 11.2.0.2 gave for each statement without binds ---------------------
 _ROWID = (317588, 4, 908)
 
 
-def _rowid(slot: int) -> str:
-    return rowid_to_string(*_ROWID, slot)
+def _rowid(slot: int, rowid: tuple[int, int, int] = _ROWID) -> str:
+    return rowid_to_string(*rowid, slot)
 
 
 _COLUMNS = [
-    ColumnMeta(b'ID', TNS_TYPE_NUMBER, 22, 22, charset=0, csfrm=0, precision=9),
+    _number(b'ID', 9),
     ColumnMeta(b'NAME', TNS_TYPE_VARCHAR, 30, 30),
     ColumnMeta(b'CODE', TNS_TYPE_CHAR, 4, 4),
-    ColumnMeta(
-        b'AMOUNT', TNS_TYPE_NUMBER, 22, 22, charset=0, csfrm=0, precision=10, scale=2
-    ),
+    _number(b'AMOUNT', 10, 2),
     ColumnMeta(b'BORN', TNS_TYPE_DATE, 7, 7, charset=0, csfrm=0),
     ColumnMeta(b'SEEN', TNS_TYPE_TIMESTAMP, 11, 11, charset=0, csfrm=0, scale=6),
     ColumnMeta(b'BIN', TNS_TYPE_RAW, 8, 8, charset=0, csfrm=0),
 ]
 _ID = [_COLUMNS[0]]
-_COUNT = ColumnMeta(b'COUNT(*)', TNS_TYPE_NUMBER, 22, 22, charset=0, csfrm=0)
+_COUNT = _number(b'COUNT(*)')
 
 
 def _row(i: int) -> tuple:
@@ -111,12 +166,15 @@ def _row(i: int) -> tuple:
     )
 
 
-_RESULTS: dict[str, Result | BackendError] = {
+_NLS_RESULTS: dict[str, _Answer] = {
     "ALTER SESSION SET NLS_LANGUAGE = 'AMERICAN'": Result(),
     "ALTER SESSION SET NLS_TERRITORY = 'AMERICA'": Result(),
     "SELECT VALUE FROM NLS_INSTANCE_PARAMETERS WHERE PARAMETER ='NLS_DATE_FORMAT'": Result(
         columns=[ColumnMeta(b'VALUE', TNS_TYPE_VARCHAR, 160, 160)], rows=[(None,)]
     ),
+}
+_RESULTS: dict[str, _Answer] = {
+    **_NLS_RESULTS,
     'CREATE TABLE': Result(),
     'INSERT INTO pyoracle_q14': Result(rowcount=25, last_rowid=_rowid(24)),
     'UPDATE pyoracle_q14 SET name = NULL': Result(rowcount=1, last_rowid=_rowid(1)),
@@ -127,7 +185,7 @@ _RESULTS: dict[str, Result | BackendError] = {
     "SELECT COUNT(*), SYSDATE - SYSDATE, 'x'": Result(
         columns=[
             _COUNT,
-            ColumnMeta(b'SYSDATE-SYSDATE', TNS_TYPE_NUMBER, 22, 22, charset=0, csfrm=0),
+            _number(b'SYSDATE-SYSDATE'),
             ColumnMeta(b"'X'", TNS_TYPE_CHAR, 1, 1),
         ],
         rows=[(25, 0, 'x')],
@@ -135,34 +193,128 @@ _RESULTS: dict[str, Result | BackendError] = {
     'DELETE FROM pyoracle_q14': Result(rowcount=5, last_rowid=_rowid(24)),
     'SELECT COUNT(*) FROM pyoracle_q14': Result(columns=[_COUNT], rows=[(25,)]),
     'UPDATE pyoracle_q14 SET amount': Result(rowcount=3, last_rowid=_rowid(2)),
-    'SELECT nosuchcol': BackendError('"NOSUCHCOL": invalid identifier', ora_code=904),
+    'SELECT nosuchcol': _error(904, '"NOSUCHCOL": invalid identifier', 7),
     'SELECT id FROM pyoracle_q14 WHERE id = 1': Result(columns=_ID, rows=[(1,)]),
     'DROP TABLE': Result(),
 }
 
+# --- ... and for each statement with binds ----------------------------------
+_B14_ROWID = (318615, 4, 908)
+_B14_COLUMNS = [*_COLUMNS, _number(b'RATIO', 0, -127)]
 
-class _Backend:
-    def __init__(self, results: dict[str, Result | BackendError] | None = None) -> None:
-        self.results = _RESULTS if results is None else results
-        self.ran: list[str] = []
 
-    def authenticate(self, user: str) -> str | None:
-        return _PASSWORD if user.upper() == 'PYO' else None
+def _b14_row(i: int) -> tuple:
+    # A row of pyoracle_b14 as B14.java inserted it.
+    if i == 2:
+        return (2, None, None, None, None, None, None, None)
+    if i == 3:
+        return (
+            3,
+            'third',
+            'wxyz',
+            Decimal('-99999999.99'),
+            datetime.datetime(1999, 12, 31),
+            datetime.datetime(2000, 1, 1),
+            bytes.fromhex('ff007f8001020304'),
+            Decimal('12345678.875'),
+        )
+    return (
+        i,
+        f'batch {i}',
+        f'b{i}'.ljust(4),
+        i * 100,
+        datetime.datetime(2026, 1, i),
+        datetime.datetime(2026, 1, i, 1, 2, 3, 500000),
+        bytes([i]),
+        i,
+    )
 
+
+def _b14_insert(binds: list) -> Result:
+    # Rows 1 to 3, then the batch's 10 to 12, in slots 0 to 5.
+    slot = {1: 0, 2: 1, 3: 2, 10: 3, 11: 4, 12: 5}[int(binds[0])]
+    return Result(rowcount=1, last_rowid=_rowid(slot, _B14_ROWID))
+
+
+def _b14_query(binds: list) -> Result:
+    ids = [2, 3, 10, 11, 12] if binds == [2, '%t%'] else [11, 12]
+    return Result(columns=_B14_COLUMNS, rows=[_b14_row(i) for i in ids])
+
+
+def _b14_short_insert(binds: list) -> Result | BackendError:
+    # The INSERT of an id and a name: a name too long, then a good one.
+    if binds[0] == 20:
+        return _error(
+            12899,
+            'value too large for column "PYO"."PYORACLE_B14"."NAME" '
+            '(actual: 42, maximum: 30)',
+            49,
+        )
+    return Result(rowcount=1, last_rowid=_rowid(0, _B14_ROWID))
+
+
+def _b14_batch(binds: list) -> Result | BackendError:
+    # The batch of three whose second row's amount is too large.
+    if binds[0] == 31:
+        return _error(
+            1438, 'value larger than specified precision allowed for this column', 51
+        )
+    return Result(rowcount=1, last_rowid=_rowid(1, _B14_ROWID))
+
+
+_ECHO = ColumnMeta(b':1', TNS_TYPE_VARCHAR, 4000, 4000)
+_B14_RESULTS: dict[str, _Answer] = {
+    **_NLS_RESULTS,
+    'CREATE TABLE': Result(),
+    'INSERT INTO pyoracle_b14 (id, name, code': _b14_insert,
+    'SELECT id, name, code': _b14_query,
+    'SELECT :1, :2 + 1, :3 FROM dual': Result(
+        columns=[
+            _ECHO,
+            _number(b':2+1'),
+            ColumnMeta(b':3', TNS_TYPE_VARCHAR, 4000, 4000),
+        ],
+        rows=[('echo', 42, None)],
+    ),
+    'UPDATE pyoracle_b14': Result(rowcount=3, last_rowid=_rowid(5, _B14_ROWID)),
+    'DELETE FROM pyoracle_b14': Result(rowcount=0),
+    'INSERT INTO pyoracle_b14 (id, name)': _b14_short_insert,
+    'INSERT INTO pyoracle_b14 (id, amount)': _b14_batch,
+    'SELECT id FROM pyoracle_b14': Result(columns=_ID, rows=[(21,), (30,)]),
+    'DROP TABLE': Result(),
+}
+
+
+# --- ... and for each statement of the errors' capture ----------------------
+class _ErrorsBackend(_Backend):
+    # SELECT n FROM dual answers n, for any n, described as 11.2.0.2 describes
+    # a literal: a NUMBER of length 2.
     def execute(self, sql: str, binds: Any = ()) -> Result:
+        literal = re.fullmatch(r'SELECT (\d+) FROM dual', sql)
+        if literal is None:
+            return super().execute(sql, binds)
         self.ran.append(sql)
-        for start, result in self.results.items():
-            if sql.startswith(start):
-                if isinstance(result, BackendError):
-                    raise result
-                return result
-        raise AssertionError(f'no result for {sql!r}')
+        column = ColumnMeta(
+            literal[1].encode(), TNS_TYPE_NUMBER, 2, 2, charset=0, csfrm=0, scale=-127
+        )
+        return Result(columns=[column], rows=[(int(literal[1]),)])
 
-    def commit(self) -> None:
-        self.ran.append('commit')
 
-    def rollback(self) -> None:
-        self.ran.append('rollback')
+_ERR14_RESULTS: dict[str, _Answer] = {
+    **_NLS_RESULTS,
+    'CREATE TABLE': Result(),
+    'SELECT nosuchcol': _error(904, '"NOSUCHCOL": invalid identifier', 7),
+    'INSERT INTO pyoracle_err14 VALUES (10)': _error(
+        1438, 'value larger than specified precision allowed for this column', 35
+    ),
+    'INSERT INTO pyoracle_err14 VALUES (1)': Result(
+        rowcount=1, last_rowid=_rowid(0, (318617, 4, 924))
+    ),
+    'INSERT INTO pyoracle_err14 VALUES (:1)': _error(
+        1438, 'value larger than specified precision allowed for this column', 36
+    ),
+    'DROP TABLE': Result(),
+}
 
 
 def _read(stream: PacketStream) -> tuple[int, bytes]:
@@ -238,14 +390,24 @@ def _status(data: bytes) -> dict[str, Any]:
     return {**head, **tail}
 
 
-# The two fields of an execute's status the Mirror leaves 0, which ojdbc14 does
-# not act on: the offset of the statement's first object name, and the cursor
-# options 11.2.0.2 sets after an error.
-_NOT_KEPT = ('position', 'cursor_options')
+def _status_at(data: bytes, offset: int) -> dict[str, Any] | None:
+    # The status at `offset` if it runs to the end of `data`.
+    try:
+        return _status(data[offset:])
+    except (AssertionError, IndexError, ValueError):
+        return None
 
 
-def _kept(status: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in status.items() if k not in _NOT_KEPT}
+# What a status of the Mirror's differs from 11.2.0.2's in, which ojdbc14
+# doesn't act on: a statement's first object name's offset, which it leaves 0;
+# and two fields 11.2.0.2 set after an ORA-12899 and kept, which it leaves 0
+# too (one capture). An error's offset is kept: it is the backend's.
+_NOT_KEPT = ('position', 'array_error', 'array_error_2')
+_ERROR_NOT_KEPT = ('array_error', 'array_error_2')
+
+
+def _kept(status: dict[str, Any], skip: tuple[str, ...] = _NOT_KEPT) -> dict[str, Any]:
+    return {k: v for k, v in status.items() if k not in skip}
 
 
 def _same_execute_reply(got: bytes, want: bytes) -> None:
@@ -257,46 +419,84 @@ def _same_execute_reply(got: bytes, want: bytes) -> None:
     assert _kept(_status(got_rest)) == _kept(_status(want_rest))
 
 
-def test_ojdbc14s_statements_are_answered_as_11_2_answers_them() -> None:
-    session = _Session(_Backend())
-    exchange = _exchange()
-    try:
-        # 11.2.0.2 gave ojdbc14's first open cursor 2, and then the lowest free
-        # id, as the Mirror does: a cursor of the test's own takes 1 until that
-        # first open is answered, and the ids are 11.2.0.2's from then on.
-        assert session.call(bytes.fromhex('0302000100')) == bytes.fromhex('08010109')
-        first_open = True
-        i = 0
-        checked = 0
-        while i < len(exchange):
-            kind, call = exchange[i]
-            assert kind == 'call', f'line {i}: {kind}'
-            if call == bytes.fromhex('030900'):
-                break
-            if exchange[i + 1][0] == 'break-reset':
-                # An error, after the break and the reset: its code and words.
-                error = _status(session.refused(call))
-                theirs = _status(exchange[i + 3][1])
-                assert (error['code'], error['message']) == (
-                    theirs['code'],
-                    theirs['message'],
-                )
-                i += 4
-                checked += 1
-                continue
-            got, want = session.call(call), exchange[i + 1][1]
-            is_execute = call[:2] == b'\x03\x47' and decode_o7_all7(call)['sql']
-            if is_execute and want[:1] == b'\x08':
-                _same_execute_reply(got, want)
-            else:
-                assert got == want, (
-                    f'call {call[:12].hex()}\n got {got.hex()}\nwant {want.hex()}'
-                )
-            if first_open and call[:2] == b'\x03\x02':
-                first_open = False
-                session.call(bytes.fromhex('0308000101'))
+def _same_reply(got: bytes, want: bytes) -> None:
+    # Byte for byte, or the same up to a status that differs only in what
+    # _NOT_KEPT names: the rows before it are the same bytes.
+    if got == want:
+        return
+    common = next(
+        (i for i, (g, w) in enumerate(zip(got, want)) if g != w),
+        min(len(got), len(want)),
+    )
+    for offset in range(common, -1, -1):
+        mine, theirs = _status_at(got, offset), _status_at(want, offset)
+        if mine is not None and theirs is not None:
+            assert _kept(mine) == _kept(theirs), f'at {offset}'
+            return
+    raise AssertionError(f'\n got {got.hex()}\nwant {want.hex()}')
+
+
+_OPEN = bytes.fromhex('0302000100')
+
+
+def _free(cursor: int) -> bytes:
+    return bytes([0x03, 0x08, 0x00, 0x01, cursor])
+
+
+def _replay(session: _Session, exchange: list[tuple[str, bytes]]) -> int:
+    """Send each of ojdbc14's calls and compare the Mirror's reply with
+    11.2.0.2's; the number of calls checked."""
+    # The Mirror opens the lowest free cursor id, and 11.2.0.2 not always: its
+    # first is 2, and after a free it has gone on to a new one (captured).
+    # ojdbc14 uses the id it is given. So ahead of each open, cursors of the
+    # test's own take the free ids below 11.2.0.2's, and are freed after it.
+    in_use: set[int] = set()
+    i = 0
+    checked = 0
+    while i < len(exchange):
+        kind, call = exchange[i]
+        assert kind == 'call', f'line {i}: {kind}'
+        if call == bytes.fromhex('030900'):
+            break
+        if call == _OPEN:
+            opened = exchange[i + 1][1][2]
+            below = [c for c in range(1, opened) if c not in in_use]
+            for cursor in below:
+                assert session.call(_OPEN) == bytes([8, 1, cursor, 9])
+            assert session.call(_OPEN) == exchange[i + 1][1]
+            for cursor in below:
+                session.call(_free(cursor))
+            in_use.add(opened)
             checked += 1
             i += 2
+            continue
+        if call[:2] == b'\x03\x08':
+            in_use.discard(call[4])
+        if exchange[i + 1][0] == 'break-reset':
+            # An error, after the break and the reset.
+            error = _status(session.refused(call))
+            theirs = _status(exchange[i + 3][1])
+            assert _kept(error, _ERROR_NOT_KEPT) == _kept(theirs, _ERROR_NOT_KEPT), (
+                f'call {call[:12].hex()}'
+            )
+            i += 4
+            checked += 1
+            continue
+        got, want = session.call(call), exchange[i + 1][1]
+        is_execute = call[:2] == b'\x03\x47' and decode_o7_all7(call)['sql']
+        if is_execute and want[:1] == b'\x08':
+            _same_execute_reply(got, want)
+        else:
+            _same_reply(got, want)
+        checked += 1
+        i += 2
+    return checked
+
+
+def test_ojdbc14s_statements_are_answered_as_11_2_answers_them() -> None:
+    session = _Session(_Backend())
+    try:
+        checked = _replay(session, _exchange('jdbc14_statements_11g.txt'))
     finally:
         user = session.close()
     assert user == 'pyo'
@@ -304,6 +504,47 @@ def test_ojdbc14s_statements_are_answered_as_11_2_answers_them() -> None:
     assert checked == 45
     assert session.backend.ran.count('rollback') == 1
     assert session.backend.ran.count('commit') >= 1
+
+
+def test_ojdbc14s_binds_are_answered_as_11_2_answers_them() -> None:
+    backend = _Backend(_B14_RESULTS)
+    session = _Session(backend)
+    try:
+        checked = _replay(session, _exchange('jdbc14_binds_11g.txt'))
+    finally:
+        user = session.close()
+    assert user == 'pyo'
+    assert checked == 55
+    bound = [binds for _sql, binds in backend.bound if binds]
+    # Each type as B14.java set it, a NULL as None.
+    assert bound[0] == [
+        1,
+        'first café',
+        'ab',
+        Decimal('12.34'),
+        datetime.datetime(2026, 11, 29),
+        datetime.datetime(2026, 11, 29, 10, 11, 12, 345678),
+        b'\x01\x02\x03',
+        Decimal('-0.5'),
+    ]
+    assert bound[1] == [2] + [None] * 7
+    # The batch's three rows, each a statement of its own.
+    assert [row[0] for row in bound[3:6]] == [10, 11, 12]
+    # The query, then again with new binds on its cursor.
+    assert bound[6:8] == [[2, '%t%'], [11, 'batch%']]
+    assert bound[8] == ['echo', 41, None]
+    # The failing batch stopped at its second row.
+    assert [row[0] for row in bound[-2:]] == [30, 31]
+
+
+def test_an_errors_state_is_carried_as_11_2_carries_it() -> None:
+    session = _Session(_ErrorsBackend(_ERR14_RESULTS))
+    try:
+        checked = _replay(session, _exchange('jdbc14_errors_11g.txt'))
+    finally:
+        user = session.close()
+    assert user == 'pyo'
+    assert checked == 66
 
 
 def _ascii_all7(
@@ -355,21 +596,30 @@ def test_a_query_of_exactly_one_batch_ends_with_an_empty_fetch() -> None:
     assert _status(second)['code'] == 1403 and _status(second)['rows'] == 10
 
 
+def _bound_insert(oac: bytes, value: bytes) -> bytes:
+    # An INSERT binding one value, as ojdbc14 sends one: its descriptor, then
+    # a row of the value.
+    head = _ascii_all7(0x8029, 1, 'INSERT INTO t VALUES (:1)', binds=1)
+    return head + oac + b'\x07' + bytes([len(value)]) + value
+
+
 @pytest.mark.parametrize(
-    ('options', 'sql', 'what'),
+    ('call', 'what'),
     [
-        (0x8029, 'INSERT INTO t VALUES (:1)', 'bind variables'),
-        (0x0021, 'BEGIN NULL; END;', 'PL/SQL blocks'),
+        (_ascii_all7(0x0021, 1, 'BEGIN NULL; END;'), 'PL/SQL blocks'),
+        # A BINARY_DOUBLE, which ojdbc14 doesn't bind a double as.
+        (_bound_insert(_o7_oac(101, 8, 0, 31), bytes(8)), 'bind type 101'),
+        # A string declared past 4000 bytes, which a statement takes as LONG.
+        (_bound_insert(_o7_oac(1, 32767, 1, 873), b'x'), 'a bind of 32767 bytes'),
     ],
+    ids=['plsql', 'binary-double', 'long-class'],
 )
 def test_what_is_not_served_yet_is_refused_and_the_session_goes_on(
-    options: int, sql: str, what: str
+    call: bytes, what: str
 ) -> None:
     session = _Session(_Backend({'SELECT 1': Result(columns=_ID, rows=[(1,)])}))
     try:
         session.call(bytes.fromhex('0302000100'))
-        # One bind's descriptor and value would follow; the Mirror reads none.
-        call = _ascii_all7(options, 1, sql, binds=1 if options & 0x08 else 0)
         status = _status(session.refused(call))
         assert status['code'] == ORA_UNSUPPORTED_NETWORK_DATATYPE
         assert what in bytes(status['message']).decode()
@@ -423,6 +673,30 @@ def test_a_statement_longer_than_a_packet_is_read_whole() -> None:
     assert len(sql) > 8192
     assert backend.ran == [sql]
     assert _status(_EXEC_RPA_FROM_THIN(reply)[1])['code'] == 0
+
+
+def test_a_batch_longer_than_a_packet_is_read_whole_and_run_row_by_row() -> None:
+    # 300 rows of binds, as seerdb's client and ojdbc14 send a batch to 9.2:
+    # one call, its rows over several packets.
+    from seerdb.common.tns import encode_o7_parse
+
+    sql = 'INSERT INTO t VALUES (:1, :2)'
+    rows = [[i, f'row {i} ' + 'x' * 40] for i in range(1, 301)]
+    backend = _Backend({'INSERT INTO t': Result(rowcount=1)})
+    session = _Session(backend)
+    try:
+        session.call(bytes.fromhex('030c00'))
+        session.call(bytes.fromhex('0302000100'))
+        call = encode_o7_parse(0, sql, Binds=rows[0], Batch=rows[1:], Cursor=1)
+        reply = session.call(call)
+    finally:
+        session.close()
+    assert len(call) > 8192
+    assert backend.bound == [(sql, row) for row in rows]
+    # Autocommit commits the batch once, after its last row.
+    assert backend.ran[-1] == 'commit' and backend.ran.count('commit') == 1
+    status = _status(_EXEC_RPA_FROM_THIN(reply)[1])
+    assert (status['rows'], status['iterations'], status['code']) == (300, 300, 0)
 
 
 def test_the_status_encoder_takes_only_status_fields() -> None:

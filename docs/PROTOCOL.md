@@ -6963,15 +6963,23 @@ refused, it skips the rest, and `getConnection` returns.
 #### 19.8a ojdbc14's statements, the server's half (#2770)
 
 ojdbc14 runs every statement through `TTI_ALL7` on a cursor it opened. Read from
-its calls to 11.2.0.2 (captured 2026-11-29: DDL, DML, a 25-row query, NULLs, an
-empty result, commit, rollback, an error):
+its calls to 11.2.0.2, captured on 2026-11-29 and 2026-11-30:
+
+- without binds: DDL, DML, a 25-row query, NULLs, an empty result, commit,
+  rollback, an error;
+- with binds: each type ojdbc14 binds, NULLs, batches, a query run again with
+  new binds, binds in a select list, and the errors of a bound INSERT and of a
+  batch;
+- what an error leaves in the statuses after it, on four cursors.
 
 | call | what it does | 11.2.0.2's reply |
 |---|---|---|
 | `03 02 <seq> 01 00`, open | a cursor | `08`, the cursor's id, `09` |
 | `TTI_ALL7`, options `0x8021` | parse and execute a statement | the RPA `08 01 02 <SCN> 00`, then the status |
+| `TTI_ALL7`, options `0x8029`, with the binds | the same, with the binds | the same |
 | `03 62 <seq> 07 <cursor> 00 00 01 02 01 01`, describe | a query's columns | `08`, the columns (`_O7_DESCRIBE`), then the status |
 | `TTI_ALL7`, options `0x8050`, with the define entries | fetch the rows the call asks for | the row header, the rows, then the end of the batch |
+| `TTI_ALL7`, options `0x8068`, with the binds and no SQL | execute a parsed query again with new binds, and fetch | as a fetch |
 | `03 14 <seq> <cursor>`, close | ends the query, keeps the parse | `09` |
 | `03 08 <seq> <cursor>`, free | frees the cursor | `09` |
 | `03 0e 00`, `03 0f 00` | commit, rollback | `09` |
@@ -6983,6 +6991,24 @@ empty result, commit, rollback, an error):
 - **A query runs at its parse and execute;** the describe and the fetches
   follow. A fetch asks again for the next batch with the same `0x8050` call,
   the same define entries and the same count, 10 by default.
+- **The binds** follow the call head: a descriptor for each (`_O7_OAC`), then a
+  row of values per execution, each row `07` and a value per bind as the 10g+
+  bind row carries it, `00` for a NULL. ojdbc14 declares each bind with
+  charset 873 and form 1, a NULL as its type:
+
+  | Java value | type | size |
+  |---|---|---|
+  | a `String`, for a CHAR column too | VARCHAR (1) | 4000 |
+  | a NULL `CHAR` | CHAR (96), flags `0x21` | 2000 |
+  | an `int`, a `long`, a `double`, a `BigDecimal` | VARNUM (6), carrying a NUMBER's bytes | 22 |
+  | a `Date` | DATE (12) | 7 |
+  | a `Timestamp` | TIMESTAMP (180) | 11 |
+  | a `byte[]` | RAW (23) | 2000 |
+
+  A batch (`executeBatch`) is one call. Its head's count is the batch's rows,
+  and the rows follow one after another. A query run again on its cursor sends
+  `0x8068` with the new binds, no SQL and no define entries. Its rows, as many
+  as the count asks for, are the reply.
 - **A batch** is the row header (`06 02 <columns> 00 <asked> 00`, the 9i
   `_O7_RXH`) and each row: `07`, then each cell, the value as the 10g+ row
   carries it and an indicator, `00`, or `81 01` (-1) for a NULL with an empty
@@ -6994,19 +7020,51 @@ empty result, commit, rollback, an error):
   - the cursor;
   - the command type (V$SQLCOMMAND: 3 for a query, 2 INSERT, 6 UPDATE, 7
     DELETE, 1 CREATE TABLE, 12 DROP TABLE, 42 ALTER SESSION);
-  - the iterations, 1, but 0 for an `ALTER SESSION`;
-  - the rowid of the last row a DML touched, repeated in every status after it;
-  - a position: the offset of the statement's first object name, 0 for DDL;
-  - cursor options 2 on a cursor a statement failed on, from the error on.
-- **An error** comes after a break and a reset, the status naming its code
-  and its message.
+  - the iterations, the rows of binds run: 1 for an execute, whatever rows an
+    UPDATE touched; a batch's rows; 0 for an `ALTER SESSION`;
+  - the rowid of the last row a DML touched;
+  - a position: the offset of the statement's first object name, 0 for DDL,
+    and an error's offset in an error's status;
+  - the cursor options.
+- **The rowid and the cursor options carry over**, into every status after
+  the call that set them, whatever the cursor:
+  - A DML that touches a row sets the rowid. One that touches none leaves it.
+  - A DML that fails with no row applied sets it to `ffffffff 00 00 00`.
+  - A statement that fails sets the cursor options to 2, and a DML that fails
+    sets them back to 0.
+  - What 2 means isn't known.
+- **An error** comes after a break and a reset, in a status naming its code
+  and its message. The status of a DML's error counts the rows of binds
+  applied before it: in its rows, and in its iterations. A batch failing on
+  its second row keeps its first, as `ORA-01438` showed.
+- **After an ORA-12899** on a bound INSERT, the status had the field after
+  the code 1 and the next one 12899 (`array_error`, `array_error_2`). Every
+  status after it kept the 1. An ORA-01438 sets neither, and nothing else
+  captured did.
+- **A query that fails as it fetches,** a divide by zero, is answered at its
+  execute with no error, and its error comes at the fetch. It changes neither
+  the rowid nor the cursor options.
+- **Cursor ids:** the first open gives 2. After a free, the id freed isn't
+  always the next one given: open 2, free 2, open 1, open 3, free 3, open 2.
 - **The describe** names a VARCHAR2 or CHAR column with flag `0x80`, its
-  charset and form; other types carry 0 there. It gives a DATE a length of 1.
+  charset and form; other types carry 0 there. It gives a DATE a length of 1,
+  a NUMBER literal its own (`SELECT 1 FROM dual`: 2), and a NUMBER of no
+  precision scale -127 (`81 7f`).
+- **A TIMESTAMP with no fraction of a second** comes in 7 bytes, as a DATE:
+  `07 78 64 01 01 01 01 01` for 2000-01-01 00:00:00.
 
-The Mirror answers each call as above (`decode_o7_all7`, `encode_o7_rows`,
-`encode_fv2_status`), and compared with 11.2.0.2's replies the bytes differ in
-three fields: the SCN, which is a counter of the Mirror's own; the position,
-which it leaves 0; and the rowid when its backend has none.
+The Mirror answers each call as above (`decode_o7_all7`, `decode_o7_bind_rows`,
+`encode_o7_rows`, `encode_fv2_status`). It runs a batch one row at a time.
+Compared with 11.2.0.2's replies, its bytes differ in:
+
+- the SCN, which is a counter of the Mirror's own;
+- the position of a statement that succeeded, which it leaves 0;
+- the rowid, when its backend has none;
+- the two fields an ORA-12899 sets, which it leaves 0;
+- a cursor's id, which is the lowest one free.
+
+A query's error comes at its execute: the Mirror fetches the rows then, and
+the error sets the cursor options to 2.
 
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 
