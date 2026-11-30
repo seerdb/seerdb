@@ -2664,9 +2664,11 @@ _O9I_SESSION_CALL = 0x54
 
 def _o8i_served(body: bytes) -> bool:  # protocol: oracle
     # The calls sqlplus 8.1.7 is served so far (#2770): its startup calls,
-    # the run of a parsed one, their fetch, its statements by OALL8, and its
-    # logoff.
+    # the run of a parsed one, their fetch, its statements by OALL8, its
+    # DESCRIBE, its LOB reads, and its logoff.
     return is_o9i_startup_call(body) or body[:2] in (
+        bytes([TTI_FUN, TTI_DESCRIBE]),
+        bytes([TTI_FUN, TTI_LOBOPS]),
         bytes([TTI_FUN, TTI_EXEC]),
         bytes([TTI_FUN, TTI_FETCH]),
         bytes([TTI_FUN, TTI_ALL8]),
@@ -3805,16 +3807,19 @@ def _answer_query_oci(
         in (TNS_TYPE_CLOB, TNS_TYPE_BLOB, TNS_TYPE_JSON, TNS_TYPE_VECTOR)
         for col in result.columns
     )
-    streams = has_lob or any(oci_is_xmltype(col) for col in result.columns)
-    if _OCI_8I_SESSION.get() and (streams or has_long):
-        # 8i's LOB and LONG rows aren't served to sqlplus 8.1.7 yet (#2770):
-        # refused, so the session goes on.
-        _refuse_unhandled_oci(stream, 'a LOB or LONG column to sqlplus 8.1.7', seq)
+    xmltype = any(oci_is_xmltype(col) for col in result.columns)
+    o8i = _OCI_8I_SESSION.get()
+    if o8i and (xmltype or has_long):
+        # 8i's LONG and XMLTYPE rows aren't served to sqlplus 8.1.7 yet
+        # (#2770): refused, so the session goes on.
+        _refuse_unhandled_oci(stream, 'a LONG or XMLTYPE column to sqlplus 8.1.7', seq)
         return None, [], {}
     # An XMLTYPE column too: a live server answers its execute with the
     # describe alone, as for a LOB, and sends the row on the fetch, after
-    # sqlplus has described the type (#2050).
-    if streams:
+    # sqlplus has described the type (#2050). To sqlplus 8.1.7 a LOB's rows go
+    # as any query's, the first in the execute's reply, its LOBs as locators
+    # (#2770).
+    if (has_lob or xmltype) and not o8i:
         # A LOB result: sqlplus sets up its LOB define from the describe, then
         # fetches the locator rows. The LOB describe reply has its own shape (a
         # 33-byte tail + a LOB execute status, not the ordinary inline-row DCB

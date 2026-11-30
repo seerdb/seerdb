@@ -7510,9 +7510,37 @@ carries its SQL (framed as text), 28 bytes, and the bind descriptors
 IN (`20`). sqlplus sends the values as a row (`07` and each value), and
 11.2.0.2 then sends the RPA and the status, command type 47 with rows 1.
 
-Not served yet, each refused with ORA-03115, the session going on:
-- DESCRIBE (0x77);
-- LOB and LONG columns.
+**DESCRIBE** (0x77) is answered as to sqlplus 9.2 (§19.8e), but at 8i's
+widths and with two zero runs shorter:
+- behind each column's form, 20 bytes, where sqlplus 9.2 gets 36;
+- in the trailer frame, 54, where sqlplus 9.2 gets 70.
+
+These are the only lengths at which 11.2.0.2's reply reads
+(`_O8I_DESC_BLOCK`, `_O8I_DESC_TRAILER_FRAME`). The status is 8i's. A CLOB is
+described with its locator's size, 86.
+
+**A LOB column.** 11.2.0.2 doesn't answer the query with the describe alone,
+as it does sqlplus 10.2. The execute's reply carries the first row like any
+query's, its LOB as 8i's LOB cell (`_O8I_LOB_CELL`): the locator's length as a
+ub4, the locator, then the indicator and the return code. A NULL LOB is the
+length at zero with the indicator -1. The describe's row size counts a CLOB as
+4000, the length it's described with.
+
+sqlplus reads the content with 8i's LOB read, `03 60` (`_O7_LOBOPS`, as seerdb
+writes it to an 8i server, the offset and amount its short ones). 11.2.0.2's
+reply is in two parts:
+- the content, `0e` and then the characters in UTF-16 little-endian, chunked
+  as 8i frames a LONG even when they fit in one chunk;
+- `_O7_LOBOPS_REPLY`: `08`, the locator echoed (its own big-endian length
+  first), and the amount, a ub4; then the status.
+
+The rest of the rows come by OALL8 fetch. The Mirror's locator is its own 106
+bytes, as for sqlplus 9.2, and sqlplus 8.1.7 echoes it. The Mirror sends one
+LOB row per fetch, where 11.2.0.2 sent the last two rows in one fetch, the
+second naming its repeated columns in a bit vector.
+
+Not served yet, each refused with ORA-03115, the session going on: LONG and
+XMLTYPE columns.
 
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 

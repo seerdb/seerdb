@@ -3301,6 +3301,10 @@ _O7_LOBOPS_THIN = wire_schema.compile_encoder(_O7_LOBOPS, _THIN)
 _O7_LOBOPS_REPLY_FROM_THIN = wire_schema.compile_decoder(_O7_LOBOPS_REPLY, _THIN)
 _O7_LOBOPS_O8I = wire_schema.compile_encoder(_O7_LOBOPS, _O8I)
 _O7_LOBOPS_REPLY_FROM_O8I = wire_schema.compile_decoder(_O7_LOBOPS_REPLY, _O8I)
+# The Mirror's halves for sqlplus 8.1.7 (#2770): it reads the LOB read and
+# writes the reply.
+_O7_LOBOPS_FROM_O8I = wire_schema.compile_decoder(_O7_LOBOPS, _O8I)
+_O7_LOBOPS_REPLY_O8I = wire_schema.compile_encoder(_O7_LOBOPS_REPLY, _O8I)
 _O8I_RPA_FROM_O8I = wire_schema.compile_decoder(_O8I_RPA, _O8I)
 _O8I_REFCURSOR_OUT_FROM_O8I = wire_schema.compile_decoder(_O8I_REFCURSOR_OUT, _O8I)
 _O8I_STATUS_FROM_O8I = wire_schema.compile_decoder(_O8I_STATUS, _O8I)
@@ -5533,7 +5537,19 @@ def parse_lobops_read(body: bytes) -> tuple[int, int]:
 
 def _oci_lobops_read(body: bytes) -> dict[str, Any] | None:
     # An OCI TTI_LOBOPS READ's fields (_LOBOPS_READ) in whichever width it came,
-    # or None for one too short to hold its locator and amount.
+    # or None for one too short to hold its locator and amount. sqlplus
+    # 8.1.7's is 8i's (_O7_LOBOPS, #2770), its offset and amount the short ones.
+    if _OCI_8I_SESSION.get():
+        try:
+            (o8i, _rest) = _O7_LOBOPS_FROM_O8I(body)
+        except (IndexError, ValueError):
+            return None
+        return {
+            **o8i,
+            'source_offset': o8i['short_source_offset'],
+            'amount': o8i.get('short_amount', 0),
+            'locator': bytes(o8i['locator']),
+        }
     if _oci_lobops_narrow(body):
         (decode, header) = (_LOBOPS_READ_FROM_OCI, _OCI_LOBOPS_NARROW_HEADER)
     else:
@@ -14110,6 +14126,16 @@ _O9I_DESC_TRAILER_FRAME = _swapped(
 _O9I_DESC_HEAD_OCI = wire_schema.compile_encoder(_O9I_DESC_HEAD, _OCI)
 _O9I_DESC_BLOCK_OCI = wire_schema.compile_encoder(_O9I_DESC_BLOCK, _OCI)
 _O9I_DESC_TRAILER_FRAME_OCI = wire_schema.compile_encoder(_O9I_DESC_TRAILER_FRAME, _OCI)
+# And to sqlplus 8.1.7 (#2770): 9.2's with 16 fewer zeros behind each column's
+# form, 20, and in the trailer frame, 54, at 8i's widths; the only lengths at
+# which 11.2.0.2's reply reads (captured).
+_O8I_DESC_BLOCK = _swapped(_O9I_DESC_BLOCK, {('pad', 36): (('pad', 20),)})
+_O8I_DESC_TRAILER_FRAME = _swapped(
+    _O9I_DESC_TRAILER_FRAME, {('pad', 70): (('pad', 54),)}
+)
+_O8I_DESC_HEAD_O8I = wire_schema.compile_encoder(_O9I_DESC_HEAD, _O8I)
+_O8I_DESC_BLOCK_O8I = wire_schema.compile_encoder(_O8I_DESC_BLOCK, _O8I)
+_O8I_DESC_TRAILER_FRAME_O8I = wire_schema.compile_encoder(_O8I_DESC_TRAILER_FRAME, _O8I)
 # A LOB read's reply to it: 10.2's with the amount a ub4.
 _O9I_LOB_READ_REPLY_OCI = wire_schema.compile_encoder(
     _swapped(_LOB_READ_REPLY, {('n8', 'amount'): (('n4', 'amount'),)}), _OCI
@@ -14163,8 +14189,14 @@ def _oci_desc_trailer(column_count: int, opaque: int) -> bytes:
     # (#884). Freezing it at import would pin every DESCRIBE reply to whatever
     # the context held when the module loaded.
     if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
-        # sqlplus 9.2's: its frame, then a success status (#2770).
-        frame = _O9I_DESC_TRAILER_FRAME_OCI(
+        # sqlplus 9.2's: its frame, then a success status (#2770); sqlplus
+        # 8.1.7's shorter.
+        encode = (
+            _O8I_DESC_TRAILER_FRAME_O8I
+            if _OCI_8I_SESSION.get()
+            else _O9I_DESC_TRAILER_FRAME_OCI
+        )
+        frame = encode(
             {
                 'column_count': column_count & 0xFF,
                 'unpinned_4': 0x04,
@@ -14257,7 +14289,11 @@ def _oci_desc_block(col: ColumnMeta, *, last: bool, timestamp: bytes) -> bytes:
         # a CLOB with the database's character set (#2770).
         size = _O9I_LOCATOR_SIZE
         is_char = col.data_type == TNS_TYPE_CLOB
-    return (_O9I_DESC_BLOCK_OCI if pre10g else _OCI_DESC_BLOCK_OCI)(
+    if _OCI_8I_SESSION.get():
+        encode = _O8I_DESC_BLOCK_O8I
+    else:
+        encode = _O9I_DESC_BLOCK_OCI if pre10g else _OCI_DESC_BLOCK_OCI
+    return encode(
         {
             'lead': 0x7A if wide else 0x5C,
             'size': size & 0xFF,
@@ -14299,8 +14335,12 @@ def encode_describe_reply_oci(
     if timestamp is None:
         timestamp = _oci_desc_timestamp()
     pre10g = _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
+    if _OCI_8I_SESSION.get():
+        encode_head = _O8I_DESC_HEAD_O8I
+    else:
+        encode_head = _O9I_DESC_HEAD_OCI if pre10g else _OCI_DESC_HEAD_OCI
     out = bytearray(
-        (_O9I_DESC_HEAD_OCI if pre10g else _OCI_DESC_HEAD_OCI)(
+        encode_head(
             {
                 'time': timestamp,
                 'schema_chars': len(schema),
@@ -14462,14 +14502,25 @@ _O8I_NULL_INDICATOR = 0xFFFF
 def _o8i_cell(value: object, col: ColumnMeta, slot: int | None = None) -> bytes:
     # A row's cell to sqlplus 8.1.7 (_O8I_CELL, #2770): the value as 8i frames
     # it, then the trailer; NULL an empty value and the indicator -1, as
-    # 11.2.0.2 sends it.
-    if value is None:
-        return b'\x00' + _O8I_NULL_CELL_O8I(
-            {'indicator': _O8I_NULL_INDICATOR, 'return_code': 0}
+    # 11.2.0.2 sends it. A LOB's is 8i's LOB cell (_O8I_LOB_CELL): the
+    # locator's length, a ub4, and the locator, the Mirror's own, then the
+    # trailer; a NULL one the length at zero and the indicator -1.
+    indicator = _O8I_NULL_INDICATOR if value is None else 0
+    trailer = _O8I_NULL_CELL_O8I({'indicator': indicator, 'return_code': 0})
+    (carried, carried_col) = _carried_cell(value, col)
+    if carried_col.data_type in (TNS_TYPE_CLOB, TNS_TYPE_BLOB):
+        return (
+            encode_lob_locator_oci(
+                carried,
+                carried_col.data_type == TNS_TYPE_CLOB,
+                carried_col.csfrm == _CSFRM_NCHAR,
+                slot,
+            )
+            + trailer
         )
-    return _o8i_bare_cell(value, col) + _O8I_NULL_CELL_O8I(
-        {'indicator': 0, 'return_code': 0}
-    )
+    if value is None:
+        return b'\x00' + trailer
+    return _o8i_bare_cell(value, col) + trailer
 
 
 def _o8i_bare_cell(value: object, col: ColumnMeta, slot: int | None = None) -> bytes:
@@ -15463,6 +15514,25 @@ def encode_lob_read_response_oci(
         encode = _O9I_LOB_READ_REPLY_OCI
         if is_clob and not national:
             content = content.decode('utf-16-be').encode('utf-16-le')
+    if _OCI_8I_SESSION.get():
+        # To sqlplus 8.1.7 as 11.2.0.2 sends it (#2770): the content chunked
+        # as 8i frames a LONG, then 8i's reply, the locator's big-endian length
+        # and the rest of it, and the amount (_O7_LOBOPS_REPLY).
+        locator = bytes(locator)
+        return (
+            bytes([TTI_LOB])
+            + _O8I.long(content)
+            + _O7_LOBOPS_REPLY_O8I(
+                {
+                    'locator_length': int.from_bytes(locator[:2], 'big'),
+                    'locator': locator[2:],
+                    'short_amount_present': True,
+                    'short_amount': amount,
+                    'null_lob_present': False,
+                }
+            )
+            + _oci_lob_read_status(sequence)
+        )
     return encode(
         {
             'lob_data': _oci_lob_data(content),
@@ -15658,7 +15728,10 @@ def encode_lob_fetch_rows_oci(
     ``sequence`` is the live per-session OER counter for the status. Each LOB's
     locator carries its column index, so a read names which of the row's LOBs it
     wants (#1430). sqlplus 9.2's row header carries the column count, as an
-    execute's does (#2770)."""
+    execute's does (#2770). sqlplus 8.1.7's are an ordinary fetch's, its LOBs
+    8i's LOB cells, the next fetch drawing the end."""
+    if _OCI_8I_SESSION.get():
+        return encode_fetch_batch_oci(columns, rows, sequence=sequence, more=True)
     pre10g = _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
     out = bytearray(_o9i_fetch_rxh(len(columns)) if pre10g else _oci_lob_rxh())
     for row in rows:
@@ -22255,14 +22328,21 @@ def _o8i_describe(columns: list[ColumnMeta]) -> bytes:
     # A query's DCB to sqlplus 8.1.7 as 11.2.0.2 sends it (_O8I_DESCRIBE,
     # #2770): the preamble and the time, which it fills and the Mirror leaves
     # zero, the row size, and each column as it describes them to JDBC thin
-    # 9.2 (_o7_describe_column, captured).
+    # 9.2 (_o7_describe_column, captured). The row size adds up the columns'
+    # lengths as described, a DATE's as its 7 bytes: 4091 for a NUMBER(9),
+    # a VARCHAR2(40), a NUMBER(10,2), a DATE and a CLOB.
+    described = [_o7_describe_column(column) for column in columns]
+    row_size = sum(
+        _O9I_DESCRIBE_DATE if column.data_type == TNS_TYPE_DATE else value['max_length']
+        for column, value in zip(columns, described)
+    )
     return _O8I_DESCRIBE_TO_O8I(
         {
             'preamble': bytes(_O9I_DESCRIBE_PREAMBLE),
-            'max_row_size': _describe_columns_values_oci(columns)['max_row_size'],
+            'max_row_size': row_size,
             'count': len(columns),
             'reserved': _O8I_DESCRIBE_RESERVED,
-            'columns': [_o7_describe_column(column) for column in columns],
+            'columns': described,
             'date_length': _O9I_DESCRIBE_DATE,
             'date': bytes(_O9I_DESCRIBE_DATE),
         }
