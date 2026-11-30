@@ -15,11 +15,12 @@ compare the replies with 11.2.0.2's:
   Mirror sends when the option is off.
 
 The Mirror serves its login, its startup queries through the v7 cursor
-calls, its `commit` by TTI_EXEC, and its statements by 8i's OALL8, each reply
-in 8i's forms, compared through the client's 8i schemas (_shape). Its
-DESCRIBE, binds and LOB columns are refused with ORA-03115 so far, the
-session going on. The session key is the Mirror's own, so the password field
-of the 0x73 is made again for it, as sqlplus makes it.
+calls, its `commit` by TTI_EXEC, its statements by 8i's OALL8 with their
+binds, and SET_MODULE's ALL7 with its, each reply in 8i's forms, compared
+through the client's 8i schemas (_shape, _block_shape). Its DESCRIBE and LOB
+columns are refused with ORA-03115 so far, the session going on. The session
+key is the Mirror's own, so the password field of the 0x73 is made again
+for it, as sqlplus makes it.
 """
 
 from __future__ import annotations
@@ -36,6 +37,8 @@ from seerdb.common.tns import (
     _O8I,
     _O8I_CELL,
     _O8I_DESCRIBE,
+    _O8I_IOV,
+    _O8I_OUT_CELL,
     _O8I_RPA,
     _O8I_STATUS,
     ColumnMeta,
@@ -48,6 +51,7 @@ from seerdb.common.tns_consts import (
     TNS_MARKER,
     TNS_MARKER_TYPE_BREAK,
     TNS_MARKER_TYPE_RESET,
+    TNS_TYPE_NUMBER,
     TNS_TYPE_VARCHAR,
 )
 from seerdb.server.backend import BackendError, Result
@@ -82,9 +86,15 @@ _ERROR = 62
 
 
 class _Backend81(_Backend):
-    """The 9.2 tests' backend, a result that is an error raised."""
+    """The 9.2 tests' backend, a result that is an error raised, and the
+    values each statement was bound."""
+
+    def __init__(self, results: dict[str, Any] | None = None) -> None:
+        super().__init__(results)
+        self.binds: list[list[Any]] = []
 
     def execute(self, sql: str, binds: Any = ()) -> Any:
+        self.binds.append(list(binds))
         result = super().execute(sql, binds)
         if isinstance(result, BackendError):
             raise result
@@ -303,6 +313,16 @@ _RESULTS: dict[str, Any] = {
     'CREATE TABLE': Result(),
     'INSERT INTO pyoracle_e2e81 VALUES (1': Result(rowcount=1),
     'SELECT nosuchcol': BackendError('"NOSUCHCOL": invalid identifier', ora_code=904),
+    # Its bound statements: two blocks assigning OUT binds, an INSERT and a
+    # query of IN binds, and DBMS_APPLICATION_INFO.SET_MODULE.
+    'BEGIN :vid := 2': Result(out_binds=[2, 'second']),
+    'INSERT INTO pyoracle_e2e81 (id, name)': Result(rowcount=1),
+    'BEGIN SELECT COUNT(*) INTO :vcount': Result(out_binds=[3]),
+    'SELECT :vcount': Result(
+        columns=[ColumnMeta(b'VCOUNT', TNS_TYPE_NUMBER, 22, 22, charset=0, csfrm=0)],
+        rows=[(3,)],
+    ),
+    'BEGIN DBMS_APPLICATION_INFO.SET_MODULE': Result(),
 }
 _PARTS = {
     0x10: wire_schema.compile_decoder(_O8I_DESCRIBE, _O8I),
@@ -362,14 +382,41 @@ def _shape(reply: bytes, *, trailers: bool = True) -> list[tuple]:
 
 def _run(calls: list[bytes]) -> list[bytes]:
     # Log sqlplus 8.1.7 in, send `calls`, and return the Mirror's replies.
+    return _run_session(calls)[0]
+
+
+def _run_session(calls: list[bytes]) -> tuple[list[bytes], _Backend81]:
+    # As _run, the backend too.
     session = _Sqlplus81(results=_RESULTS)
     try:
         _, auth = session.log_in()
         session.call(auth)
-        return [session.call(call) for call in calls]
+        return [session.call(call) for call in calls], session.backend
     finally:
         session.log_off()
         session.close()
+
+
+_IOV = wire_schema.compile_decoder(_O8I_IOV, _O8I)
+_OUT_CELL = wire_schema.compile_decoder(_O8I_OUT_CELL, _O8I)
+
+
+def _block_shape(reply: bytes) -> list[tuple]:
+    # A block's reply: its I/O vector's fields and each bind's marker, the
+    # row of OUT values (8i's OUT cells, the value and its indicator), then
+    # the RPA and the status as _shape reads them.
+    (iov, rest) = _IOV(reply)
+    count = iov['requests']
+    out: list[tuple] = [('iov', dict(iov), bytes(rest[:count]))]
+    rest = rest[count:]
+    if rest[:1] == b'\x07':
+        rest = rest[1:]
+        cells = []
+        for _ in range(count):
+            (cell, rest) = _OUT_CELL(rest)
+            cells.append((bytes(cell['value']), cell['indicator']))
+        out.append(('out', cells))
+    return out + _shape(bytes(rest))
 
 
 def test_its_startup_query_is_answered_as_11_2_answers_it() -> None:
@@ -425,3 +472,50 @@ def test_an_error_is_answered_with_11_2s_status() -> None:
     # 11.2.0.2 sends a break and a reset first; the Mirror sends the status
     # alone, as its 10.2 path does, and sqlplus 8.1.7 prints the same.
     assert _shape(mine) == _shape(theirs)
+
+
+# Its bound statements: `EXEC :vid := 2; :vname := 'second'`, the INSERT of
+# them, the block counting into :vcount, `SELECT :vcount` and its fetch.
+(_EXEC_BLOCK, _BOUND_INSERT) = (50, 51)
+(_COUNT_BLOCK, _COUNT_QUERY, _COUNT_FETCH) = (57, 58, 59)
+# And DBMS_APPLICATION_INFO.SET_MODULE: the ALL7 and the row of its value.
+(_SET_MODULE, _SET_MODULE_VALUE) = (25, 26)
+
+
+def test_a_blocks_out_binds_are_answered_as_11_2_answers_them() -> None:
+    calls = [_calls(_SESSION)[i] for i in (_EXEC_BLOCK, _BOUND_INSERT)]
+    theirs = [_replies(_SESSION)[i] for i in (_EXEC_BLOCK, _BOUND_INSERT)]
+    ((block, inserted), backend) = _run_session(calls)
+    # The I/O vector, both binds marked OUT, the values as 8i's OUT cells,
+    # then the RPA and the status.
+    assert _block_shape(block) == _block_shape(theirs[0])
+    # The INSERT of them, its two values bound as sqlplus sent them.
+    assert _shape(inserted) == _shape(theirs[1])
+    assert backend.binds[-1] == [2, 'second']
+
+
+def test_a_query_of_a_bound_variable_is_answered_as_11_2_answers_it() -> None:
+    which = (_COUNT_BLOCK, _COUNT_QUERY, _COUNT_FETCH)
+    calls = [_calls(_SESSION)[i] for i in which]
+    theirs = [_replies(_SESSION)[i] for i in which]
+    ((block, queried, fetched), backend) = _run_session(calls)
+    # Its SQL past 64 bytes, chunked: its bind behind the chunks' end.
+    assert _block_shape(block) == _block_shape(theirs[0])
+    assert _shape(queried) == _shape(theirs[1])
+    assert _shape(fetched) == _shape(theirs[2])
+    # The block ran with its OUT bind unset, the query with its value, 3.
+    (block_binds, query_binds) = backend.binds[-2:]
+    assert [(b.value, b.tns_type, b.max_size) for b in block_binds] == [(None, 2, 22)]
+    assert query_binds == [3]
+
+
+def test_set_module_is_answered_as_11_2_answers_it() -> None:
+    calls = [_calls(_SESSION)[i] for i in (_OPEN, _SET_MODULE, _SET_MODULE_VALUE)]
+    theirs = [_replies(_SESSION)[i] for i in (_OPEN, _SET_MODULE, _SET_MODULE_VALUE)]
+    ((_opened, asked, ran), backend) = _run_session(calls)
+    # The I/O vector asking for its one IN value, 11.2.0.2's bytes.
+    assert asked == theirs[1]
+    # Then the ALL7's RPA, its SCN aside, and the status.
+    assert ran[:3] == theirs[2][:3] == b'\x08\x02\x00'
+    assert _shape(ran[11:]) == _shape(theirs[2][11:])
+    assert backend.binds[-1] == ['SQL*Plus']
