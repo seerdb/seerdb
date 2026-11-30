@@ -7188,6 +7188,73 @@ locator the Mirror doesn't know is ORA-22275. The session serves GET_LENGTH
 and READ, at any offset and amount. Any other LOB operation, and a LOB bound
 with a value (a locator), are refused with ORA-03115.
 
+#### 19.8d sqlplus 9.2's login, the server's half (#2770)
+
+Read from sqlplus 9.2 (OCI 9.2) on the 9i VM, against 11.2.0.2 and 18c
+(captured 2026-11-30). 11.2.0.2 serves it everything a short script does:
+DDL, DESCRIBE, binds, a CLOB, a block and an error. 18c refuses its login.
+
+It opens as OCI does from 10.2 on (§4.1.1): an ANO round, the PRO round, the
+type round, then 0x76 and 0x73. Four things differ:
+
+- **The ANO stamp.** sqlplus 9.2 stamps its ANO container with its release,
+  `09 20 04 00`. OCI from 10.2 on stamps zero there, and a thin client its own
+  release from 10g on (#2854). JDBC thin 9.2 sends no ANO. So a stamp whose
+  first byte is below 10 is OCI's. 11.2.0.2 answers with the null algorithm,
+  as it answers a 10.2 sqlplus.
+- **The type round.** The request is at field version 2. After its
+  capabilities it carries the time-zone block alone, 11 bytes: no time-zone
+  file version, which 11.2 sends, and no national character set, which 10.2
+  sends. 11.2.0.2's reply is the 22-byte one, without the file version.
+  Given one, sqlplus 9.2 answers with a break.
+- **The login is O3LOGON.** The 0x76 and the 0x73 are OCI's (`_AUTH_HEAD` in
+  OCI's widths). The 0x76's reply has one pair, `AUTH_SESSKEY`: the session
+  key's hex, sealed under the account's DES verifier, as JDBC thin 9.2's
+  (§19.8, #2873). The 0x73 carries `AUTH_PASSWORD`, the password sealed under
+  the key, with the session's NLS and time-zone settings. The result's pairs are
+  `AUTH_VERSION_STRING`, `AUTH_VERSION_SQL`, `AUTH_XACTION_TRAITS`,
+  `AUTH_VERSION_NO`, `AUTH_VERSION_STATUS`, `AUTH_CAPABILITY_TABLE`,
+  `AUTH_SESSION_ID`, `AUTH_SERIAL_NUM`, `AUTH_INSTANCE_NO` and
+  `AUTH_FAILOVER_ID`. There is no `AUTH_SVR_RESPONSE`: O3LOGON has no server
+  proof.
+  - 11.2.0.2 gives sqlplus 9.2 a **16-byte** key, and its password field is
+    then 32 hex digits with no pad count. sqlplus 9.2 takes an **8-byte** key
+    too, and then makes the field as JDBC thin 9.2 does: the hex of the sealed
+    password, then the count of zero bytes padding it.
+- **The statuses** are a 9.2 OCI client's (`_O9I_STATUS`), 134 bytes without a
+  message, 2 shorter than 10.2's. Each names the call it answers by its
+  sequence number, in the field 11.2.0.2 numbers 2 for the 0x76 and 3 for
+  the 0x73. A call that returns nothing ends with `09 01 00 00 00`, without
+  10.2's sequence.
+
+After the login:
+
+| call | 11.2.0.2's reply |
+|---|---|
+| 0x54, before and after VERSION; what it asks isn't known | `08`, the session's id and serial number as ub4s, a ub2 0, then `09 01 00 00 00` |
+| VERSION (0x3b) | the banner and the packed release as to 10.2 (`encode_version_banner_oci`), then `09 01 00 00 00` |
+| LOGOFF (0x09) | `09 01 00 00 00` |
+| an error, such as ORA-00904 | a break and a reset, the client's reset, then the status with call status 5 and the error's message |
+
+- **Refusals:**
+  - A wrong password is refused after the 0x73, an account locked after the
+    0x76, each after a break and a reset, in the status: ORA-01017 for a wrong
+    password.
+  - 18c refuses the login after the 0x76 with ORA-28040, as it refuses JDBC
+    thin 9.2's. Its status repeats the code as a ub4 in its last 4 bytes,
+    where 11.2.0.2 has zeros.
+
+The Mirror answers the login so at `--allowed-logon-version 8`
+(`encode_o3logon_sesskey_oci`, `encode_o3logon_result_oci`,
+`encode_o9i_status`). It gives the 8-byte key that `make_o3logon_challenge`
+makes, and checks the password with `verify_o3logon_password`. It presents
+11.2.0.2, and reports the session id and serial number its 10.2 login does.
+It answers 0x54, VERSION and LOGOFF as above (`encode_o9i_session_reply`,
+`encode_o9i_version_reply`, `encode_o9i_call_end`). Every other call is
+refused with ORA-03115 after a break and a reset, a piggyback's too, its
+status naming the call after the piggyback, and the session goes on. Without
+the option, the login is refused with ORA-28040, as 18c refuses it.
+
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 
 8i's query dialect is **neither** 9i's `TTI_ALL7` four-call sequence (§19.1–19.3)

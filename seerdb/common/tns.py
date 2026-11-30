@@ -6752,13 +6752,18 @@ def encode_version_banner_oci(banner: bytes, release: int = VERSION_11_2_0_2) ->
     the trailer: the packed ``release``, which sqlplus prints for SHOW RELEASE
     (#2024), and the capability word.
     """
+    return _oci_banner(banner) + _oci_version_trailer(release)
+
+
+def _oci_banner(banner: bytes) -> bytes:
+    # The version reply's RPA and banner, a DALC value: a ub2 count, a single ub1
+    # chunk, since a banner is well under 254 bytes, and the terminator.
     return (
         bytes([TTI_RPA])
         + len(banner).to_bytes(2, 'little')
         + bytes([len(banner)])
         + banner
-        + b'\x00'  # DALC terminator
-        + _oci_version_trailer(release)
+        + b'\x00'
     )
 
 
@@ -21669,6 +21674,92 @@ def encode_auth_reply_oci(Pairs: list[tuple[bytes, bytes, int]]) -> bytes:
             ],
         }
     )
+
+
+# --- sqlplus / OCI 9.2, the server's half (#2770) ---------------------------
+# sqlplus 9.2 logs in to 11.2.0.2 as OCI does, 0x76 then 0x73, but O3LOGON
+# inside: the 0x76 reply's one pair is AUTH_SESSKEY, the session key sealed
+# under the account's DES verifier, and the 0x73's AUTH_PASSWORD is the
+# password sealed under the key (captured 2026-11-30, PROTOCOL.md §19.8d).
+# 11.2.0.2 gives it a 16-byte key; it takes the 8-byte one ojdbc14 gets, which
+# `make_o3logon_challenge` makes. Each reply's status is a 9.2 OCI client's
+# (`_O9I_STATUS`), 2 bytes shorter than 10.2's.
+_O9I_STATUS_TO_O9I = wire_schema.compile_encoder(_O9I_STATUS, _O9I)
+_STA_O9I = wire_schema.compile_encoder(_STA, _O9I)
+# The fields of `_O9I_STATUS` a caller may set, every other 0, and what 11.2.0.2
+# carries in every one it sends: call status 1, sequence 1, the constant 310,
+# and the error details' pointer set with a length of 0.
+_O9I_STATUS_FIELDS = frozenset(
+    name for (kind, name, *_) in _O9I_STATUS if kind in ('n4', 'n2', 'u8', 'ptr')
+)
+_O9I_STATUS_FIXED = {
+    'call_status': 1,
+    'sequence': 1,
+    'constant_310': 310,
+    'oerrdd_present': True,
+}
+# The reply to 0x54, the call sqlplus 9.2 makes before and after VERSION:
+# 11.2.0.2 answers both with the session's id and serial number and a zero,
+# then the call's end (captured; what the call asks isn't known).
+_O9I_SESSION_REPLY: wire_schema.Schema = (
+    ('const', bytes([TTI_RPA])),
+    ('n4', 'session_id'),
+    ('n4', 'serial_num'),
+    ('n2', 'field_3'),
+)
+_O9I_SESSION_REPLY_TO_O9I = wire_schema.compile_encoder(_O9I_SESSION_REPLY, _O9I)
+
+
+def encode_o9i_status(message: str = '', **fields: int) -> bytes:
+    """A status as 11.2.0.2 sends sqlplus 9.2 one (``_O9I_STATUS``): ``code``
+    and its ``message``, the ``call`` it answers, and any of its other fields,
+    every one not given 0 but those 11.2.0.2 always sets."""
+    unknown = set(fields) - _O9I_STATUS_FIELDS
+    if unknown:
+        raise ValueError(f'not a status field: {", ".join(sorted(unknown))}')
+    values: dict[str, Any] = dict.fromkeys(_O9I_STATUS_FIELDS, 0)
+    values.update(_O9I_STATUS_FIXED, **fields)
+    values.update(
+        batch_codes=[],
+        batch_offsets=[],
+        batch_messages=[],
+        message=message.encode('utf-8'),
+    )
+    return _O9I_STATUS_TO_O9I(values)
+
+
+def encode_o9i_login_reply(Pairs: list[tuple[bytes, bytes]], Call: int) -> bytes:
+    """A login reply to sqlplus 9.2: the RPA with ``Pairs``, then the status of
+    ``Call``, 2 for the 0x76 and 3 for the 0x73, as 11.2.0.2 numbers them."""
+    return encode_auth_reply_oci([(K, V, 0) for (K, V) in Pairs]) + encode_o9i_status(
+        call=Call
+    )
+
+
+def encode_o9i_call_end() -> bytes:
+    """The end of a call that returns nothing, a logoff's, to sqlplus 9.2:
+    ``09 01 00 00 00``, without the sequence 10.2's has."""
+    return _STA_O9I({'call_status': 1, 'has_sequence': False})
+
+
+def encode_o9i_session_reply(SessionId: int, SerialNum: int) -> bytes:
+    """The reply to sqlplus 9.2's 0x54: ``_O9I_SESSION_REPLY``, then the call's
+    end."""
+    return (
+        _O9I_SESSION_REPLY_TO_O9I(
+            {'session_id': SessionId, 'serial_num': SerialNum, 'field_3': 0}
+        )
+        + encode_o9i_call_end()
+    )
+
+
+def encode_o9i_version_reply(Banner: bytes, Release: int) -> bytes:
+    """The reply to sqlplus 9.2's VERSION: the banner and the packed release,
+    as :func:`encode_version_banner_oci` writes them for 10.2, then the
+    call's end, where 10.2's has a status with a sequence and a capability
+    level (captured)."""
+    Packed = _oci_version_trailer(Release)[: -len(_OCI_VERSION_CAPS)]
+    return _oci_banner(Banner) + Packed + encode_o9i_call_end()
 
 
 # A dedicated 11g session's password change in the native form, as OCI 11.2's

@@ -76,6 +76,7 @@ from seerdb.common.tns import (
     encode_auth_pair_oci,
     encode_auth_reply_oci,
     encode_data_packet,
+    encode_o9i_login_reply,
 )
 from seerdb.common.tns_consts import (
     FIELD_VERSION_11_2,
@@ -259,6 +260,43 @@ def verify_o3logon_password(session: bytes, field: bytes, password: str) -> bool
     except (ValueError, IndexError):
         return False
     return hmac.compare_digest(plain, password.encode('utf-8'))
+
+
+def encode_o3logon_sesskey_oci(key: bytes) -> bytes:
+    """sqlplus 9.2's 0x76 answered: O3LOGON's ``key`` (from
+    :func:`make_o3logon_challenge`) as AUTH_SESSKEY, the reply's one pair, in
+    OCI's envelope (#2770)."""
+    return encode_o9i_login_reply([(b'AUTH_SESSKEY', key)], 2)
+
+
+def encode_o3logon_result_oci(identity: ServerIdentity = IDENTITY_11_2) -> bytes:
+    """sqlplus 9.2's 0x73 answered once its password is proved: the pairs
+    11.2.0.2 sends it, the release fields from ``identity`` and the session's
+    id and serial number the Mirror's 10.2 login reports. O3LOGON has no server
+    proof, so AUTH_SVR_RESPONSE isn't among them (#2770)."""
+    tail = dict(_RESULT_PARAMS_TAIL)
+    return encode_o9i_login_reply(
+        [
+            (b'AUTH_VERSION_STRING', identity.version_string),
+            (b'AUTH_VERSION_SQL', identity.version_sql),
+            (b'AUTH_XACTION_TRAITS', tail[b'AUTH_XACTION_TRAITS']),
+            (b'AUTH_VERSION_NO', str(identity.version_no).encode('ascii')),
+            (b'AUTH_VERSION_STATUS', tail[b'AUTH_VERSION_STATUS']),
+            (b'AUTH_CAPABILITY_TABLE', b''),
+            (b'AUTH_SESSION_ID', tail[b'AUTH_SESSION_ID']),
+            (b'AUTH_SERIAL_NUM', tail[b'AUTH_SERIAL_NUM']),
+            (b'AUTH_INSTANCE_NO', tail[b'AUTH_INSTANCE_NO']),
+            (b'AUTH_FAILOVER_ID', tail[b'AUTH_FAILOVER_ID']),
+        ],
+        3,
+    )
+
+
+def o3logon_session_ids() -> tuple[int, int]:
+    """The session id and serial number a sqlplus 9.2 login reports, which its
+    0x54 calls are answered with (#2770)."""
+    tail = dict(_RESULT_PARAMS_TAIL)
+    return int(tail[b'AUTH_SESSION_ID']), int(tail[b'AUTH_SERIAL_NUM'])
 
 
 _RESULT_PARAMS_TAIL: tuple[tuple[bytes, bytes], ...] = (
