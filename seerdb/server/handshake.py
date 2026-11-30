@@ -39,15 +39,18 @@ from seerdb.common.tns import (
     _SERVER_COMPILE_CAPS,
     _SERVER_DTY_TABLE,
     _SERVER_RUNTIME_CAPS,
+    Truncated,
     _datatype_table_12c,
     decode_connect_head,
     decode_dty_request_head,
+    decode_fv2_dty_offers,
     encode_accept_body,
     encode_dty_reply_body,
     encode_oci_dty_tz_reply,
     encode_packet,
     encode_refuse_body,
     encode_token_pro,
+    fv2_dty_table_for,
 )
 from seerdb.common.tns_consts import (
     AL32UTF8_CHARSET,
@@ -569,7 +572,11 @@ def build_ano_null_reply() -> bytes:
     return ano.encode_ano(services, ContainerVersion=_DEADBEEF_CONTAINER_VERSION)
 
 
-def build_oci_dty_reply(*, tz_file_version: bool = True) -> bytes:
+def build_oci_dty_reply(
+    *,
+    tz_file_version: bool = True,
+    offers: dict[int, list[tuple[int, int]]] | None = None,
+) -> bytes:
     """The deadbeef dialect's third-round type reply payload (#265, #565).
 
     A DTY (data-type negotiation) reply carrying the server's DB session time zone
@@ -580,11 +587,15 @@ def build_oci_dty_reply(*, tz_file_version: bool = True) -> bytes:
     The ub4 goes only to a client whose own request carried one
     (:func:`client_sends_tz_file_version`): sqlplus 10.2 sends none and answers
     one with a break, and 10g and 11g both leave it out for that client (#1764).
+
+    A client that sent its type table, sqlplus 8.1.7 (``offers``,
+    :func:`oci_dty_offers`), gets 11.2.0.2's after the block (#2770).
     """
     (Hours, Minutes, Seconds) = _DB_TZ_HMS
-    return encode_oci_dty_tz_reply(
+    reply = encode_oci_dty_tz_reply(
         Hours, Minutes, Seconds, _TZFILE_VERSION if tz_file_version else None
     )
+    return reply + fv2_dty_table_for(offers) if offers is not None else reply
 
 
 def is_ano_negotiation(pro_body: bytes) -> bool:
@@ -668,23 +679,48 @@ def encode_dty_reply(
 
 
 def encode_oci_dty_reply(
-    *, sdu: int = DEFAULT_SDU, tz_file_version: bool = True
+    *,
+    sdu: int = DEFAULT_SDU,
+    tz_file_version: bool = True,
+    offers: dict[int, list[tuple[int, int]]] | None = None,
 ) -> bytes:
     """Build sqlplus / thick OCI's data-type reply (§4.2.1) — the 26-byte
     ``ttc=02`` answer to its data-type round, its third after ANO and PRO and
-    before OSESSKEY (#265); 22 bytes without the timezone-file version (#1764).
+    before OSESSKEY (#265); 22 bytes without the timezone-file version (#1764);
+    with the type table behind it for sqlplus 8.1.7 (``offers``, #2770).
     Full TNS_DATA packet.
     """
-    payload = build_oci_dty_reply(tz_file_version=tz_file_version)
+    payload = build_oci_dty_reply(tz_file_version=tz_file_version, offers=offers)
     packet, _ = encode_packet(TNS_DATA, payload, sdu)
     return packet
 
 
 # What follows the capabilities in sqlplus's type request: the 11-byte time-zone
 # block, then a ub4 timezone-file version from 11.2 on, then the national
-# charset as a little-endian ub2 from 10.2 on.
+# charset as a little-endian ub2 from 10.2 on. sqlplus 8.1.7 sends its type
+# table after the block instead.
 _TYPE_REQUEST_TZ_BLOCK = 11
 _TYPE_REQUEST_NCHARSET = 2
+
+
+def oci_dty_offers(type_request: bytes) -> dict[int, list[tuple[int, int]]] | None:
+    """The type table sqlplus 8.1.7 sends in its type request, as the
+    (conversion, representation) pairs it offers for each type
+    (:func:`decode_fv2_dty_offers`), or ``None`` for a request without one
+    (#2770). sqlplus 8.1.7's compile capabilities are too short to name a
+    field version, where every later sqlplus names its own, and its table
+    follows the time-zone block."""
+    head = decode_dty_request_head(type_request)
+    if head is None:
+        return None
+    (fields, rest) = head
+    table = rest[_TYPE_REQUEST_TZ_BLOCK:]
+    if len(fields['compile_caps']) > CCAP_FIELD_VERSION or not table:
+        return None
+    try:
+        return decode_fv2_dty_offers(table)
+    except Truncated:
+        return None
 
 
 def client_sends_tz_file_version(type_request: bytes) -> bool:
