@@ -7250,10 +7250,94 @@ The Mirror answers the login so at `--allowed-logon-version 8`
 makes, and checks the password with `verify_o3logon_password`. It presents
 11.2.0.2, and reports the session id and serial number its 10.2 login does.
 It answers 0x54, VERSION and LOGOFF as above (`encode_o9i_session_reply`,
-`encode_o9i_version_reply`, `encode_o9i_call_end`). Every other call is
-refused with ORA-03115 after a break and a reset, a piggyback's too, its
-status naming the call after the piggyback, and the session goes on. Without
-the option, the login is refused with ORA-28040, as 18c refuses it.
+`encode_o9i_version_reply`, `encode_o9i_call_end`). Its statements are
+§19.8e's. Without the option, the login is refused with ORA-28040, as 18c
+refuses it.
+
+#### 19.8e sqlplus 9.2's statements, the server's half (#2770)
+
+Read from the same capture as §19.8d. sqlplus 9.2 runs a user's statements as
+sqlplus 10.2 does, through OALL8 (`0x5e`), most behind a close piggyback
+(`11 69`), and DESCRIBE through function `0x77`. 11.2.0.2's replies are 10.2's
+messages in 9.2's forms. The client's native 9.2 dialect (§19.18) reads each of
+them with a schema, and each re-encodes byte for byte from it.
+
+- **The widths.** To 11.2.0.2, sqlplus 9.2 writes 8-byte pointers and ub4
+  counts, as 10.2's OCI does, not §19.18's ub8 counts, which it writes to a 9.2
+  server. Its OALL8 is 10.2's narrow form 20 bytes shorter behind the define
+  count: the SQL's length byte sits straight after it, the SQL at 128. Read so,
+  18 of the 21 OALL8 calls in the capture parse with their binds.
+- **A fetch** is an OALL8 of the fetch option alone (`0x40`), with the cursor and
+  no SQL. Its rows asked are the second al8i4 entry, which starts where the SQL
+  would. After a LOB row, the next rows come by TTI_FETCH (`0x05`), as from
+  10.2.
+- **The describe** (`_O9I_DESCRIBE`): 10.2's columns, without the byte 10.2 puts
+  before each, behind one lead byte (`0x51`). It ends in its own time, a ub4
+  length (7) and the 7 bytes, where 10.2 has a trailer. A DATE is described with
+  length 1.
+- **The row header** (`_O9I_RXH`) is 10.2's with `06` where 10.2 has `00` behind
+  an execute's `0x22`, and the rows asked as a ub4 behind the column count. A
+  fetch by TTI_FETCH gets `02 00` and a 1 four bytes into the next field.
+- **A row's text** goes behind a one-byte length up to 252 bytes, where the 10.2
+  path chunks anything past 64.
+- **The RPA** (`_O8I_RPA`) holds six ub4s: the SCN, 0, the cursor, 1 while a
+  transaction is open, 0 and 0. It comes before an execute's status and an
+  OALL8 fetch's, but not a TTI_FETCH's.
+- **The status** (`_O9I_STATUS`, §19.8d) has:
+  - the call status: 1, or 2 while a transaction is open, or 5 for an error;
+  - the rows processed, the cursor and the command type;
+  - the offset of the statement's first object name, or an error's offset;
+  - the session's last DML rowid, and on a DML its 13 bytes again;
+  - the answered call's sequence number and 1 iteration.
+
+  An error's message follows it behind a one-byte length.
+- **DESCRIBE** (`0x77`) is 10.2's reply with shorter zero runs:
+  - 72 bytes in the header where 10.2 has 96;
+  - 36 in each column block after the character-set form, where 10.2 has 16,
+    the `0x24` mark and 45;
+  - 43 in the last block, where 10.2 has 19 and 48;
+  - an 87-byte trailer frame, its run 70 where 10.2's is 103, its carried bytes
+    `8a 03` for the table captured.
+
+  Its status is a success's. A CLOB is described with its locator's size, 86,
+  and the database's character set.
+- **A LOB.**
+  - The query's execute gets the describe and the status, no row.
+  - The row's LOB cell is the locator's length as a ub4 and the locator as a
+    value, as 10.2's.
+  - A READ's content comes in UTF-16 little-endian, the client's own order,
+    then the RPA echoing the locator and the amount as a ub4.
+
+The Mirror serves sqlplus 9.2 with its 10.2 path at field version 2 (the
+session loop's, `parse_exec_oci` with the 9.2 form `_OCI_ALL8_9_2`). Its
+encoders write the forms above below 10.2:
+- the status from 10.2's fields (`_o9i_oer`), the RPA in place of 10.2's
+  frame, and 9.2's call end;
+- the describe (`_o9i_describe`), the row header and the DESCRIBE reply
+  (`_O9I_DESC_HEAD`, `_O9I_DESC_BLOCK`, `_O9I_DESC_TRAILER_FRAME`);
+- a LOB read's reply.
+
+The loop turns an OALL8 fetch into the TTI_FETCH 10.2 sends
+(`o9i_fetch_as_oci`), and marks it so its reply takes the OALL8's form. It also
+records whether a statement left a transaction open, which only 9.2's replies
+say.
+
+Where its replies differ from 11.2.0.2's:
+- the describe's preamble and time and the row header's pointer, which
+  11.2.0.2 fills, are zero;
+- the RPA's SCN is 0, and its cursor and the status's cursor and object offset
+  are the 10.2 path's, which keeps no cursors of its own;
+- a DML's status carries no rowid;
+- a LOB's locator is the Mirror's 10.2 form, 106 bytes, where 11.2.0.2 sends
+  86. sqlplus 9.2 echoes it without reading it;
+- a LOB fetch's status counts the call's rows, not the cursor's;
+- a row whose values repeat the row before's goes whole, where 11.2.0.2 names
+  the repeats in a bit vector.
+
+sqlplus's own startup queries go another way: `0x02` opens a cursor, `0x03`
+carries the SQL, then `0x47`, `0x05` and `0x08`. They are refused with
+ORA-03115, as the 10.2 path refuses a call it doesn't know. sqlplus then prints
+ORA-01001 and SP2-0557 at startup, and goes on.
 
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 
