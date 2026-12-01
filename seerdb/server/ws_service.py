@@ -40,7 +40,7 @@ from seerdb.server.service import (
     _serve_session_on,
     check_allowed_logon_version,
 )
-from seerdb.server.session import DEFAULT_ALLOWED_LOGON_VERSION
+from seerdb.server.session import DEFAULT_ALLOWED_LOGON_VERSION, Pre10gOptions
 
 if TYPE_CHECKING:
     import threading
@@ -91,6 +91,7 @@ class WsServer:
         allowed_origins: list[str] | None = None,
         protocol: str = 'tns',
         allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
+        pre10g: Pre10gOptions = Pre10gOptions(),
     ) -> None:
         _import_websockets()
         import threading
@@ -102,6 +103,7 @@ class WsServer:
         # Server's: the oldest client release whose login is taken (#2770).
         check_allowed_logon_version(allowed_logon_version)
         self._allowed_logon_version = allowed_logon_version
+        self._pre10g = pre10g
         self._backend_factory = backend_factory
         self._encryption = encryption
         self._field_version = field_version
@@ -182,6 +184,7 @@ class WsServer:
             field_version=self._field_version,
             tns_version=self._tns_version,
             allowed_logon_version=self._allowed_logon_version,
+            pre10g=self._pre10g,
         )
 
     def _handle_query(self, conn: Any, addr: tuple) -> None:
@@ -231,6 +234,7 @@ def serve_ws(
     allowed_origins: list[str] | None = None,
     protocol: str = 'tns',
     allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
+    pre10g: Pre10gOptions = Pre10gOptions(),
 ) -> None:
     """Run a Mirror WebSocket listener until interrupted."""
     server = WsServer(
@@ -245,6 +249,7 @@ def serve_ws(
         allowed_origins=allowed_origins,
         protocol=protocol,
         allowed_logon_version=allowed_logon_version,
+        pre10g=pre10g,
     )
     try:
         server.serve_forever()

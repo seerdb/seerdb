@@ -356,6 +356,26 @@ def test_pre10g_logins_are_opt_in(tmp_path: Path) -> None:
         build(['--config', bad, *pg], env=_USERS)
 
 
+def test_case_insensitive_pre10g_passwords_are_opt_in(tmp_path: Path) -> None:
+    # #2770: off by default; on from the command line or the config file, and
+    # only with pre-10g logins on, since it weakens their password check.
+    pg = ['postgres', 'dbname=mirror']
+    on = ['--allowed-logon-version', '8']
+    assert not build(pg, env=_USERS).pre10g.case_insensitive_passwords
+    assert not build([*on, *pg], env=_USERS).pre10g.case_insensitive_passwords
+    flag = ['--pre10g-case-insensitive-passwords']
+    assert build([*on, *flag, *pg], env=_USERS).pre10g.case_insensitive_passwords
+    config = _ini(
+        tmp_path,
+        '[server]\nallowed_logon_version = 8\n'
+        'pre10g_case_insensitive_passwords = yes\n',
+    )
+    launch = build(['--config', config, *pg], env=_USERS)
+    assert launch.pre10g.case_insensitive_passwords
+    with pytest.raises(SystemExit, match='needs allowed_logon_version 8'):
+        build([*flag, *pg], env=_USERS)
+
+
 @pytest.mark.parametrize(('given', 'warned'), [(10, False), (8, True)])
 def test_a_mirror_that_takes_pre10g_logins_says_so_at_startup(
     given: int, warned: bool, caplog: pytest.LogCaptureFixture
@@ -381,10 +401,12 @@ def test_the_server_hands_its_logon_version_to_each_session(
         return 'SCOTT'
 
     monkeypatch.setattr(service, 'serve_session', fake_session)
+    pre10g = service.Pre10gOptions(case_insensitive_passwords=True)
     server = service.Server(
         port=0,
         backend_factory=lambda: cast(Backend, _Closable()),
         allowed_logon_version=8,
+        pre10g=pre10g,
     )
     try:
         a, b = socket.socketpair()
@@ -393,6 +415,22 @@ def test_the_server_hands_its_logon_version_to_each_session(
     finally:
         server.close()
     assert seen['allowed_logon_version'] == 8
+    assert seen['pre10g'] == pre10g
+
+
+def test_a_mirror_that_ignores_pre10g_password_case_says_so(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server = service.Server(
+        port=0,
+        backend_factory=lambda: cast(Backend, _Closable()),
+        allowed_logon_version=8,
+        pre10g=service.Pre10gOptions(case_insensitive_passwords=True),
+    )
+    server.close()
+    with caplog.at_level('WARNING', logger='seerdb.server'):
+        server.serve_forever()
+    assert service.PRE10G_CASE_WARNING in caplog.text
 
 
 def test_the_ws_listener_is_off_by_default() -> None:

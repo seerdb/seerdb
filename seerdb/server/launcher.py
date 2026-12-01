@@ -17,6 +17,7 @@ the defaults; the command line wins. The config file is INI::
     port = 1521
     encryption = requested      ; accepted | requested | required (ANO)
     allowed_logon_version = 10  ; 8 also takes pre-10g clients' O3LOGON
+    ; pre10g_case_insensitive_passwords = no  ; yes: their passwords without case
     log_level = INFO
     ; tls_cert = server.pem     ; TCPS: the server's certificate chain
     ; tls_key = server.key      ;       and its private key
@@ -62,6 +63,7 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 
 from seerdb.server import lockout
 from seerdb.server.backend import Backend
+from seerdb.server.session import Pre10gOptions
 
 if TYPE_CHECKING:
     from seerdb.server.profile import Profile
@@ -70,6 +72,7 @@ _ENCRYPTION = ('accepted', 'requested', 'required')
 # seerdb.server.session's ALLOWED_LOGON_VERSIONS, as the strings an option
 # carries (#2770).
 _ALLOWED_LOGON_VERSIONS = ('8', '10')
+_PRE10G_LOGON = 8
 _BACKENDS = ('postgres', 'passthrough')
 
 
@@ -168,8 +171,9 @@ class Launch:
     # Failed logins in a row that lock a name (GHSA-742q-fjfr-w5x3); 0 never.
     failed_login_attempts: int = 10
     # The oldest client release whose login is taken (#2770): 10, or 8 for
-    # pre-10g clients' O3LOGON.
+    # pre-10g clients' O3LOGON; and how such a client is served.
     allowed_logon_version: int = 10
+    pre10g: Pre10gOptions = field(default_factory=Pre10gOptions)
     # A deprecated option or key the command line or the config file gave
     # (#1863), each to be logged as the Mirror starts.
     warnings: list[str] = field(default_factory=list)
@@ -261,6 +265,14 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         help='the oldest client release whose login is taken: 10 (default), or 8 '
         'to also take the DES-based O3LOGON of JDBC thin 9.2 and older clients',
+    )
+    parser.add_argument(
+        '--pre10g-case-insensitive-passwords',
+        action='store_true',
+        default=None,
+        help="with --allowed-logon-version 8, compare a pre-10g client's password "
+        'without case, as servers before 11g did, for clients that upper-case it '
+        '(the ODBC driver 8.1.7); weakens the check, off by default',
     )
     commands = parser.add_subparsers(dest='command', metavar='BACKEND')
     postgres = commands.add_parser('postgres', help='serve from PostgreSQL')
@@ -426,6 +438,20 @@ def build(
             f'allowed_logon_version must be {" or ".join(_ALLOWED_LOGON_VERSIONS)}'
         )
     allowed_logon_version = int(logon)
+    # A pre-10g client's password compared without case (#2770): it weakens the
+    # check, so the operator asks for it, and only with pre-10g logins on.
+    case_insensitive = _flag(
+        option(
+            args.pre10g_case_insensitive_passwords,
+            server,
+            'pre10g_case_insensitive_passwords',
+            'no',
+        )
+    )
+    if case_insensitive and allowed_logon_version != _PRE10G_LOGON:
+        raise SystemExit(
+            'pre10g_case_insensitive_passwords needs allowed_logon_version 8'
+        )
     # The WebSocket listener (#1988/#1989): a port beside the TCP one, and a
     # browser Origin allow-list (--ws-origin, or a comma-separated ws_origins).
     ws = option(args.ws_port, server, 'ws_port', '')
@@ -526,6 +552,7 @@ def build(
             query_ws_port=query_ws_port,
             failed_login_attempts=attempts,
             allowed_logon_version=allowed_logon_version,
+            pre10g=Pre10gOptions(case_insensitive_passwords=case_insensitive),
             warnings=warnings,
         )
 
@@ -588,6 +615,7 @@ def build(
         query_ws_port=query_ws_port,
         failed_login_attempts=attempts,
         allowed_logon_version=allowed_logon_version,
+        pre10g=Pre10gOptions(case_insensitive_passwords=case_insensitive),
         warnings=warnings,
     )
     if field_version is None:
@@ -663,6 +691,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 allowed_origins=launch.ws_origins,
                 protocol=ws_protocol,
                 allowed_logon_version=launch.allowed_logon_version,
+                pre10g=launch.pre10g,
             )
             ws_servers.append(server)
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -675,6 +704,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             ssl_context=launch.ssl_context,
             max_sessions=launch.max_sessions,
             allowed_logon_version=launch.allowed_logon_version,
+            pre10g=launch.pre10g,
         )
     finally:
         for server in ws_servers:

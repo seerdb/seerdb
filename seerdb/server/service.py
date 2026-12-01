@@ -24,6 +24,7 @@ from seerdb.server.framing import PacketStream, listen_socket
 from seerdb.server.session import (
     ALLOWED_LOGON_VERSIONS,
     DEFAULT_ALLOWED_LOGON_VERSION,
+    Pre10gOptions,
     serve_session,
 )
 
@@ -34,6 +35,11 @@ PRE10G_LOGON_WARNING = (
     'allowed_logon_version 8: pre-10g clients may log in with O3LOGON, which '
     'protects the password with DES under the old DES password hash; a captured '
     'login can be cracked offline'
+)
+# And when it compares their passwords without case.
+PRE10G_CASE_WARNING = (
+    "pre10g_case_insensitive_passwords: a pre-10g client's password is compared "
+    'without case, so fewer guesses find it'
 )
 
 
@@ -64,6 +70,7 @@ def _serve_session_on(
     field_version: int,
     tns_version: int | None,
     allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
+    pre10g: Pre10gOptions = Pre10gOptions(),
 ) -> None:
     """Open a backend, run one framed TNS session on ``client``, and clean up.
 
@@ -80,6 +87,7 @@ def _serve_session_on(
             field_version=field_version,
             tns_version=tns_version,
             allowed_logon_version=allowed_logon_version,
+            pre10g=pre10g,
         )
         logger.info('%s:%s session ended (%s)', addr[0], addr[1], user)
     except Exception:
@@ -124,11 +132,13 @@ class Server:
         ssl_context: ssl.SSLContext | None = None,
         max_sessions: int | None = None,
         allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
+        pre10g: Pre10gOptions = Pre10gOptions(),
     ) -> None:
         # The oldest client release whose login is taken (#2770): 10 refuses a
-        # pre-10g client's O3LOGON, 8 serves it.
+        # pre-10g client's O3LOGON, 8 serves it; and how it is served.
         check_allowed_logon_version(allowed_logon_version)
         self._allowed_logon_version = allowed_logon_version
+        self._pre10g = pre10g
         self._backend_factory = backend_factory
         # How many connections are served at once (GHSA-5827-wqfh-x2v3); one
         # more is closed as it arrives. None serves any number, as before.
@@ -158,6 +168,8 @@ class Server:
         logger.warning(_PROVISIONAL_NOTICE)
         if self._allowed_logon_version < DEFAULT_ALLOWED_LOGON_VERSION:
             logger.warning(PRE10G_LOGON_WARNING)
+            if self._pre10g.case_insensitive_passwords:
+                logger.warning(PRE10G_CASE_WARNING)
         logger.info(
             'Mirror listening on %s:%d%s',
             self.host,
@@ -212,6 +224,7 @@ class Server:
             field_version=self._field_version,
             tns_version=self._tns_version,
             allowed_logon_version=self._allowed_logon_version,
+            pre10g=self._pre10g,
         )
 
     def close(self) -> None:
@@ -231,6 +244,7 @@ def serve(
     ssl_context: ssl.SSLContext | None = None,
     max_sessions: int | None = None,
     allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
+    pre10g: Pre10gOptions = Pre10gOptions(),
 ) -> None:
     """Run a Mirror server until interrupted — the one-call convenience."""
     server = Server(
@@ -243,6 +257,7 @@ def serve(
         ssl_context=ssl_context,
         max_sessions=max_sessions,
         allowed_logon_version=allowed_logon_version,
+        pre10g=pre10g,
     )
     try:
         server.serve_forever()

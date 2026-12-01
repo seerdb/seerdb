@@ -254,6 +254,42 @@ def test_0x54_and_version_are_answered_as_11_2_answers_them() -> None:
     assert version == replies[_VERSION]
 
 
+# The ODBC driver 8.1.7's VERSION call, in a TTI_80SES piggyback, with a 64-byte
+# buffer for the banner, and 10.2.0.5's reply: its banner cut to 64 bytes, one
+# length byte before it, then its release, 10.2.0.5, and the call's end
+# (captured from the 8i VM through tools/capture_proxy.py, 2026-12-01).
+_ODBC_VERSION_CALL = bytes.fromhex('116b0499000000f8a0000001000000033b0501400000000101')
+_ODBC_VERSION_REPLY_10G = (
+    bytes.fromhex('08400040')
+    + b'Oracle Database 10g Enterprise Edition Release 10.2.0.5.0 - 64bi'
+    + bytes.fromhex('0005200a09')
+)
+
+
+def test_the_odbc_drivers_version_call_gets_a_banner_cut_to_its_buffer() -> None:
+    # #2770: answered as 10.2.0.5 answers it, with 11.2.0.2's banner and
+    # release, where the whole banner, 73 bytes in 8i's chunks, made the
+    # driver break and give up.
+    session = _Sqlplus81()
+    calls = _calls(_SESSION)
+    theirs = _replies(_SESSION)[_VERSION]
+    try:
+        _, auth = session.log_in()
+        session.call(auth)
+        session.call(calls[_SESSION_CALL])
+        version = session.call(_ODBC_VERSION_CALL)
+        session.log_off()
+    finally:
+        session.close()
+    # 11.2.0.2's banner, its first 64-byte chunk to sqlplus, and its release.
+    (banner, release) = (theirs[5:69], theirs[-4:-1])
+    assert theirs[3:5] == b'\xfe\x40'
+    assert release == bytes.fromhex('02200b')
+    reply_10g = _ODBC_VERSION_REPLY_10G
+    assert version == reply_10g[:4] + banner + b'\x00' + release + b'\x09'
+    assert len(version) == len(reply_10g)
+
+
 def test_a_wrong_password_is_refused_as_11_2_refuses_it() -> None:
     session = _Sqlplus81()
     theirs = next(
