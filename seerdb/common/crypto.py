@@ -150,18 +150,15 @@ def o5logon(
     if (Salt is None) and (DerivedSalt is None):
         KeySess = des_verifier(User, Password) + bytes(8)
         return o5logon0(Sess, KeySess, None, None, Password, 128, SderCount)
-    # 128 bits
+    # The same legacy DES verifier on a 12.1+ server, which allows legacy logons
+    # (SQLNET.ALLOWED_LOGON_VERSION_SERVER of 11 or lower): AUTH_VFR_DATA is
+    # empty, flagged 0x0939, and the challenge adds a CSK salt. The AES key is
+    # the 10g one; the session key is combined and derived as the modern paths
+    # do, with that salt, at 128 bits (measured live against 18.4, #2908). This
+    # branch used to key DES with all but the last block of the first pass and
+    # raised for every password.
     if (Salt is None) and (DerivedSalt is not None):
-        IVec = bytes(8)
-        CliPass = norm(User + Password)
-
-        cipher = DES.new(unhexlify('0123456789ABCDEF'), DES.MODE_CBC, IVec)
-        Rest1 = cipher.encrypt(CliPass)
-
-        cipher = DES.new(Rest1[:-8], DES.MODE_CBC, IVec)
-        Rest2 = cipher.encrypt(CliPass)
-
-        KeySess = Rest2[:-8] + bytes(8)
+        KeySess = des_verifier(User, Password) + bytes(8)
         return o5logon0(Sess, KeySess, DerivedSalt, None, Password, 128, SderCount)
     # 192 bits
     elif (Salt is not None) and (DerivedSalt is None):
@@ -352,7 +349,13 @@ def conn_key(
         if DerivedSalt is None:
             return md5(Data).digest()
         else:
-            return pbkdf2_hmac('sha512', hexlify(Data), DerivedSalt, SderCount)
+            # The legacy verifier on a 12.1+ server (#2908): the modern
+            # derivation, the key material's UPPERCASE hex as for 192 and 256
+            # bits, cut to AES-128's 16 bytes. Lowercase hex, or the full
+            # 64-byte digest, is refused (measured live against 18.4).
+            return pbkdf2_hmac(
+                'sha512', hexlify(Data).upper(), DerivedSalt, SderCount, dklen=16
+            )
     elif Bits == 192:
         if DerivedSalt is None:
             return md5(Data[0:16]).digest() + md5(Data[16:24]).digest()[0:8]
