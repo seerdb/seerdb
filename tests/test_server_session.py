@@ -2247,7 +2247,9 @@ def test_oci_commit_and_rollback_calls_run_on_the_backend() -> None:
         def commit(self) -> None:
             self.ran.append('commit')
             if len(self.ran) == 3:
-                raise BackendError('ORA-02091: transaction rolled back', ora_code=2091)
+                # The message alone, as a backend raises it: the Mirror
+                # writes the code before it.
+                raise BackendError('transaction rolled back', ora_code=2091)
 
         def rollback(self) -> None:
             self.ran.append('rollback')
@@ -2257,7 +2259,64 @@ def test_oci_commit_and_rollback_calls_run_on_the_backend() -> None:
     assert _serve_oci_session(stream, backend, 'PYO') == 'PYO'
     assert backend.ran == ['commit', 'rollback', 'commit']
     assert stream.sent[:2] == [encode_commit_status_oci(1), encode_commit_status_oci(2)]
-    assert b'ORA-02091' in stream.sent[2]
+    assert stream.sent[2].count(b'ORA-02091') == 1
+    assert b'ORA-02091: transaction rolled back' in stream.sent[2]
+
+
+def test_an_oci_errors_code_comes_once() -> None:
+    # encode_error_oci writes `ORA-<code>: ` before the text it is given; the
+    # callers that passed the prefix too sent sqlplus `ORA-03115: ORA-03115:`.
+    # Each of them, its error carrying its code once.
+    import re
+
+    from seerdb.server.backend import BackendError
+    from seerdb.server.session import (
+        _answer_changepassword_oci,
+        _answer_txn_oci,
+        _OciSequence,
+        _refuse_unhandled_oci,
+    )
+
+    class _Stream:
+        def __init__(self) -> None:
+            self.sent: list[bytes] = []
+
+        def write_packet(self, _ptype: int, body: bytes, **_kw: Any) -> None:
+            self.sent.append(body)
+
+    def once(body: bytes) -> bool:
+        codes = re.findall(rb'ORA-\d{5}', body)
+        return len(codes) == 1
+
+    def failing(exc: Exception) -> Any:
+        def call(*_args: Any) -> None:
+            raise exc
+
+        return call
+
+    stream: Any = _Stream()
+    _refuse_unhandled_oci(stream, 'OCI call 0341', _OciSequence())
+    # A changepassword with no session key, one that can't be read, and one
+    # the backend refuses with its own error or with another exception.
+    no_key: Any = type('B', (), {'change_password': failing(RuntimeError())})()
+    _answer_changepassword_oci(stream, no_key, b'', None, 'PYO', _OciSequence())
+    _answer_changepassword_oci(
+        stream, no_key, b'\x03\x73', b'k' * 32, 'PYO', _OciSequence()
+    )
+    # And a commit that fails with something other than an ORA error.
+    commit_fails: Any = type('B', (), {'commit': failing(RuntimeError('lost'))})()
+    _answer_txn_oci(stream, commit_fails, _OciSequence(), commit=True)
+    rolled_back: Any = type(
+        'B', (), {'commit': failing(BackendError('rolled back', ora_code=2091))}
+    )()
+    _answer_txn_oci(stream, rolled_back, _OciSequence(), commit=True)
+    assert len(stream.sent) == 5
+    assert [once(body) for body in stream.sent] == [True] * 5
+    assert b'ORA-03115: unsupported network datatype' in stream.sent[0]
+    assert b'ORA-01031: password change not supported' in stream.sent[1]
+    assert b'ORA-01017: invalid credential' in stream.sent[2]
+    assert b'ORA-00600: backend error: lost' in stream.sent[3]
+    assert b'ORA-02091: rolled back' in stream.sent[4]
 
 
 def test_an_error_with_no_position_points_sqlplus_at_column_0() -> None:

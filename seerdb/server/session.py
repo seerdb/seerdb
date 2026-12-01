@@ -1904,8 +1904,8 @@ def _refuse_unhandled_oci(stream: PacketStream, what: str, seq: _OciSequence) ->
         TNS_DATA,
         encode_error_oci(
             ORA_UNSUPPORTED_NETWORK_DATATYPE,
-            f'ORA-{ORA_UNSUPPORTED_NETWORK_DATATYPE:05d}: unsupported network datatype or '
-            f'representation ({what})',
+            # The text alone: the encoder writes the code before it.
+            f'unsupported network datatype or representation ({what})',
             sequence=seq.next(),
         ),
     )
@@ -3821,7 +3821,7 @@ def _answer_query_oci(
                 TNS_DATA,
                 encode_error_oci(
                     ORA_INVALID_LOB_LOCATOR,
-                    'ORA-22275: invalid LOB locator specified',
+                    'invalid LOB locator specified',
                     sequence=seq.next(),
                 ),
             )
@@ -6669,7 +6669,7 @@ def _answer_changepassword_oci(
             TNS_DATA,
             encode_error_oci(
                 ORA_INSUFFICIENT_PRIVILEGES,
-                f'ORA-{ORA_INSUFFICIENT_PRIVILEGES:05d}: password change not supported',
+                'password change not supported',
                 sequence=seq.next(),
             ),
         )
@@ -6684,7 +6684,7 @@ def _answer_changepassword_oci(
             TNS_DATA,
             encode_error_oci(
                 ORA_INVALID_USERNAME_PASSWORD,
-                f'ORA-{ORA_INVALID_USERNAME_PASSWORD:05d}: invalid credential',
+                'invalid credential',
                 sequence=seq.next(),
             ),
         )
@@ -6694,7 +6694,7 @@ def _answer_changepassword_oci(
     except BackendError as err:
         stream.write_packet(
             TNS_DATA,
-            encode_error_oci(err.ora_code, err.ora_message, sequence=seq.next()),
+            encode_error_oci(err.ora_code, str(err), sequence=seq.next()),
         )
         return
     except Exception as exc:
@@ -6702,9 +6702,7 @@ def _answer_changepassword_oci(
         stream.write_packet(
             TNS_DATA,
             encode_error_oci(
-                ORA_INTERNAL_ERROR,
-                f'ORA-{ORA_INTERNAL_ERROR:05d}: backend error: {exc}',
-                sequence=seq.next(),
+                ORA_INTERNAL_ERROR, f'backend error: {exc}', sequence=seq.next()
             ),
         )
         return
@@ -6764,9 +6762,7 @@ def _answer_txn_oci(
     except Exception as exc:  # noqa: BLE001 - the session survives it
         logger.warning('backend raised a non-ORA error: %s', exc)
         response = encode_error_oci(
-            ORA_INTERNAL_ERROR,
-            f'ORA-{ORA_INTERNAL_ERROR:05d}: backend error: {exc}',
-            sequence=seq.next(),
+            ORA_INTERNAL_ERROR, f'backend error: {exc}', sequence=seq.next()
         )
     else:
         response = encode_commit_status_oci(seq.next())
