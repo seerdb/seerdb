@@ -246,20 +246,30 @@ def make_o3logon_challenge(
     return session, o3logon_sesskey(verifier, session).hex().upper().encode('ascii')
 
 
-def verify_o3logon_password(session: bytes, field: bytes, password: str) -> bool:
+def verify_o3logon_password(
+    session: bytes, field: bytes, password: str, *, case_insensitive: bool = False
+) -> bool:
     """True if a client's O3LOGON password field proves it holds ``password``.
 
     The field is the hex of the password DES-encrypted under the session key,
     then one digit for the zero bytes that padded it. The DES verifier ignores
     case, but the password inside does not, and it is compared as it is: the
     Mirror's passwords stay case-sensitive, as 11g's are by default.
+
+    ``case_insensitive`` compares both upper-cased, as a server before 11g
+    does, for a client that upper-cases the password it sends, such as the
+    ODBC driver 8.1.7 (--pre10g-case-insensitive-passwords, #2770). It weakens
+    the check, so it is the operator's choice, never the default.
     """
     try:
         text = field.decode('ascii')
         plain = o3logon_password(session, unhexlify(text[:-1]), int(text[-1]))
     except (ValueError, IndexError):
         return False
-    return hmac.compare_digest(plain, password.encode('utf-8'))
+    expected = password.encode('utf-8')
+    if case_insensitive:
+        (plain, expected) = (plain.upper(), expected.upper())
+    return hmac.compare_digest(plain, expected)
 
 
 def encode_o3logon_sesskey_oci(key: bytes) -> bytes:

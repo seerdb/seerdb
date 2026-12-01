@@ -134,6 +134,18 @@ def test_another_password_does_not(password: str) -> None:
     assert not verify_o3logon_password(_captured_session(), field, password)
 
 
+@pytest.mark.parametrize('password', ['PYO123', 'Pyo123'])
+def test_only_the_case_insensitive_check_takes_another_case(password: str) -> None:
+    # --pre10g-case-insensitive-passwords (#2770): both sides upper-cased, as
+    # a server before 11g compares them, for the ODBC driver 8.1.7.
+    field = bytes(decode_o3logon_call(_PASSWORD_CALL)['password'])
+    session = _captured_session()
+    assert not verify_o3logon_password(session, field, password)
+    assert verify_o3logon_password(session, field, password, case_insensitive=True)
+    # A different password still isn't one.
+    assert not verify_o3logon_password(session, field, 'PYO12', case_insensitive=True)
+
+
 @pytest.mark.parametrize(
     'field', [b'', b'2', b'XYZ2', b'0011223344556677', b'00112233445566778']
 )

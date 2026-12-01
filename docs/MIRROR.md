@@ -403,6 +403,7 @@ to its upstream, whose own listener decides.
 | `--max-sessions` | no limit | serve at most this many connections at once; one more is closed as it arrives (see *Resource limits*) |
 | `--failed-login-attempts` | `10` | lock a user name after this many failed logins in a row; `0` never locks (see *Accounts*) |
 | `--allowed-logon-version` | `10` | the oldest client release whose login is taken, as Oracle's `SQLNET.ALLOWED_LOGON_VERSION_SERVER`: `10`, or `8` to also take the DES-based O3LOGON of JDBC thin 9.2 (see *Security* and *Known limits*) |
+| `--pre10g-case-insensitive-passwords` | off | with `--allowed-logon-version 8`, compare a pre-10g client's password without case, as Oracle's `SEC_CASE_SENSITIVE_LOGON = FALSE` does, for the ODBC driver 8.1.7, which upper-cases it (see *Security*) |
 | `--service NAME` | the backend's own | a service name served besides the database's or the upstream's; repeatable (see *Starting one*) |
 | `--ws-port` | | also serve the seerdb WebSocket transport on this port (see *The WebSocket listener*) |
 | `--ws-origin` | | a browser origin the WebSocket listeners admit; repeatable |
@@ -451,6 +452,7 @@ log_level = INFO
 ; max_sessions = 200
 ; failed_login_attempts = 10
 ; allowed_logon_version = 10
+; pre10g_case_insensitive_passwords = no
 ; ws_port = 1531
 ; ws_origins = https://app.example.com, https://admin.example.com
 ; query_ws_port = 1532
@@ -1088,6 +1090,15 @@ model until the review closes.
   passthrough, the exposure is on the client's link to the Mirror alone: the
   Mirror logs in to the upstream with its own, modern login. Use TLS on that
   link if you turn it on.
+- **Pre-10g passwords keep their case.** A password is compared as it was
+  set, as 11g compares it by default. The ODBC driver 8.1.7 upper-cases the
+  password it sends, so a password with lower-case letters fails from it with
+  ORA-01017. `--pre10g-case-insensitive-passwords` (config key
+  `pre10g_case_insensitive_passwords`) compares a pre-10g client's password
+  without case, as Oracle does at `SEC_CASE_SENSITIVE_LOGON = FALSE`. It is
+  off by default and takes `--allowed-logon-version 8`; it weakens the check,
+  since fewer guesses find a password, and the Mirror says so in its log as it
+  starts. Modern clients' logins keep their case either way.
 - **Passwords:**
   - The Mirror holds each one as it is, because O5LOGON needs it. Keep the
     config file readable by the Mirror's account only, and keep the auth table

@@ -22496,13 +22496,57 @@ def encode_o9i_session_reply(SessionId: int, SerialNum: int) -> bytes:
     )
 
 
-def encode_o9i_version_reply(Banner: bytes, Release: int) -> bytes:
+def encode_o9i_version_reply(
+    Banner: bytes, Release: int, Limit: int | None = None
+) -> bytes:
     """The reply to sqlplus 9.2's VERSION: the banner and the packed release,
     as :func:`encode_version_banner_oci` writes them for 10.2, then the
     call's end, where 10.2's has a status with a sequence and a capability
-    level (captured)."""
+    level (captured). ``Limit``, the buffer the call passes for the banner
+    (:func:`o9i_version_banner_limit`), cuts a longer one to fit, as 10.2.0.5
+    cuts its banner to the ODBC driver 8.1.7's 64 bytes (captured, #2770)."""
     Packed = _oci_version_trailer(Release)[: -len(_OCI_VERSION_CAPS)]
+    if Limit is not None:
+        Banner = Banner[:Limit]
     return _oci_banner(Banner) + Packed + encode_o9i_call_end()
+
+
+# The VERSION call of sqlplus 9.2 and of OCI 8.1.7: whether it passes a
+# buffer for the banner and the buffer's length, then pointers for the release
+# (captured). sqlplus passes 1500 bytes at 9.2 and 500 at 8.1.7, the ODBC
+# driver 8.1.7 64; the driver makes the call in a TTI_80SES piggyback (#2770).
+_O9I_VERSION_CALL: wire_schema.Schema = (
+    ('const', bytes([TTI_FUN, TTI_VERSION])),
+    ('u8', 'seq'),
+    ('ptr', 'banner_present'),
+    ('n4', 'banner_length'),
+)
+_O9I_VERSION_CALL_FROM_OCI = wire_schema.compile_decoder(_O9I_VERSION_CALL, _OCI)
+_O9I_VERSION_CALL_FROM_O8I = wire_schema.compile_decoder(_O9I_VERSION_CALL, _O8I)
+
+
+def o9i_version_call(Body: bytes) -> bytes | None:
+    """A pre-10g OCI client's VERSION call, out of the TTI_80SES piggyback the
+    ODBC driver 8.1.7 wraps it in, or None for a message that is not one."""
+    if Body[:2] == oci.OCI_PIGGYBACK_80SES:
+        Body = Body[_OCI_80SES_FIXED:]
+    return Body if Body[:2] == bytes([TTI_FUN, TTI_VERSION]) else None
+
+
+def o9i_version_banner_limit(Call: bytes) -> int | None:
+    """The length of the buffer a VERSION call (:func:`o9i_version_call`)
+    passes for the banner, at 8i's widths in an 8i session, or None when it
+    passes none or can't be read."""
+    Decode = (
+        _O9I_VERSION_CALL_FROM_O8I
+        if _OCI_8I_SESSION.get()
+        else _O9I_VERSION_CALL_FROM_OCI
+    )
+    try:
+        Fields = Decode(Call)[0]
+    except (Truncated, ValueError, IndexError):
+        return None
+    return Fields['banner_length'] if Fields['banner_present'] else None
 
 
 # sqlplus 9.2's own queries at startup (SELECT USER FROM DUAL, its PRODUCT_PRIVS

@@ -26,7 +26,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from secrets import token_bytes
 from typing import NoReturn, ParamSpec, TypeVar
 
@@ -217,6 +217,8 @@ from seerdb.common.tns import (
     o7_fit_columns,
     o7_lob_locator_serial,
     o9i_fetch_as_oci,
+    o9i_version_banner_limit,
+    o9i_version_call,
     object_lob_contents,
     oci_is_xmltype,
     oci_lob_contents,
@@ -619,6 +621,19 @@ DEFAULT_ALLOWED_LOGON_VERSION = 10
 ALLOWED_LOGON_VERSIONS = (_PRE10G_LOGON_VERSION, DEFAULT_ALLOWED_LOGON_VERSION)
 
 
+@dataclass(frozen=True)
+class Pre10gOptions:
+    """How the Mirror serves clients from before 10g once
+    ``allowed_logon_version`` takes them (#2770), each a launcher option and
+    off by default, since each departs from what 11g does.
+
+    ``case_insensitive_passwords``: an O3LOGON password compared upper-cased,
+    as a server before 11g compares it, for a client that upper-cases the
+    password it sends, such as the ODBC driver 8.1.7. It weakens the check."""
+
+    case_insensitive_passwords: bool = False
+
+
 def handle_login(
     stream: PacketStream,
     backend: Backend,
@@ -630,13 +645,15 @@ def handle_login(
     tns_version: int | None = None,
     identity: 'ServerIdentity | None' = None,
     allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
+    pre10g: Pre10gOptions = Pre10gOptions(),
 ) -> tuple[str, bool, bytes | None, int | None, int]:
     """Run the server side of the handshake + O5LOGON.
 
     ``allowed_logon_version`` is the oldest client release whose login the Mirror
     takes, as Oracle's ``SQLNET.ALLOWED_LOGON_VERSION_SERVER`` (#2770): 10, the
     default, refuses a pre-10g client's O3LOGON with ORA-28040; 8 serves it, and
-    the login returns a ``negotiated`` field version of 2.
+    the login returns a ``negotiated`` field version of 2. ``pre10g`` is how such
+    a client is served (:class:`Pre10gOptions`).
 
     Returns ``(username, is_sqlplus, conn_key, negotiated, session_id)`` — the
     second flag says whether
@@ -771,7 +788,12 @@ def handle_login(
     if not sqlplus and is_pre10g_thin_dty(after_pro):
         if allowed_logon_version > _PRE10G_LOGON_VERSION:
             _refuse_pre10g_login(stream)
-        user = _handle_o3logon_login(stream, backend, request.service_name)
+        user = _handle_o3logon_login(
+            stream,
+            backend,
+            request.service_name,
+            case_insensitive=pre10g.case_insensitive_passwords,
+        )
         return user, False, None, FIELD_VERSION_9_2, 0
     # What this Mirror presents stays in force for the fields a server writes
     # by its own release, whatever the client negotiated (#1145).
@@ -839,10 +861,10 @@ def handle_login(
             # that: sqlplus 11.2 at a 12.1 Mirror cannot use the 12c-band login
             # and failed with ORA-28041 (#1291). A higher one keeps the Mirror's.
             # sqlplus 8.1.7 names none, and speaks 9.2's, 2, in 8i's widths.
-            pre10g = offers is not None or (
+            pre10g_client = offers is not None or (
                 client_field_version(capabilities) == FIELD_VERSION_9_2
             )
-            if pre10g and allowed_logon_version > _PRE10G_LOGON_VERSION:
+            if pre10g_client and allowed_logon_version > _PRE10G_LOGON_VERSION:
                 _refuse_oci_pre10g_login(stream)
             spoken = (
                 FIELD_VERSION_9_2
@@ -887,7 +909,13 @@ def handle_login(
     ).decode('utf-8')
     if sqlplus and field_version < FIELD_VERSION_10_2:
         # sqlplus 9.2, which logs in with O3LOGON (#2770).
-        _handle_oci_o3logon_login(stream, backend, user, request.service_name)
+        _handle_oci_o3logon_login(
+            stream,
+            backend,
+            user,
+            request.service_name,
+            case_insensitive=pre10g.case_insensitive_passwords,
+        )
         return user, True, None, field_version, 0
     # Hand the client's declared session identity to the backend BEFORE it
     # authenticates: that is where a passthrough opens its upstream connection,
@@ -1472,7 +1500,11 @@ def _o3logon_call(stream: PacketStream, function: int, what: str) -> dict:
 
 
 def _handle_o3logon_login(
-    stream: PacketStream, backend: Backend, service_name: str | None
+    stream: PacketStream,
+    backend: Backend,
+    service_name: str | None,
+    *,
+    case_insensitive: bool = False,
 ) -> str:
     """Log JDBC thin 9.2 in with O3LOGON, as 11.2.0.2 does (#2770); returns
     the user. Its DTY is answered at field version 2, its TTI_3LOGA with a
@@ -1480,7 +1512,8 @@ def _handle_o3logon_login(
     A wrong password, an unknown name or a locked one is refused as 11.2.0.2
     refuses them, after a break and a reset. As in the O5LOGON login, a name
     that is no account's is challenged with a decoy secret and refused at the
-    same point as a wrong password."""
+    same point as a wrong password. ``case_insensitive``: the password compared
+    upper-cased (Pre10gOptions)."""
     stream.write_packet(TNS_DATA, encode_fv2_dty_reply())
     call = _o3logon_call(stream, TTI_3LOGA, 'O3LOGON session key')
     user = bytes(call['user']).decode('utf-8')
@@ -1513,7 +1546,7 @@ def _handle_o3logon_login(
     stream.write_packet(TNS_DATA, encode_o3logon_sesskey_reply(key))
     call = _o3logon_call(stream, TTI_3LOGON, 'O3LOGON password')
     if not known or not verify_o3logon_password(
-        session, bytes(call['password']), secret
+        session, bytes(call['password']), secret, case_insensitive=case_insensitive
     ):
         time.sleep(lockout.failed(user))
         _deny_login(
@@ -1536,13 +1569,20 @@ def _handle_o3logon_login(
 
 
 def _handle_oci_o3logon_login(
-    stream: PacketStream, backend: Backend, user: str, service_name: str | None
+    stream: PacketStream,
+    backend: Backend,
+    user: str,
+    service_name: str | None,
+    *,
+    case_insensitive: bool = False,
 ) -> None:
     """Log sqlplus 9.2 in, as 11.2.0.2 does (#2770): OCI's 0x76 and 0x73, its
     0x76 already read, with O3LOGON inside. The 0x76 is answered with the
     session key, and the 0x73, which carries the password, with the result.
     11.2.0.2 gives sqlplus 9.2 a 16-byte key; it takes the 8-byte one JDBC thin
-    9.2 gets. Refusals and the decoy secret are as in the other logins."""
+    9.2 gets. Refusals and the decoy secret are as in the other logins.
+    ``case_insensitive``: the password compared upper-cased (Pre10gOptions),
+    for the ODBC driver 8.1.7, which sends it upper-cased."""
     if lockout.is_locked(user):
         _deny_login(
             stream,
@@ -1566,7 +1606,10 @@ def _handle_oci_o3logon_login(
     except (IndexError, Truncated, ValueError) as exc:
         raise InterfaceError(f'unreadable AUTH call: {exc}') from None
     if not known or not verify_o3logon_password(
-        session, pairs.get(b'AUTH_PASSWORD', b''), secret
+        session,
+        pairs.get(b'AUTH_PASSWORD', b''),
+        secret,
+        case_insensitive=case_insensitive,
     ):
         time.sleep(lockout.failed(user))
         _deny_login(
@@ -1859,6 +1902,7 @@ def serve_session(
     min_field_version: int = FIELD_VERSION_10_2,
     tns_version: int | None = None,
     allowed_logon_version: int = DEFAULT_ALLOWED_LOGON_VERSION,
+    pre10g: Pre10gOptions = Pre10gOptions(),
 ) -> str:
     """Log a client in, then answer its queries until it disconnects.
 
@@ -1878,7 +1922,8 @@ def serve_session(
     opinion. Read off the raw backend before it is wrapped.
 
     ``allowed_logon_version`` is :func:`handle_login`'s: at 8 a pre-10g client
-    is logged in, and served by a loop of its own (#2770).
+    is logged in, and served by a loop of its own (#2770); ``pre10g`` is how
+    (:class:`Pre10gOptions`).
     """
     if allowed_logon_version not in ALLOWED_LOGON_VERSIONS:
         raise ValueError(
@@ -1910,6 +1955,7 @@ def serve_session(
         tns_version=tns_version,
         identity=identity,
         allowed_logon_version=allowed_logon_version,
+        pre10g=pre10g,
     )
     stream.settimeout(None)
     stream.allow_session_messages()
@@ -3163,17 +3209,25 @@ def _serve_oci_session(
         if packet_type != TNS_DATA:
             continue
         watch.arm()
-        if (
+        pre10g_version = (
+            o9i_version_call(body)
+            if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
+            else None
+        )
+        if pre10g_version is not None or (
             _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
-            and body[:1] == bytes([TTI_FUN])
-            and body[1:2] in (bytes([_O9I_SESSION_CALL]), bytes([TTI_VERSION]))
+            and body[:2] == bytes([TTI_FUN, _O9I_SESSION_CALL])
         ):
-            # sqlplus 9.2's 0x54 and VERSION, as 11.2.0.2 answers them (#2770).
-            if body[1] == _O9I_SESSION_CALL:
+            # sqlplus 9.2's 0x54 and VERSION, as 11.2.0.2 answers them (#2770);
+            # the ODBC driver 8.1.7's VERSION too, in a piggyback, its banner
+            # cut to the buffer it passes.
+            if pre10g_version is None:
                 reply = encode_o9i_session_reply(*o3logon_session_ids())
             else:
                 reply = encode_o9i_version_reply(
-                    IDENTITY_11_2.banner, IDENTITY_11_2.version_no
+                    IDENTITY_11_2.banner,
+                    IDENTITY_11_2.version_no,
+                    o9i_version_banner_limit(pre10g_version),
                 )
             stream.write_packet(TNS_DATA, reply)
             continue
