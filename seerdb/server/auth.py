@@ -71,6 +71,7 @@ from seerdb.common.tns import (
     decode_auth_head,
     decode_auth_oci,
     decode_auth_oci_head,
+    decode_fast_auth,
     decode_kv,
     decode_ub4,
     encode_auth_pair_oci,
@@ -643,24 +644,13 @@ def parse_client_identity(
 
 def find_fast_auth_osesskey(body: bytes, field_version: int) -> int:
     """Offset of the OSESSKEY (phase-one auth) message inside a client FAST_AUTH
-    bundle — the server counterpart of the client's ``find_fast_auth_rpa``. The
-    bundle is a ``0x22`` header, the PRO message, five bytes, a version byte, the
-    DTY message, then the OSESSKEY as the tail (§20). The OSESSKEY leads with
-    ``TTI_FUN TTI_SESS`` (``03 76``), but the DTY type table carries those bytes
-    too, so accept the first ``03 76`` whose :func:`parse_osesskey` yields a
-    plausible (printable, non-empty) username rather than trusting the position.
-    """
-    marker = bytes([TTI_FUN, TTI_SESS])
-    for off in range(len(body) - 1):
-        if body[off : off + 2] != marker:
-            continue
-        try:
-            user = parse_osesskey(body[off:], field_version)
-        except Exception:
-            continue
-        if user and all(0x20 <= b < 0x7F for b in user):
-            return off
-    return -1
+    bundle, the server counterpart of the client's ``find_fast_auth_rpa``, or -1:
+    where :func:`decode_fast_auth` finds it, the message that ends the bundle
+    (§20). It used to be the first ``03 76`` whose user name was printable
+    ASCII, which passed over a user named ``Jürgen`` and refused his login
+    (#2911)."""
+    parts = decode_fast_auth(body, field_version)
+    return -1 if parts is None else len(body) - len(parts[2])
 
 
 def _parse_oci_fun_username(payload: bytes, subtype: int, what: str) -> bytes:
