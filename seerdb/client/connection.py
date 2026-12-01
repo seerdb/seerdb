@@ -103,6 +103,7 @@ from seerdb.common.tns import (
     find_fast_auth_rpa,
     has_long_class_bind,
     is_prefixed_locator,
+    lob_read_reply_step,
     max_string_size,
     prefixed_locator,
     recording_session_keywords,
@@ -879,94 +880,6 @@ def _type_attr(row: 'Sequence[Any]') -> dict:
         'scale': scale,
         'max_size': attr_max_size(type_name, length, row[7] if len(row) > 7 else None),
     }
-
-
-def _lob_reply_step(
-    Data: bytes,
-    Pos: int,
-    Out: bytearray,
-    Chunked: bool,
-    Ub4Chunks: bool,
-    LocatorLen: int,
-) -> tuple[int, bool, bool]:
-    """Walk a LOBOPS READ reply from ``Pos`` as far as ``Data`` allows (#1845).
-
-    The reply is TTI_LOB content -- ``<len><bytes>``, or a 0xFE run of chunks,
-    each ``<ub1 n><n-byte length><bytes>`` from 12.1 and ``<ub1 len><bytes>``
-    before, ended by an empty one -- then return parameters, then the closing
-    TTI_OER. Content goes to ``Out``. Stops before an item ``Data`` does not
-    hold whole, so the caller can append the next packet and go on from the
-    returned position: the reply spans packets, and a chunk may straddle them.
-    ``LocatorLen`` is the source-locator length the READ declared, the length
-    the return parameters echo the locator at.
-
-    Returns ``(Pos, Chunked, Done)``: where to resume, whether that is inside a
-    chunk run, and whether the OER was reached.
-    """
-    from seerdb.common.tns_consts import (
-        TNS_LONG_LENGTH_INDICATOR,
-        TTI_LOB,
-        TTI_OER,
-        TTI_RPA,
-    )
-
-    End = len(Data)
-    while Pos < End:
-        if Chunked:
-            if Ub4Chunks:
-                Width = Data[Pos]
-                if Width == 0:
-                    Pos += 1
-                    Chunked = False
-                    continue
-                if Pos + 1 + Width > End:
-                    break
-                ChunkLen = int.from_bytes(Data[Pos + 1 : Pos + 1 + Width], 'big')
-                Head = 1 + Width
-            else:
-                ChunkLen = Data[Pos]
-                if ChunkLen == 0:
-                    Pos += 1
-                    Chunked = False
-                    continue
-                Head = 1
-            if Pos + Head + ChunkLen > End:
-                break
-            Out += Data[Pos + Head : Pos + Head + ChunkLen]
-            Pos += Head + ChunkLen
-            continue
-        Token = Data[Pos]
-        if Token == TTI_LOB:
-            if Pos + 2 > End:
-                break
-            Length = Data[Pos + 1]
-            if Length == TNS_LONG_LENGTH_INDICATOR:
-                Pos += 2
-                Chunked = True
-                continue
-            if Pos + 2 + Length > End:
-                break
-            Out += Data[Pos + 2 : Pos + 2 + Length]
-            Pos += 2 + Length
-            continue
-        if Token == TTI_OER:
-            return (Pos, Chunked, True)
-        if Token == TTI_RPA:
-            # Return parameters: the locator, echoed at the length the request
-            # declared, then the amount read, <ub1 n><n bytes>. Decoded by
-            # length, not scanned for an OER: the call status that opens the
-            # OER is not always one byte wide (0x4001 under implicit pooling).
-            At = Pos + 1 + LocatorLen
-            if At >= End:
-                break
-            if At + 1 + Data[At] > End:
-                break
-            Pos = At + 1 + Data[At]
-            continue
-        raise InterfaceError(
-            f'unexpected message 0x{Token:02x} in a LOB read reply at offset {Pos}'
-        )
-    return (Pos, Chunked, False)
 
 
 class OracleConnect(_ConnectionLogic):
@@ -3645,7 +3558,7 @@ class OracleConnect(_ConnectionLogic):
 
     def _read_lob_response(self, LocatorLen: int) -> bytes:
         # A LOBOPS READ reply: TTI_LOB content, return parameters, the closing
-        # TTI_OER (see _lob_reply_step). It spans packets, so it is walked over
+        # TTI_OER (see lob_read_reply_step). It spans packets, so it is walked over
         # the bytes received so far and carried on as each packet comes (#1845),
         # through the same break/reset-aware receive as any response (#45).
         Out = bytearray()
@@ -3660,7 +3573,7 @@ class OracleConnect(_ConnectionLogic):
             if Type != TNS_DATA:
                 raise InternalError(f'unexpected LOBOPS response type: {Type!r}')
             Data = Data[Pos:] + Packet
-            (Pos, Chunked, Done) = _lob_reply_step(
+            (Pos, Chunked, Done) = lob_read_reply_step(
                 Data,
                 0,
                 Out,
