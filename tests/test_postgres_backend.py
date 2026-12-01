@@ -6302,8 +6302,9 @@ def test_helper_functions_ddl_defines_the_scalar_helpers() -> None:
     # (#2744), and a WITH TIME ZONE value in JSON: sys.ora_json_zoned and two
     # sys.ora_json_scalar, with a constructor's RETURNING JSON taken by
     # sys.ora_json, sys.ora_json_or_null and sys.ora_json_query_out, and
-    # JSON_SERIALIZE's four sys.ora_json_out (#2754).
-    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 408
+    # JSON_SERIALIZE's four sys.ora_json_out (#2754), and a BYTE-semantics
+    # character column's length in bytes, sys.ora_text_fits (#2909).
+    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 409
     # HEXTORAW / RAWTOHEX are orafce's (#800).
     assert 'FUNCTION hextoraw(' not in _HELPER_FUNCTIONS_DDL
     assert 'FUNCTION rawtohex(' not in _HELPER_FUNCTIONS_DDL
@@ -16235,8 +16236,10 @@ def test_oracle_alter_table_column_forms_translate() -> None:
         'ALTER TABLE t ADD COLUMN d ora_date, ADD COLUMN e ora_clob, ADD COLUMN f bytea '
         "CONSTRAINT \"ora_raw_len_f\" CHECK (sys.ora_raw_fits(f, 5, 'T', 'F'))"
     )
+    # A VARCHAR2(n) column is held to n bytes (#2909).
     assert _translate_ddl("ALTER TABLE t ADD (g VARCHAR2(5) DEFAULT 'q' NOT NULL)") == (
-        'ALTER TABLE t ADD COLUMN g varchar(5) COLLATE "C" DEFAULT \'q\' NOT NULL'
+        'ALTER TABLE t ADD COLUMN g varchar(5) COLLATE "C" DEFAULT \'q\' NOT NULL '
+        "CONSTRAINT \"ora_byte_len_g\" CHECK (sys.ora_text_fits(g, 5, 'T', 'G'))"
     )
     assert _translate_ddl('ALTER TABLE t ADD CONSTRAINT t_pk PRIMARY KEY (id)') == (
         'ALTER TABLE t ADD CONSTRAINT t_pk PRIMARY KEY (id)'
@@ -16246,6 +16249,8 @@ def test_oracle_alter_table_column_forms_translate() -> None:
     ) == (
         'ALTER TABLE t ALTER COLUMN a TYPE varchar(20) COLLATE "C", '
         'DROP CONSTRAINT IF EXISTS "ora_raw_len_a", '
+        'DROP CONSTRAINT IF EXISTS "ora_byte_len_a", '
+        "ADD CONSTRAINT \"ora_byte_len_a\" CHECK (sys.ora_text_fits(a, 20, 'T', 'A')), "
         "ALTER COLUMN a SET DEFAULT 'x', ALTER COLUMN a SET NOT NULL, "
         'ALTER COLUMN b DROP NOT NULL'
     )
@@ -16254,7 +16259,8 @@ def test_oracle_alter_table_column_forms_translate() -> None:
     )
     assert _translate_ddl('ALTER TABLE t MODIFY n NUMBER(7, 2)') == (
         'ALTER TABLE t ALTER COLUMN n TYPE numeric(7, 2), '
-        'DROP CONSTRAINT IF EXISTS "ora_raw_len_n"'
+        'DROP CONSTRAINT IF EXISTS "ora_raw_len_n", '
+        'DROP CONSTRAINT IF EXISTS "ora_byte_len_n"'
     )
     assert _translate_ddl('ALTER TABLE t DROP (e, "F")') == (
         'ALTER TABLE t DROP COLUMN e, DROP COLUMN "F"'
@@ -16550,6 +16556,78 @@ def test_a_raw_value_longer_than_its_column_is_ora_12899() -> None:
         backend.rollback()
         try:
             backend.execute('DROP TABLE rl1415')
+        except Exception:
+            backend.rollback()
+
+
+def test_a_byte_semantics_column_is_held_to_its_length_in_bytes() -> None:
+    # VARCHAR2(n), VARCHAR2(n BYTE), VARCHAR(n), CHAR(n) and CHAR(n BYTE) count
+    # bytes, a CHAR's blank padding aside; the CHAR qualifier and NVARCHAR2
+    # count characters (#2909). As 11.2.0.2 answers each, by INSERT and by
+    # UPDATE, a column ADDed later too: 'ééé' is three characters, six bytes.
+    # A MODIFY to a length some value is past is ORA-01441, in bytes or in
+    # characters. The checks are no constraint the dictionary lists.
+    from seerdb.server import BackendError
+
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        backend.execute(
+            'CREATE TABLE bl2909 (id NUMBER, v VARCHAR2(5), vb VARCHAR2(5 BYTE), '
+            'vr VARCHAR(5), c CHAR(5), cb CHAR(5 BYTE), vc VARCHAR2(5 CHAR), '
+            'cc CHAR(5 CHAR), nv NVARCHAR2(5))'
+        )
+        backend.execute('INSERT INTO bl2909 (id) VALUES (1)')
+        backend.commit()
+        for column in ('v', 'vb', 'vr', 'c', 'cb'):
+            for statement in (
+                f'INSERT INTO bl2909 (id, {column}) VALUES (2, :1)',
+                f'UPDATE bl2909 SET {column} = :1 WHERE id = 1',
+            ):
+                with pytest.raises(BackendError) as exc:
+                    backend.execute(statement, ['ééé'])
+                assert exc.value.ora_code == 12899
+                assert str(exc.value) == (
+                    'value too large for column "PYO"."BL2909".'
+                    f'"{column.upper()}" (actual: 6, maximum: 5)'
+                )
+                backend.rollback()
+        for column in ('vc', 'cc', 'nv'):
+            backend.execute(
+                f'INSERT INTO bl2909 (id, {column}) VALUES (3, :1)', ['ééé']
+            )
+        # Oracle pads CHAR(5 BYTE) 'é' to five bytes, and takes it.
+        backend.execute('INSERT INTO bl2909 (id, cb) VALUES (4, :1)', ['é'])
+        backend.execute('ALTER TABLE bl2909 ADD (va VARCHAR2(5))')
+        with pytest.raises(BackendError) as exc:
+            backend.execute('INSERT INTO bl2909 (id, va) VALUES (5, :1)', ['ééé'])
+        assert exc.value.ora_code == 12899
+        backend.rollback()
+        backend.execute("INSERT INTO bl2909 (id, vc, v) VALUES (6, 'ééé', 'abc')")
+        for statement in (
+            'ALTER TABLE bl2909 MODIFY (vc VARCHAR2(5 BYTE))',
+            'ALTER TABLE bl2909 MODIFY (v VARCHAR2(2))',
+        ):
+            with pytest.raises(BackendError) as exc:
+                backend.execute(statement)
+            assert exc.value.ora_code == 1441
+            assert str(exc.value) == (
+                'cannot decrease column length because some value is too big'
+            )
+            backend.rollback()
+            backend.execute("INSERT INTO bl2909 (id, vc, v) VALUES (6, 'ééé', 'abc')")
+        # Widened, the column takes the value.
+        backend.execute('ALTER TABLE bl2909 MODIFY (vb VARCHAR2(10))')
+        backend.execute('INSERT INTO bl2909 (id, vb) VALUES (7, :1)', ['ééé'])
+        listed = backend.execute(
+            "SELECT constraint_name FROM user_constraints WHERE table_name = 'BL2909'"
+        ).rows
+        assert not [name for (name,) in listed if name.startswith('ORA_')]
+    finally:
+        backend.rollback()
+        try:
+            backend.execute('DROP TABLE bl2909')
         except Exception:
             backend.rollback()
 
