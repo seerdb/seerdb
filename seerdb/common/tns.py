@@ -490,6 +490,10 @@ class ExecRequest:
     # A RETURNING statement whose binds are all clause-filled sends no RXD row,
     # so bind_rows is empty; this still says how many times it runs (#33).
     iterations: int = 1
+    # The iteration an OCI array DML's rows start at, al8i4[2]: SQL*Loader 8.1.7
+    # sends the rows after one that failed again from there, its iteration count
+    # unchanged (#2770).
+    offset: int = 0
     # `cursor.parse()`: PARSE without EXECUTE. The statement is parsed (and, for
     # a query, described) but NOT run, and it carries no bind values (#826).
     parse_only: bool = False
@@ -12281,9 +12285,11 @@ _OCI_OER_ROWS = {
 
 def _oci_oer(fields: dict, *, wide: bool | None = None) -> bytes:
     """An OCI OER (_OCI_OER) from ``fields``, in the band the session speaks
-    unless ``wide`` says which."""
+    unless ``wide`` says which. ``fields['iterations']``, how far an array
+    DML got, is 9.2's and 8i's alone (:func:`_o9i_oer`)."""
     if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
         return _o9i_oer(fields)
+    fields = {k: v for (k, v) in fields.items() if k != 'iterations'}
     if wide is None:
         wide = _ENCODE_FIELD_VERSION.get() >= FIELD_VERSION_12_1
     return _OCI_OER_OCI(
@@ -12315,7 +12321,8 @@ def _o9i_oer(fields: dict) -> bytes:
     # offset and command type, the warnings and the answered call -- and no
     # message, which the caller adds as for 10.2. A success's status word is
     # 2 while the session holds a transaction open and 1 otherwise, as
-    # 11.2.0.2's are; an error's is the error's.
+    # 11.2.0.2's are; an error's is the error's. The iterations are 1 unless
+    # an array DML says how far it got (#2770).
     status = fields['status']
     if status in (oci.OCI_OER_STATUS_SUCCESS, _O9I_STATUS_IN_TRANSACTION):
         status = (
@@ -12331,7 +12338,7 @@ def _o9i_oer(fields: dict) -> bytes:
         sql_type=fields.get('command_type', 0),
         warnings=fields.get('warn_flags', 0),
         call=fields.get('call_sequence', 0),
-        iterations=1,
+        iterations=fields.get('iterations', 1),
     )
 
 
@@ -12347,6 +12354,7 @@ def encode_oci_oer(
     rowcount: int = 0,
     warn_flags: int = 0,
     unpinned_52: int = 1,
+    iterations: int = 1,
 ) -> bytes:
     """A statement's OCI OER return-status token (§36, _OCI_OER). ``status`` is
     SUCCESS (0x01) or ERROR (0x05); ``row_kind`` marks a LOB/LONG-row status;
@@ -12384,6 +12392,8 @@ def encode_oci_oer(
         'rowcount': rowcount,
         'warn_flags': warn_flags,
         'unpinned_52': unpinned_52,
+        # How far an array DML got, which 9.2's and 8i's statuses carry.
+        'iterations': iterations,
     }
     return _oci_oer(fields)
 
@@ -12502,7 +12512,7 @@ _OCI_DML_FRAME_TRAILER = _oci_dml_frame_trailer(_OCI_DML_ROWID)
 
 
 def _oci_dml_status_frame(
-    sequence: int, rowcount: int = 0, command_type: int = 0
+    sequence: int, rowcount: int = 0, command_type: int = 0, *, iterations: int = 1
 ) -> bytes:
     # status 2 is the DML call status (not the fetch/exec 1); offset-20 carries a
     # non-zero value under it (the same murky field as the describe status, §36.1).
@@ -12519,10 +12529,11 @@ def _oci_dml_status_frame(
         'call_sequence': _ENCODE_OCI_CALL_SEQ.get(),
         'unpinned_80': 0x0D,  # carried row/SCN byte
         'rowcount': rowcount,
+        'iterations': iterations,
     }
     if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
         # sqlplus 9.2's: its RPA and status, which carries the row count, with
-        # no trailer (#2770).
+        # no trailer (#2770), and an array DML's iterations.
         return _oci_status_frame_prefix(row_producing=True, dml=True) + _oci_oer(fields)
     return _OCI_DML_FRAME_PREFIX + _oci_oer(fields) + _OCI_DML_FRAME_TRAILER
 
@@ -13383,13 +13394,19 @@ def parse_exec_oci(payload: bytes) -> ExecRequest:
     # clean SQL either way.
     sql = raw_sql.rstrip(b'\x00').decode('utf-8')
     bind_count = head['bind_count']
-    binds: list = []
+    bind_rows: list = []
     bind_meta: list[tuple[int, int]] = []
     bind_types: list[tuple[int, int, int, bytes]] = []
+    (iterations, offset) = _oci_8i_array(payload[sql_end:], head['al8i4_length'], sql)
     if bind_count:
         # After a long statement too: sqlplus's SHOW ERRORS query is one (#2028).
-        (binds, described) = _parse_oci_binds(
-            payload, sql_end, bind_count, sql, head['al8i4_length']
+        (bind_rows, described) = _parse_oci_binds(
+            payload,
+            sql_end,
+            bind_count,
+            sql,
+            head['al8i4_length'],
+            rows=max(iterations - offset, 1),
         )
         bind_meta = [(t, size) for (t, size, _toid, _csfrm) in described]
         # An object / collection bind's type id rides here, as on the thin path,
@@ -13406,12 +13423,36 @@ def parse_exec_oci(payload: bytes) -> ExecRequest:
         cursor=cursor,
         bind_count=bind_count,
         fetch=0,
-        binds=binds,
-        bind_rows=[binds] if binds else [],
+        binds=bind_rows[0] if bind_rows else [],
+        bind_rows=bind_rows,
         bind_meta=bind_meta,
         bind_types=bind_types,
         autocommit=bool(options & _EXEC_OPTION_COMMIT),
+        iterations=iterations,
+        offset=offset,
     )
+
+
+def _oci_8i_array(behind_sql: bytes, al8i4_length: int, sql: str) -> tuple[int, int]:
+    # An OCI 8.1.7 DML's iteration count and the iteration its rows start at,
+    # al8i4[1] and al8i4[2], ub4s behind the SQL: SQL*Loader's array INSERT is
+    # 3 and 0, and after its second row failed, 3 and 2 with the third row
+    # alone (captured against 9.2.0.4, #2770). A query's al8i4[1] is its fetch
+    # size, and a block's binds come once; another client's execute runs once,
+    # as before.
+    if (
+        not _OCI_8I_SESSION.get()
+        or al8i4_length < 3
+        or len(behind_sql) < 12
+        or is_query(sql)
+        or is_plsql(sql)
+    ):
+        return (1, 0)
+    iterations = int.from_bytes(behind_sql[4:8], 'little')
+    offset = int.from_bytes(behind_sql[8:12], 'little')
+    if iterations < 1 or offset >= iterations:
+        return (1, 0)
+    return (iterations, offset)
 
 
 # The bind count sits at a fixed ub4 in the OCI OALL8 header, at whichever offset
@@ -13637,8 +13678,14 @@ def _oci_bind_value(
 
 
 def _parse_oci_binds(
-    payload: bytes, sql_end: int, bind_count: int, sql: str, al8i4_length: int
-) -> tuple[list, list[tuple[int, int, bytes, int]]]:
+    payload: bytes,
+    sql_end: int,
+    bind_count: int,
+    sql: str,
+    al8i4_length: int,
+    *,
+    rows: int = 1,
+) -> tuple[list[list], list[tuple[int, int, bytes, int]]]:
     # Read the bind values AND their (tns_type, max_size) metadata from the OCI
     # bind section: behind the SQL, the al8i4 array (ub4s), one descriptor per
     # bind (_OAC), then the RXD row. A descriptor's max length is the bind's max
@@ -13668,17 +13715,22 @@ def _parse_oci_binds(
     carriers = [i for i in range(bind_count) if first[i] == i]
     wide = [i for i in carriers if _oci_bind_rides_last(meta[i])]
     order = [i for i in carriers if i not in wide] + wide
-    # The RXD row, right behind the descriptors.
-    if tail[row_at : row_at + 1] != bytes([TTI_RXD]):
-        return [], []
-    rest = tail[row_at + 1 :]
-    read: dict[int, object] = {}
-    try:
-        for at in order:
-            (read[at], rest) = _oci_bind_value(meta[at], rest)
-    except (IndexError, DataError):
-        return [], []
-    return [read[first[i]] for i in range(bind_count)], meta
+    # The RXD rows, right behind the descriptors, one per iteration: an OCI
+    # 8.1.7 array DML's several, each led by its own RXD (#2770).
+    rest = tail[row_at:]
+    values: list[list] = []
+    for _ in range(rows):
+        if rest[:1] != bytes([TTI_RXD]):
+            return [], []
+        rest = rest[1:]
+        read: dict[int, object] = {}
+        try:
+            for at in order:
+                (read[at], rest) = _oci_bind_value(meta[at], rest)
+        except (IndexError, DataError):
+            return [], []
+        values.append([read[first[i]] for i in range(bind_count)])
+    return values, meta
 
 
 def _oci_ub4(n: int) -> bytes:
@@ -14689,7 +14741,14 @@ def _oci_error_text(text: bytes) -> bytes:
 
 
 def encode_error_oci(
-    ora_code: int, message: str, *, sequence: int, error_pos: int | None = None
+    ora_code: int,
+    message: str,
+    *,
+    sequence: int,
+    error_pos: int | None = None,
+    rows: int = 0,
+    iterations: int = 1,
+    dml_keyword: str | None = None,
 ) -> bytes:
     """OCI error reply — an OER carrying ORA-<code>: <message>, connection intact.
 
@@ -14702,14 +14761,28 @@ def encode_error_oci(
     the column sqlplus draws its caret under. ``None`` keeps the captured
     default (``0x0E``); a backend that knows the real offset passes it so the
     caret lands correctly.
+
+    ``rows`` and ``iterations`` are an OCI 8.1.7 array DML's that failed: the
+    rows the iterations before the failing one touched, and the iteration it
+    failed at, counted from the array's start, as 9.2.0.4 reports them to
+    SQL*Loader 8.1.7 (captured, #2770). Only 9.2's and 8i's statuses carry
+    them. ``dml_keyword`` (INSERT/UPDATE/DELETE) gives such a DML's error its
+    command type, as :func:`encode_dml_status_oci` gives its success; without
+    it the type is SELECT's, as before.
     """
     if error_pos is None:
         error_pos = 0x0E
+    pre10g = _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
     oer = encode_oci_oer(
         oci.OCI_OER_STATUS_ERROR,
         sequence=sequence,
         error_pos=error_pos,
         error_code=ora_code,
+        row_kind=rows if pre10g else oci.OCI_OER_ROW_KIND_NONE,
+        iterations=iterations,
+        command_type=oci.OCI_CMD_SELECT
+        if dml_keyword is None
+        else _OCI_DML_CMD.get(dml_keyword, oci.OCI_CMD_INSERT),
     )
     text = f'ORA-{ora_code:05d}: {message}\n'.encode('utf-8')
     return oer + _oci_error_text(text)
@@ -14938,13 +15011,20 @@ def ddl_command_type(sql: str) -> int | None:
     return None
 
 
-def encode_dml_status_oci(keyword: str, rowcount: int, *, sequence: int) -> bytes:
+def encode_dml_status_oci(
+    keyword: str, rowcount: int, *, sequence: int, iterations: int = 1
+) -> bytes:
     """OCI reply for a DML — success carrying the affected-row count so sqlplus
     prints ``N rows created/updated/deleted``. ``keyword`` (INSERT/UPDATE/DELETE)
     selects the V$SQL command type; MERGE and anything else fall back to INSERT.
-    ``sequence`` is the live per-session OER counter."""
+    ``sequence`` is the live per-session OER counter. ``iterations`` is how far
+    an OCI 8.1.7 array DML got, counted from the array's start, which 9.2's and
+    8i's statuses carry (#2770)."""
     return _oci_dml_status_frame(
-        sequence, rowcount, _OCI_DML_CMD.get(keyword, oci.OCI_CMD_INSERT)
+        sequence,
+        rowcount,
+        _OCI_DML_CMD.get(keyword, oci.OCI_CMD_INSERT),
+        iterations=iterations,
     )
 
 

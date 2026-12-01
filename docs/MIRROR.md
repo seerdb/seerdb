@@ -100,6 +100,7 @@ and sqlplus 8.1.7 but for its XMLTYPE columns
 | sqlplus 9.2, at `--allowed-logon-version 8` | sqlplus on the 9i VM over PostgreSQL and through a passthrough over 23ai, compared with the same script against 11.2.0.2 (2026-11-30) | login and a wrong password; queries, a CLOB column, DDL, DESCRIBE, DML, VARIABLE binds, a PL/SQL block with an OUT bind and PRINT, commit, errors; its own startup queries; the same output as against 11.2.0.2 |
 | sqlplus 8.1.7, at `--allowed-logon-version 8` | sqlplus on the 8i VM over PostgreSQL, compared with the same script against 11.2.0.2 (2026-11-30) | login and a wrong password; its startup queries; queries, a CLOB column, DDL, DESCRIBE, DML, VARIABLE binds, a PL/SQL block with an OUT bind and PRINT, COMMIT and errors; the same output as against 11.2.0.2 |
 | the Oracle ODBC driver 8.1.7, at `--allowed-logon-version 8` and `--pre10g-case-insensitive-passwords` | a VBScript program through ADO on the 8i VM, over PostgreSQL (2026-12-01) | login; queries of NUMBER, VARCHAR2 and DATE columns with NULLs; an INSERT; a query with a bound parameter |
+| SQL*Loader 8.1.7, at `--allowed-logon-version 8` and `--oci8i-charset UTF8` | a conventional-path load on the 8i VM over PostgreSQL, compared with the same load against 9.2.0.4, as 11.2.0.2 stops it (2026-12-01) | its array INSERT, a row of binds per iteration, NULLs among them; a row that fails, counted and rejected, and the rows after it sent again; the same counts as against 9.2.0.4; not yet the direct path |
 
 - **Excluded from python-oracledb's run:** some feature areas aren't served at
   all (*Not served* below), so their test files are left out. Over PostgreSQL,
@@ -1516,7 +1517,10 @@ stops with SQL*Loader-282 and exp after `SYS.EXU8CSET`, as they do against
 11.2.0.2. `--oci8i-charset UTF8` describes the database to an OCI 8.1.7 client
 as UTF8 instead; the data stays the UTF-8 the backend returns, so a character
 outside the BMP reaches it as 4-byte UTF-8, which UTF8 (CESU-8) doesn't define.
-Clients from 9.2 on are told AL32UTF8 either way. By
+Clients from 9.2 on are told AL32UTF8 either way. With it, SQL*Loader 8.1.7
+loads by its conventional path; its direct path is not served yet, and exp
+and imp are not served
+([#2893](https://github.com/seerdb/seerdb/issues/2893)). By
 default a client from before 10g, JDBC thin 9.2 or sqlplus 9.2 or 8.1.7, is refused
 with ORA-28040 (*No matching authentication protocol*), as 18c and later
 refuse it. With `--allowed-logon-version 8` JDBC

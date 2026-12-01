@@ -99,6 +99,8 @@ _SESSION = _exchange('sqlplus81_session_11g.txt')
 _BAD = _exchange('sqlplus81_bad_password_11g.txt')
 _REFUSED_18C = _exchange('sqlplus81_refused_18c.txt')
 _LONGS = _exchange('sqlplus81_long_11g.txt')
+_LOADER_9I = _exchange('sqlldr81_9i.txt')
+_LOADER_CALLS = _calls(_exchange('sqlldr81_mirror_calls.txt'))
 _STATUS_FROM_O8I = wire_schema.compile_decoder(_O8I_STATUS, _O8I)
 # Its calls, in order: ANO, PRO, the type request, 0x76, 0x73, 0x54, VERSION,
 # 0x54, then its first startup call, a cursor's open.
@@ -840,3 +842,67 @@ def test_a_long_column_is_fetched_as_11_2_serves_it() -> None:
         _rowless(_long_shape(t)) for t in theirs
     ]
     assert _long_shape(fetched[1])[1][1][1] == ('long', b'', 0xFFFF, 1405)
+
+
+def _loader_inserts(exchange: list[tuple[str, bytes]]) -> list[tuple[bytes, bytes]]:
+    # SQL*Loader's INSERTs in a capture, each with the server's reply.
+    out: list[tuple[bytes, bytes]] = []
+    call: bytes | None = None
+    for kind, data in exchange:
+        if kind == 'call':
+            call = data if b'INSERT INTO PYORACLE_EXP81' in data else None
+        elif kind == 'reply' and call is not None:
+            out.append((call, data))
+            call = None
+    return out
+
+
+def _status(reply: bytes) -> tuple:
+    # A reply's status, past an RPA in 9.2.0.4's own form: its rows, code,
+    # command type and iterations.
+    status = _STATUS_FROM_O8I(reply[reply.index(b'\x04') :])[0]
+    return tuple(status[k] for k in ('rows', 'code', 'sql_type', 'iterations'))
+
+
+def test_sqlldrs_array_insert_runs_each_row_as_9_2_runs_it() -> None:
+    # SQL*Loader 8.1.7's INSERT, one OALL8 of three iterations, a row of binds
+    # each, runs a row at a time (#2770). The second row's blank date fails
+    # after the first; the error counts the row before it and the iteration
+    # it failed at, and SQL*Loader sends the third row again, at offset 2,
+    # whose status says it got to the end. As 9.2.0.4 answers it, which the
+    # Mirror's statuses match field for field.
+    theirs = [reply for (_call, reply) in _loader_inserts(_LOADER_9I)]
+    calls = [c for c in _LOADER_CALLS if b'INSERT INTO PYORACLE_EXP81' in c]
+    assert len(calls) == len(theirs) == 2
+    session = _Sqlplus81(results={'INSERT': Result(rowcount=1)})
+    run: list[list[Any]] = []
+    plain_execute = session.backend.execute
+
+    def execute(sql: str, binds: Any = ()) -> Any:
+        values = [getattr(b, 'value', b) for b in binds]
+        run.append(values)
+        if values[2] == ' ':
+            raise BackendError(
+                '(full) year must be between -4713 and +9999, and not be 0',
+                ora_code=1841,
+            )
+        return plain_execute(sql, binds)
+
+    session.backend.execute = execute  # type: ignore[method-assign]
+    try:
+        _, auth = session.log_in()
+        session.call(auth)
+        mine = [session.call(call) for call in calls]
+        session.log_off()
+    finally:
+        session.close()
+    assert run == [
+        ['10', 'ten', '2026-12-01 '],
+        ['11', 'eleven', ' '],
+        ['12', None, '1999-12-31 '],
+    ]
+    # 9.2.0.4's: the error after one row, at iteration 1; then one row more,
+    # at iteration 3.
+    assert _status(theirs[0]) == (1, 1841, 2, 1)
+    assert _status(theirs[1]) == (1, 0, 2, 3)
+    assert [_status(reply) for reply in mine] == [_status(t) for t in theirs]
