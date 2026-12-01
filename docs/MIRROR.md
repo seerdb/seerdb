@@ -99,6 +99,7 @@ and sqlplus 8.1.7 but for its XMLTYPE columns
 | JDBC thin 9.2 (ojdbc14), at `--allowed-logon-version 8` | hand-run Java programs over PostgreSQL and through a passthrough over 23ai, compared with the same programs against 11.2.0.2 (2026-11-29, 2026-11-30) | login, DDL, DML and its row counts, queries of NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP and RAW columns, NULLs, binds of those types, batches, PL/SQL blocks with IN, OUT and IN OUT binds, CLOB, NCLOB and BLOB columns read through `getClob` / `getBlob`, NULL LOB binds, commit and rollback, errors; not yet LOBs bound with a value, LOB writes, or other types |
 | sqlplus 9.2, at `--allowed-logon-version 8` | sqlplus on the 9i VM over PostgreSQL and through a passthrough over 23ai, compared with the same script against 11.2.0.2 (2026-11-30) | login and a wrong password; queries, a CLOB column, DDL, DESCRIBE, DML, VARIABLE binds, a PL/SQL block with an OUT bind and PRINT, commit, errors; its own startup queries; the same output as against 11.2.0.2 |
 | sqlplus 8.1.7, at `--allowed-logon-version 8` | sqlplus on the 8i VM over PostgreSQL, compared with the same script against 11.2.0.2 (2026-11-30) | login and a wrong password; its startup queries; queries, a CLOB column, DDL, DESCRIBE, DML, VARIABLE binds, a PL/SQL block with an OUT bind and PRINT, COMMIT and errors; the same output as against 11.2.0.2 |
+| the Oracle ODBC driver 8.1.7, at `--allowed-logon-version 8` and `--pre10g-case-insensitive-passwords` | a VBScript program through ADO on the 8i VM, over PostgreSQL (2026-12-01) | login; queries of NUMBER, VARCHAR2 and DATE columns with NULLs; an INSERT; a query with a bound parameter |
 
 - **Excluded from python-oracledb's run:** some feature areas aren't served at
   all (*Not served* below), so their test files are left out. Over PostgreSQL,
@@ -404,6 +405,7 @@ to its upstream, whose own listener decides.
 | `--failed-login-attempts` | `10` | lock a user name after this many failed logins in a row; `0` never locks (see *Accounts*) |
 | `--allowed-logon-version` | `10` | the oldest client release whose login is taken, as Oracle's `SQLNET.ALLOWED_LOGON_VERSION_SERVER`: `10`, or `8` to also take the DES-based O3LOGON of JDBC thin 9.2 (see *Security* and *Known limits*) |
 | `--pre10g-case-insensitive-passwords` | off | with `--allowed-logon-version 8`, compare a pre-10g client's password without case, as Oracle's `SEC_CASE_SENSITIVE_LOGON = FALSE` does, for the ODBC driver 8.1.7, which upper-cases it (see *Security*) |
+| `--oci8i-charset` | `AL32UTF8` | with `--allowed-logon-version 8`, the database character set an OCI 8.1.7 client is told in its describes and LOB locators: `AL32UTF8`, as 11.2.0.2 says, or `UTF8`, which SQL*Loader and exp 8.1.7 need (see *Known limits*) |
 | `--service NAME` | the backend's own | a service name served besides the database's or the upstream's; repeatable (see *Starting one*) |
 | `--ws-port` | | also serve the seerdb WebSocket transport on this port (see *The WebSocket listener*) |
 | `--ws-origin` | | a browser origin the WebSocket listeners admit; repeatable |
@@ -453,6 +455,7 @@ log_level = INFO
 ; failed_login_attempts = 10
 ; allowed_logon_version = 10
 ; pre10g_case_insensitive_passwords = no
+; oci8i_charset = AL32UTF8
 ; ws_port = 1531
 ; ws_origins = https://app.example.com, https://admin.example.com
 ; query_ws_port = 1532
@@ -1508,7 +1511,12 @@ there too, its statements as 10.2's are, and its own startup queries through
 the older cursor calls they use. sqlplus 8.1.7 is served the same way, in
 8i's forms, but for its XMLTYPE
 columns, which are refused with ORA-03115: sqlplus 8.1.7 hangs up on 11.2.0.2's
-too. By
+too. The 8.1.7 utilities don't know AL32UTF8, which came with 9i: SQL*Loader
+stops with SQL*Loader-282 and exp after `SYS.EXU8CSET`, as they do against
+11.2.0.2. `--oci8i-charset UTF8` describes the database to an OCI 8.1.7 client
+as UTF8 instead; the data stays the UTF-8 the backend returns, so a character
+outside the BMP reaches it as 4-byte UTF-8, which UTF8 (CESU-8) doesn't define.
+Clients from 9.2 on are told AL32UTF8 either way. By
 default a client from before 10g, JDBC thin 9.2 or sqlplus 9.2 or 8.1.7, is refused
 with ORA-28040 (*No matching authentication protocol*), as 18c and later
 refuse it. With `--allowed-logon-version 8` JDBC

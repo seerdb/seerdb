@@ -376,6 +376,30 @@ def test_case_insensitive_pre10g_passwords_are_opt_in(tmp_path: Path) -> None:
         build([*flag, *pg], env=_USERS)
 
 
+def test_the_charset_oci_8i_clients_are_told_is_an_option(tmp_path: Path) -> None:
+    # #2770: AL32UTF8 by default, as 11.2.0.2 says; UTF8 from the command
+    # line or the config file, in any case, with pre-10g logins on; nothing
+    # else.
+    pg = ['postgres', 'dbname=mirror']
+    on = ['--allowed-logon-version', '8']
+    assert build([*on, *pg], env=_USERS).pre10g.oci8i_charset == 'AL32UTF8'
+    launch = build([*on, '--oci8i-charset', 'utf8', *pg], env=_USERS)
+    assert launch.pre10g.oci8i_charset == 'UTF8'
+    config = _ini(
+        tmp_path, '[server]\nallowed_logon_version = 8\noci8i_charset = UTF8\n'
+    )
+    assert build(['--config', config, *pg], env=_USERS).pre10g.oci8i_charset == 'UTF8'
+    with pytest.raises(SystemExit, match='needs allowed_logon_version 8'):
+        build(['--oci8i-charset', 'UTF8', *pg], env=_USERS)
+    bad = _ini(
+        tmp_path, '[server]\nallowed_logon_version = 8\noci8i_charset = US7ASCII\n'
+    )
+    with pytest.raises(SystemExit, match='oci8i_charset must be one of'):
+        build(['--config', bad, *pg], env=_USERS)
+    with pytest.raises(SystemExit):
+        build([*on, '--oci8i-charset', 'US7ASCII', *pg], env=_USERS)
+
+
 @pytest.mark.parametrize(('given', 'warned'), [(10, False), (8, True)])
 def test_a_mirror_that_takes_pre10g_logins_says_so_at_startup(
     given: int, warned: bool, caplog: pytest.LogCaptureFixture
