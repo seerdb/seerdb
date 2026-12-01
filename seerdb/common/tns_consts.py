@@ -264,6 +264,9 @@ ORA_PLSQL_COMPILATION_ERROR = 6550  # line %s, column %s: <the PLS- error>
 ORA_LOADER_TOO_OLD_FOR_DIRECT_PATH = (
     2371  # Loader must be at least version 9.0.0.0.0 ...
 )
+ORA_CANNOT_DECREASE_COLUMN_LENGTH = (
+    1441  # cannot decrease column length because some value is too big
+)
 ORA_UNIMPLEMENTED_FEATURE = 3001
 ORA_UNSUPPORTED_NETWORK_DATATYPE = 3115  # ... datatype or representation
 ORA_VALUE_TOO_LARGE_FOR_COLUMN = 12899

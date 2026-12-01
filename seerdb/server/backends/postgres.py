@@ -320,6 +320,7 @@ from seerdb.common.tns_consts import (
     AL32UTF8_CHARSET,
     FIELD_VERSION_12_1,
     FIELD_VERSION_23_4,
+    ORA_CANNOT_DECREASE_COLUMN_LENGTH,
     ORA_CANNOT_INSERT_NULL,
     ORA_CANNOT_KILL_CURRENT_SESSION,
     ORA_CASCADE_REQUIRED,
@@ -1288,6 +1289,17 @@ _HELPER_FUNCTIONS_DDL = (
     # (#1415). As Oracle reports it, ORA-12899 -- SQLSTATE 22001, which the
     # error map turns into it -- in Oracle's own wording.
     'CREATE OR REPLACE FUNCTION sys.ora_raw_fits(bytea, integer, text, text) '
+    'RETURNS boolean LANGUAGE plpgsql STABLE AS $$ BEGIN '
+    "IF octet_length($1) > $2 THEN RAISE EXCEPTION USING ERRCODE = '22001', "
+    'MESSAGE = format(\'value too large for column "%s"."%s"."%s" '
+    "(actual: %s, maximum: %s)', sys.ora_owner(current_schema()), $3, $4, "
+    'octet_length($1), $2); END IF; RETURN true; END $$;'
+    # And a character column's of BYTE semantics -- VARCHAR2(n), VARCHAR2(n
+    # BYTE), VARCHAR(n), CHAR(n), CHAR(n BYTE) -- n bytes, where its varchar(n) /
+    # char(n) counts characters (#2909). A CHAR's blank padding is not counted:
+    # Oracle pads CHAR(5 BYTE) 'é' to five bytes, and a char(n) reaches text
+    # without its trailing blanks.
+    'CREATE OR REPLACE FUNCTION sys.ora_text_fits(text, integer, text, text) '
     'RETURNS boolean LANGUAGE plpgsql STABLE AS $$ BEGIN '
     "IF octet_length($1) > $2 THEN RAISE EXCEPTION USING ERRCODE = '22001', "
     'MESSAGE = format(\'value too large for column "%s"."%s"."%s" '
@@ -4199,6 +4211,10 @@ _ORACLE_DICTIONARY_DDL = (
     "WHERE tc.constraint_type = 'CHECK' AND c.contype = 'n' "
     'AND cn.nspname = tc.constraint_schema AND c.conname = tc.constraint_name) nn ON true '
     "WHERE tc.constraint_schema NOT IN ('pg_catalog','information_schema','oracle','sys') "
+    # The checks that hold a RAW(n) or BYTE-semantics character column to its
+    # length in bytes (#1415, #2909) are the column's type in Oracle, not a
+    # constraint it lists.
+    "AND tc.constraint_name !~ '^ora_(raw|byte)_len_' "
     'AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE nn.attnum IS NOT NULL '
     'AND i.indrelid = nn.attrelid AND i.indisprimary AND nn.attnum = ANY(i.indkey));'
     'CREATE OR REPLACE VIEW sys.all_cons_columns AS SELECT ora_owner(kcu.constraint_schema) '
@@ -9112,9 +9128,57 @@ def _raw_length_check(table: str, column: str, length: int) -> str:
     )
 
 
+# A character column of BYTE semantics, its length in bytes (#2909): VARCHAR2(n),
+# VARCHAR(n) and CHAR(n), with BYTE or no qualifier -- Oracle's default
+# NLS_LENGTH_SEMANTICS, the one the Mirror has -- and a bare CHAR, CHAR(1). Not
+# one with the CHAR qualifier, nor NVARCHAR2 / NCHAR, whose lengths count
+# characters.
+_BYTE_LENGTH_DECLARED = re.compile(
+    r'\s*(VARCHAR2|VARCHAR|CHARACTER|CHAR)\b(?!\s+VARYING)'
+    r'(?:\s*\(\s*(\d+)\s*(?:BYTE\s*)?\)|(?!\s*\())',
+    re.IGNORECASE,
+)
+
+
+def _byte_check_name(column: str) -> str:
+    # The constraint holding a BYTE-semantics character column to its length in
+    # bytes, named for the column so a MODIFY can find it (#2909).
+    pg = column[1:-1] if column.startswith('"') else column.lower()
+    return '"' + f'ora_byte_len_{pg}'[:63].replace('"', '""') + '"'
+
+
+def _byte_length_check(table: str, column: str, length: int) -> str:
+    table_text = _oracle_identifier_text(table.split('.')[-1]).replace("'", "''")
+    column_text = _oracle_identifier_text(column).replace("'", "''")
+    return (
+        f'CONSTRAINT {_byte_check_name(column)} CHECK (sys.ora_text_fits('
+        f"{column}, {length}, '{table_text}', '{column_text}'))"
+    )
+
+
+def _length_check(
+    table: str, column: str, text: str, start: int = 0, end: int | None = None
+) -> str | None:
+    # The check a column declared as `text[start:end]` (its type onward) has: a
+    # RAW(n)'s n bytes (#1415), a BYTE-semantics character column's (#2909);
+    # None for any other.
+    stop = len(text) if end is None else end
+    raw = _RAW_DECLARED.match(text, start, stop)
+    if raw is not None:
+        return _raw_length_check(table, column, int(raw.group(1)))
+    character = _BYTE_LENGTH_DECLARED.match(text, start, stop)
+    if character is None:
+        return None
+    if character.group(2) is not None:
+        return _byte_length_check(table, column, int(character.group(2)))
+    if character.group(1).upper() in ('CHAR', 'CHARACTER'):
+        return _byte_length_check(table, column, 1)
+    return None
+
+
 def _with_raw_length_checks(sql: str) -> str:
-    # A CREATE TABLE's RAW(n) columns, each with the check that holds it to n
-    # bytes (#1415).
+    # A CREATE TABLE's RAW(n) and BYTE-semantics character columns, each with
+    # the check that holds it to its length in bytes (#1415, #2909).
     parsed = _ddl_column_spans(sql)
     if parsed is None:
         return sql
@@ -9123,10 +9187,9 @@ def _with_raw_length_checks(sql: str) -> str:
         name = _COLUMN_NAME.match(sql, start, end)
         if name is None:
             continue
-        raw = _RAW_DECLARED.match(sql, name.end(), end)
-        if raw is None:
+        check = _length_check(table, name.group(1), sql, name.end(), end)
+        if check is None:
             continue
-        check = _raw_length_check(table, name.group(1), int(raw.group(1)))
         stop = end
         while stop > start and sql[stop - 1].isspace():
             stop -= 1
@@ -9224,10 +9287,14 @@ def _translate_alter_columns(sql: str) -> str | None:
             else:
                 column = _translate_column_types(f'({item})')[1:-1]
                 name = _COLUMN_NAME.match(item)
-                raw = _RAW_DECLARED.match(item, name.end()) if name else None
-                if name is not None and raw is not None:
-                    # A RAW(n) column held to n bytes (#1415).
-                    check = _raw_length_check(table, name.group(1), int(raw.group(1)))
+                check = (
+                    _length_check(table, name.group(1), item, name.end())
+                    if name is not None
+                    else None
+                )
+                if check is not None:
+                    # A RAW(n) or BYTE-semantics character column held to its
+                    # length in bytes (#1415, #2909).
                     column = f'{column} {check}'
                 actions.append(f'ADD COLUMN {column}')
             continue
@@ -9279,11 +9346,13 @@ def _modify_actions(table: str, column: str, rest: str) -> list[str] | None:
     if type_text:
         typed = _translate_column_types(f'({column} {type_text})')[1:-1]
         actions.append(f'ALTER COLUMN {column} TYPE {typed[len(column) :].strip()}')
-        # A RAW(n) column's check follows its n; another type has none (#1415).
+        # A RAW(n) or BYTE-semantics character column's check follows its new
+        # length; another type, or CHAR semantics, has none (#1415, #2909).
         actions.append(f'DROP CONSTRAINT IF EXISTS {_raw_check_name(column)}')
-        raw = _RAW_DECLARED.match(type_text)
-        if raw is not None:
-            actions.append(f'ADD {_raw_length_check(table, column, int(raw.group(1)))}')
+        actions.append(f'DROP CONSTRAINT IF EXISTS {_byte_check_name(column)}')
+        check = _length_check(table, column, type_text)
+        if check is not None:
+            actions.append(f'ADD {check}')
     if default is not None:
         actions.append(f'ALTER COLUMN {column} SET DEFAULT {default}')
     if novalidate:
@@ -17451,6 +17520,15 @@ def _backend_error(
     ):
         # A ROWID column's text that reads as no rowid (#1624).
         return BackendError('invalid ROWID', ora_code=ORA_INVALID_ROWID)
+    if getattr(exc, 'sqlstate', None) == '22001' and _primary_message(exc).startswith(
+        'value too large for column '
+    ):
+        # A RAW(n) or BYTE-semantics character column's length check, which
+        # raises ORA-12899 in Oracle's own words (#1415, #2909): those words
+        # alone, without the PL/pgSQL context line str() appends.
+        return BackendError(
+            _primary_message(exc), ora_code=ORA_VALUE_TOO_LARGE_FOR_COLUMN
+        )
     vector = _PGVECTOR_DIMENSIONS.match(_primary_message(exc))
     if vector is not None:
         # pgvector's own count check of a FLOAT32 column (#1708).
@@ -20410,6 +20488,17 @@ class PostgresBackend:
                 except BackendError:
                     pass
             if error.ora_code == ORA_VALUE_TOO_LARGE_FOR_COLUMN:
+                altered = _ALTER_TABLE_COLUMNS.match(sql)
+                if altered is not None and altered.group(2).upper() == 'MODIFY':
+                    # A MODIFY to a length some row's value is past, in
+                    # characters or, for a BYTE-semantics column, in bytes:
+                    # Oracle refuses it as ORA-01441 (#2909, measured on
+                    # 11.2.0.2), where PostgreSQL's type change or the length
+                    # check's validation reports a value too long.
+                    raise BackendError(
+                        'cannot decrease column length because some value is too big',
+                        ora_code=ORA_CANNOT_DECREASE_COLUMN_LENGTH,
+                    ) from error
                 worded = self._too_large_worded(sql, binds, error)
                 if worded is not None:
                     worded.rowcount = error.rowcount
