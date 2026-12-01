@@ -3682,7 +3682,9 @@ def _oci_no_row_status(
     *,
     compilation_warning: bool = False,
     session_pairs: list[tuple[int, str]] | None = None,
+    iterations: int = 1,
 ) -> bytes:
+    # `iterations`: how far an OCI 8.1.7 array DML got (#2770).
     # Pick the OCI success reply for a statement that returned no columns, so
     # sqlplus renders the right message (#348 / #349): DML carries the affected row
     # count ("N rows created/updated/deleted"); DDL / session verbs (CREATE / DROP
@@ -3692,7 +3694,9 @@ def _oci_no_row_status(
     # session bootstrap) gets the generic "PL/SQL procedure successfully completed".
     keyword = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ''
     if keyword in _OCI_DML_KEYWORDS:
-        return encode_dml_status_oci(keyword, rowcount, sequence=seq.next())
+        return encode_dml_status_oci(
+            keyword, rowcount, sequence=seq.next(), iterations=iterations
+        )
     if keyword in _OCI_TXN_COMMAND_TYPE:
         return encode_ddl_status_oci(
             _OCI_TXN_COMMAND_TYPE[keyword], sequence=seq.next()
@@ -3708,6 +3712,60 @@ def _oci_no_row_status(
             session_pairs=session_pairs,
         )
     return encode_status_oci(seq.next())
+
+
+def _answer_array_dml_oci(
+    stream: PacketStream, backend: Backend, request: ExecRequest, seq: '_OciSequence'
+) -> None:
+    # An OCI 8.1.7 array DML, SQL*Loader's INSERT (#2770): one OALL8 with a row
+    # of binds for each iteration from its offset on, run a row at a time. A
+    # row that fails ends the call with its error, which counts the rows the
+    # ones before it touched and the iteration it failed at; the client then
+    # sends the rows after it again, from there. A success counts them all.
+    # As 9.2.0.4 answers SQL*Loader 8.1.7 (captured); 11.2.0.2 can't be
+    # asked, as SQL*Loader 8.1.7 stops at its AL32UTF8.
+    rows = 0
+    for done, row in enumerate(request.bind_rows):
+        try:
+            result = backend.execute(
+                request.sql, _bind_vars(replace(request, binds=row, bind_rows=[row]))
+            )
+        except BackendError as err:
+            if done:
+                _mark_transaction(request.sql, False)
+            stream.write_packet(
+                TNS_DATA,
+                encode_error_oci(
+                    err.ora_code,
+                    str(err),
+                    sequence=seq.next(),
+                    error_pos=_oci_error_pos(err),
+                    rows=rows,
+                    iterations=request.offset + done,
+                    dml_keyword=request.sql.lstrip().split(None, 1)[0].upper(),
+                ),
+            )
+            return
+        rows += result.rowcount
+    try:
+        if request.autocommit:
+            backend.commit()
+    except BackendError as err:
+        # As a single statement's: a commit that fails is its error.
+        stream.write_packet(
+            TNS_DATA, encode_error_oci(err.ora_code, str(err), sequence=seq.next())
+        )
+        return
+    _mark_transaction(request.sql, request.autocommit)
+    stream.write_packet(
+        TNS_DATA,
+        _oci_no_row_status(
+            request.sql,
+            rows,
+            seq,
+            iterations=request.offset + len(request.bind_rows),
+        ),
+    )
 
 
 def _answer_query_oci(
@@ -3762,6 +3820,11 @@ def _answer_query_oci(
             return None, [], {}
         binds = [None if isinstance(value, TempLobRef) else value for value in binds]
         request = replace(request, binds=binds, bind_rows=[binds])
+    if request.iterations > 1:
+        # OCI 8.1.7's array DML, a row of binds per iteration from its offset
+        # on, one row alone when it resumes at the last (#2770).
+        _answer_array_dml_oci(stream, backend, request, seq)
+        return None, [], {}
     try:
         # A PL/SQL block (sqlplus VARIABLE / EXEC :v := …) hands its binds over as
         # BindVar so the backend registers them OUT-capable and returns the assigned
