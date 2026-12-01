@@ -1298,28 +1298,7 @@ class AsyncOracleConnect(_ConnectionLogic):
         from seerdb.common import ano
         from seerdb.common.ano_session import AnoChannel
 
-        Request = ano.encode_ano(
-            [
-                ano.supervisor_service(),
-                ano.auth_service(kerberos=self.externalauth),
-                ano.encryption_service(
-                    [
-                        'RC4_40',
-                        'RC4_56',
-                        'RC4_128',
-                        'RC4_256',
-                        'DES56C',
-                        'AES128',
-                        'AES192',
-                        'AES256',
-                    ]
-                ),
-                ano.data_integrity_service(
-                    ['MD5', 'SHA1', 'SHA512', 'SHA256', 'SHA384']
-                ),
-            ]
-        )
-        await self.send(TNS_DATA, Request)
+        await self.send(TNS_DATA, ano.client_request(kerberos=self.externalauth))
         Received = await self.recv(b'', b'')
         if Received is False:
             raise OperationalError('ANO negotiation: connection closed by server')
@@ -1327,24 +1306,24 @@ class AsyncOracleConnect(_ConnectionLogic):
         Response = ano.decode_container(Payload)
         if self.externalauth:
             await self._kerberos_rounds(Response)
-        ByType = {S['type']: S for S in Response['services']}
-        EncId = ByType[ano.SERVICE_ENCRYPTION]['subpackets'][1][1]
-        IntId = ByType[ano.SERVICE_DATA_INTEGRITY]['subpackets'][1][1]
-        Integrity = ByType[ano.SERVICE_DATA_INTEGRITY]
-        # A server that only *supports* ANO (encryption not required) selects the
-        # null algorithm and carries no DH — negotiation done, session plaintext.
-        if EncId == 0 or len(Integrity['subpackets']) < 8:
+        Chosen = ano.client_selection(Response)
+        if Chosen.dh is None:
+            # No encryption chosen: the session stays plain.
             logger.debug(
                 'handle_login (async): ANO negotiated, no encryption selected (enc=%d)',
-                EncId,
+                Chosen.encryption,
             )
             return
-        (Gen, Prime, ServerPub, ServerIv) = ano.extract_dh_params(Integrity)
+        (Gen, Prime, ServerPub, ServerIv) = Chosen.dh
         Dh = ano.compute_dh(Gen, Prime, ServerPub)
         await self.send(TNS_DATA, ano.dh_public_key_round(Dh.public_key))
-        self._ano = AnoChannel(EncId, IntId, Dh.session_key, ServerIv)
+        self._ano = AnoChannel(
+            Chosen.encryption, Chosen.integrity, Dh.session_key, ServerIv
+        )
         logger.debug(
-            'handle_login (async): ANO active (enc=%d integrity=%d)', EncId, IntId
+            'handle_login (async): ANO active (enc=%d integrity=%d)',
+            Chosen.encryption,
+            Chosen.integrity,
         )
 
     async def _fast_auth_login(self) -> int | None:

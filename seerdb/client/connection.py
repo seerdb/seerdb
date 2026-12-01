@@ -3978,28 +3978,7 @@ class OracleConnect(_ConnectionLogic):
         from seerdb.common import ano
         from seerdb.common.ano_session import AnoChannel
 
-        Request = ano.encode_ano(
-            [
-                ano.supervisor_service(),
-                ano.auth_service(kerberos=self.externalauth),
-                ano.encryption_service(
-                    [
-                        'RC4_40',
-                        'RC4_56',
-                        'RC4_128',
-                        'RC4_256',
-                        'DES56C',
-                        'AES128',
-                        'AES192',
-                        'AES256',
-                    ]
-                ),
-                ano.data_integrity_service(
-                    ['MD5', 'SHA1', 'SHA512', 'SHA256', 'SHA384']
-                ),
-            ]
-        )
-        self.send(TNS_DATA, Request)
+        self.send(TNS_DATA, ano.client_request(kerberos=self.externalauth))
         Received = self.recv(b'', b'')
         if Received is False:
             raise OperationalError('ANO negotiation: connection closed by server')
@@ -4007,26 +3986,26 @@ class OracleConnect(_ConnectionLogic):
         Response = ano.decode_container(Payload)
         if self.externalauth:
             self._kerberos_rounds(Response)
-        ByType = {S['type']: S for S in Response['services']}
-        EncId = ByType[ano.SERVICE_ENCRYPTION]['subpackets'][1][1]
-        IntId = ByType[ano.SERVICE_DATA_INTEGRITY]['subpackets'][1][1]
-        Integrity = ByType[ano.SERVICE_DATA_INTEGRITY]
-        # A server that only *supports* ANO (encryption not required/configured)
-        # selects the null algorithm and carries no Diffie-Hellman exchange in
-        # its reply — the negotiation completes but the session stays plaintext
-        # (go-ora activates no cipher when publicKey is empty). Leave self._ano
-        # None so send()/recv() take the ordinary TTC path.
-        if EncId == 0 or len(Integrity['subpackets']) < 8:
+        Chosen = ano.client_selection(Response)
+        if Chosen.dh is None:
+            # No encryption chosen: the session stays plain, and self._ano None
+            # keeps send()/recv() on the ordinary TTC path.
             logger.debug(
                 'handle_login: ANO negotiated, no encryption selected (enc=%d)',
-                EncId,
+                Chosen.encryption,
             )
             return
-        (Gen, Prime, ServerPub, ServerIv) = ano.extract_dh_params(Integrity)
+        (Gen, Prime, ServerPub, ServerIv) = Chosen.dh
         Dh = ano.compute_dh(Gen, Prime, ServerPub)
         self.send(TNS_DATA, ano.dh_public_key_round(Dh.public_key))
-        self._ano = AnoChannel(EncId, IntId, Dh.session_key, ServerIv)
-        logger.debug('handle_login: ANO active (enc=%d integrity=%d)', EncId, IntId)
+        self._ano = AnoChannel(
+            Chosen.encryption, Chosen.integrity, Dh.session_key, ServerIv
+        )
+        logger.debug(
+            'handle_login: ANO active (enc=%d integrity=%d)',
+            Chosen.encryption,
+            Chosen.integrity,
+        )
 
     def _read_continuation(self, Short: Exception) -> bytes:
         # The next DATA packet of a reply that ran past the bytes read so far
