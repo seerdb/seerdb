@@ -1499,6 +1499,12 @@ The PostgreSQL backend does not reproduce all of Oracle. The main limits:
   `NLS_DATE_FORMAT` and `NLS_TIMESTAMP_FORMAT`. A format from a bind or a
   column takes PostgreSQL's reading, where `FM` affects only the next element
   ([#2607](https://github.com/seerdb/seerdb/issues/2607)).
+- **`TO_DATE` of a blank value**, such as `TO_DATE(' ', 'YYYY-MM-DD')`, is
+  refused with ORA-00900, where Oracle gives ORA-01841
+  ([#2903](https://github.com/seerdb/seerdb/issues/2903)).
+- **XMLTYPE's methods**, such as `getClobVal()` and `getStringVal()`, are
+  refused with ORA-00900; an XMLTYPE column stores and reads back
+  ([#2904](https://github.com/seerdb/seerdb/issues/2904)).
 
 The full list, with the reasons, is in the backend module's docstring
 (`seerdb/server/backends/postgres.py`). Where the backend accepts more than
@@ -1523,7 +1529,15 @@ server from 9i on refuses an 8.1.7 loader's, and exp
 and imp are not served
 ([#2893](https://github.com/seerdb/seerdb/issues/2893)). Nor is svrmgrl 8.1.7,
 which speaks the Oracle7-era cursor calls at 8i's widths and is dropped at its
-login ([#2899](https://github.com/seerdb/seerdb/issues/2899)). By
+login ([#2899](https://github.com/seerdb/seerdb/issues/2899)). JDBC thin 8.1.7
+isn't served either: it speaks version 5 of the protocol negotiation, and like
+the 8.1.7 utilities it can't log in where the database is AL32UTF8
+([#2901](https://github.com/seerdb/seerdb/issues/2901)). Nor are exp, imp and
+SQL*Loader 9.2, whose binds in the older cursor calls and in a piggybacked
+OALL8 aren't read yet ([#2902](https://github.com/seerdb/seerdb/issues/2902)).
+SQL*Loader 8.1.7's `0x68` calls are answered without a commit; its rows are
+committed at its logoff, so a load that dies partway may keep fewer rows than
+on Oracle ([#2905](https://github.com/seerdb/seerdb/issues/2905)). By
 default a client from before 10g, JDBC thin 9.2 or sqlplus 9.2 or 8.1.7, is refused
 with ORA-28040 (*No matching authentication protocol*), as 18c and later
 refuse it. With `--allowed-logon-version 8` JDBC
@@ -1534,7 +1548,7 @@ blocks with IN, OUT and IN OUT binds of those types. A query's CLOB, NCLOB
 and BLOB columns are served too, each LOB's length and content read through
 TTI_LOBOPS, and a statement binds a NULL of one. These are refused with
 ORA-03115, and the session goes on
-([#2770](https://github.com/seerdb/seerdb/issues/2770)):
+([#2906](https://github.com/seerdb/seerdb/issues/2906)):
 - a bind or a column of another type;
 - a LOB bound with a value, or written;
 - any other call.
