@@ -1521,7 +1521,9 @@ Clients from 9.2 on are told AL32UTF8 either way. With it, SQL*Loader 8.1.7
 loads by its conventional path; its direct path is refused with ORA-02371, as a
 server from 9i on refuses an 8.1.7 loader's, and exp
 and imp are not served
-([#2893](https://github.com/seerdb/seerdb/issues/2893)). By
+([#2893](https://github.com/seerdb/seerdb/issues/2893)). Nor is svrmgrl 8.1.7,
+which speaks the Oracle7-era cursor calls at 8i's widths and is dropped at its
+login ([#2899](https://github.com/seerdb/seerdb/issues/2899)). By
 default a client from before 10g, JDBC thin 9.2 or sqlplus 9.2 or 8.1.7, is refused
 with ORA-28040 (*No matching authentication protocol*), as 18c and later
 refuse it. With `--allowed-logon-version 8` JDBC
