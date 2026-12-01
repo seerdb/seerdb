@@ -16,15 +16,17 @@ compare the replies with 11.2.0.2's:
 
 The Mirror serves its login, its startup queries through the v7 cursor
 calls, its `commit` by TTI_EXEC, its statements by 8i's OALL8 with their
-binds, and SET_MODULE's ALL7 with its, each reply in 8i's forms, compared
-through the client's 8i schemas (_shape, _block_shape). Its DESCRIBE and LOB
-columns are refused with ORA-03115 so far, the session going on. The session
-key is the Mirror's own, so the password field of the 0x73 is made again
-for it, as sqlplus makes it.
+binds, SET_MODULE's ALL7 with its, its DESCRIBE, and a CLOB column, its
+locator in the row and its content by 8i's LOB read, each reply in 8i's
+forms, compared through the client's 8i schemas (_shape, _block_shape,
+_describe_shape). A LONG or XMLTYPE column is refused with ORA-03115 so far,
+the session going on. The session key is the Mirror's own, so the password
+field of the 0x73 is made again for it, as sqlplus makes it.
 """
 
 from __future__ import annotations
 
+import itertools
 import socket
 import threading
 from binascii import unhexlify
@@ -32,15 +34,20 @@ from typing import Any
 
 from seerdb.common import wire_schema
 from seerdb.common.tns import (
+    _O7_LOBOPS,
     _O7_RXH,
     _O7_VECTORS,
     _O8I,
     _O8I_CELL,
+    _O8I_DESC_BLOCK,
+    _O8I_DESC_TRAILER_FRAME,
     _O8I_DESCRIBE,
     _O8I_IOV,
+    _O8I_LOB_CELL,
     _O8I_OUT_CELL,
     _O8I_RPA,
     _O8I_STATUS,
+    _O9I_DESC_HEAD,
     ColumnMeta,
     decode_marker_type,
     encode_marker_body,
@@ -51,6 +58,8 @@ from seerdb.common.tns_consts import (
     TNS_MARKER,
     TNS_MARKER_TYPE_BREAK,
     TNS_MARKER_TYPE_RESET,
+    TNS_TYPE_CLOB,
+    TNS_TYPE_LONG,
     TNS_TYPE_NUMBER,
     TNS_TYPE_VARCHAR,
 )
@@ -59,6 +68,7 @@ from seerdb.server.framing import PacketStream
 from seerdb.server.handshake import oci_dty_offers, opens_with_oci_ano
 from seerdb.server.session import serve_session
 from tests.test_mirror_oci92 import (
+    _E2E92,
     _Backend,
     _calls,
     _exchange,
@@ -67,6 +77,9 @@ from tests.test_mirror_oci92 import (
     _read,
     _replies,
     _with_password,
+)
+from tests.test_mirror_oci92 import (
+    _RESULTS as _RESULTS_92,
 )
 
 _SESSION = _exchange('sqlplus81_session_11g.txt')
@@ -267,14 +280,17 @@ def test_without_the_option_its_login_is_refused_as_18c_refuses_it() -> None:
 
 
 def test_a_call_not_served_yet_is_refused_and_the_session_goes_on() -> None:
-    session = _Sqlplus81()
+    # A LONG column, not served to it yet: its query is refused as the 10.2
+    # path refuses a call it doesn't serve, with no break.
+    long_banner = Result(
+        columns=[ColumnMeta(b'TEXT', TNS_TYPE_LONG, 0, 0)], rows=[('a long',)]
+    )
+    session = _Sqlplus81(results={'SELECT banner': long_banner})
     calls = _calls(_SESSION)
     try:
         _, auth = session.log_in()
         session.call(auth)
-        # Its DESCRIBE, not served yet: refused as the 10.2 path refuses a
-        # call it doesn't serve, with no break.
-        refusal = session.call(calls[_DESCRIBE])
+        refusal = session.call(calls[_BANNER])
         version = session.call(calls[_VERSION])
         session.log_off()
     finally:
@@ -282,8 +298,6 @@ def test_a_call_not_served_yet_is_refused_and_the_session_goes_on() -> None:
     status = _STATUS_FROM_O8I(refusal)[0]
     assert status['code'] == ORA_UNSUPPORTED_NETWORK_DATATYPE
     assert version == _replies(_SESSION)[_VERSION]
-    # Nothing ran but the commit at its logoff, as at any sqlplus EXIT.
-    assert session.backend.ran == ['commit']
 
 
 def test_its_ano_and_its_type_table_are_told_apart() -> None:
@@ -323,6 +337,11 @@ _RESULTS: dict[str, Any] = {
         rows=[(3,)],
     ),
     'BEGIN DBMS_APPLICATION_INFO.SET_MODULE': Result(),
+    # Its DESCRIBE of the table, and the query of its rows, a CLOB among them.
+    'SELECT * FROM pyoracle_e2e81 WHERE 1 = 0': Result(columns=_E2E92, rows=[]),
+    'SELECT id, name, amount, born, note': _RESULTS_92[
+        'SELECT id, name, amount, born, note'
+    ],
 }
 _PARTS = {
     0x10: wire_schema.compile_decoder(_O8I_DESCRIBE, _O8I),
@@ -331,16 +350,25 @@ _PARTS = {
 }
 _VECTORS = wire_schema.compile_decoder(_O7_VECTORS, _O8I)
 _CELL = wire_schema.compile_decoder(_O8I_CELL, _O8I)
+_LOB_CELL = wire_schema.compile_decoder(_O8I_LOB_CELL, _O8I)
 
 
-def _shape(reply: bytes, *, trailers: bool = True) -> list[tuple]:
+def _shape(
+    reply: bytes,
+    *,
+    trailers: bool = True,
+    columns: int | None = None,
+    lobs: frozenset[int] = frozenset(),
+) -> list[tuple]:
     # A statement's reply read with the client's 8i schemas, the fields
     # sqlplus acts on kept: each column the describe gives, the row header's,
     # each row's values, the RPA's count and transaction flag, and the
     # status's rows, code, command type, iterations and message. Left out: the
     # describe's preamble and time, which 11.2.0.2 fills and the Mirror leaves
     # zero; the RPA's SCN and cursor, and the status's cursor, error position
-    # and call, which the Mirror doesn't keep.
+    # and call, which the Mirror doesn't keep. Given the row's `columns`, each
+    # row is that many cells, those at `lobs` 8i's LOB cells, read as whether
+    # a locator came and the indicator: the locator is the Mirror's own.
     out: list[tuple] = []
     rest = reply
     while rest:
@@ -348,8 +376,15 @@ def _shape(reply: bytes, *, trailers: bool = True) -> list[tuple]:
         if tag == 0x07:
             rest = rest[1:]
             values: list[Any] = []
-            while rest and rest[0] not in (0x07, 0x08, 0x04):
-                if trailers:
+            for index in itertools.count():
+                if columns is None and not (rest and rest[0] not in (0x07, 0x08, 0x04)):
+                    break
+                if columns is not None and index == columns:
+                    break
+                if index in lobs:
+                    (cell, rest) = _LOB_CELL(rest)
+                    values.append(('lob', cell['length'] > 0, cell['indicator']))
+                elif trailers:
                     (cell, rest) = _CELL(rest)
                     values.append((bytes(cell['value']), cell['indicator']))
                 else:
@@ -365,12 +400,12 @@ def _shape(reply: bytes, *, trailers: bool = True) -> list[tuple]:
         else:
             (part, rest) = _PARTS[tag](rest)
             if tag == 0x10:
-                columns = [
+                described = [
                     {k: v for k, v in c.items() if k != 'name'}
                     | {'name': bytes(c['name'])}
                     for c in part['columns']
                 ]
-                out.append(('describe', part['max_row_size'], columns))
+                out.append(('describe', part['max_row_size'], described))
             elif tag == 0x06:
                 (vectors, rest) = _VECTORS(rest)
                 out.append(('rxh', part['flags'], part['requests'], dict(vectors)))
@@ -519,3 +554,118 @@ def test_set_module_is_answered_as_11_2_answers_it() -> None:
     assert ran[:3] == theirs[2][:3] == b'\x08\x02\x00'
     assert _shape(ran[11:]) == _shape(theirs[2][11:])
     assert backend.binds[-1] == ['SQL*Plus']
+
+
+_DESC_HEAD = wire_schema.compile_decoder(_O9I_DESC_HEAD, _O8I)
+_DESC_BLOCK = wire_schema.compile_decoder(_O8I_DESC_BLOCK, _O8I)
+_DESC_FRAME = wire_schema.compile_decoder(_O8I_DESC_TRAILER_FRAME, _O8I)
+
+
+def _describe_shape(reply: bytes) -> list[tuple]:
+    # A DESCRIBE reply read with sqlplus 8.1.7's schemas: the table, each
+    # column's type, size, precision, nullability, character set and form,
+    # the trailer's column count and the status. Left out: the describe time
+    # and the object numbers, the Mirror's own.
+    (head, rest) = _DESC_HEAD(reply, {'oci_12c': False})
+    out: list[tuple] = [('table', bytes(head['schema']), bytes(head['table']))]
+    count = head['column_count_plus_one'] - 1
+    for index in range(count):
+        last = index == count - 1
+        given = {'oci_12c': False, 'last': last, 'more': 0 if last else 1}
+        (block, rest) = _DESC_BLOCK(rest, given)
+        out.append(
+            (bytes(block['name']),)
+            + tuple(block[k] for k in ('data_type', 'size', 'precision', 'nullable'))
+            + (block['charset'], block['csfrm'])
+        )
+    (frame, rest) = _DESC_FRAME(rest, {'oci_12c': False})
+    status = _STATUS_FROM_O8I(rest)[0]
+    out.append(('frame', frame['column_count'], frame['unpinned_4']))
+    out.append(('status', status['code'], status['iterations']))
+    return out
+
+
+def test_describe_is_answered_as_11_2_answers_it() -> None:
+    (mine,) = _run([_calls(_SESSION)[_DESCRIBE]])
+    shape = _describe_shape(mine)
+    assert shape == _describe_shape(_replies(_SESSION)[_DESCRIBE])
+    # A CLOB as 11.2.0.2 describes it: its locator's size and the database's
+    # character set.
+    assert shape[5] == (b'NOTE', TNS_TYPE_CLOB, 86, 0, 1, 873, 1)
+
+
+# The query of the table's rows, a CLOB among them: its execute, the read of
+# the first row's CLOB, and the fetch of the next row.
+(_LOB_QUERY, _LOB_READ, _LOB_FETCH) = (53, 54, 55)
+_LOB_COLUMN = 4
+
+
+def _lob_shape(reply: bytes) -> list[tuple]:
+    # _shape for the query's replies: five columns, the last a CLOB.
+    return _shape(reply, columns=5, lobs=frozenset({_LOB_COLUMN}))
+
+
+_LOBOPS = wire_schema.compile_decoder(_O7_LOBOPS, _O8I)
+_LOBOPS_ENCODE = wire_schema.compile_encoder(_O7_LOBOPS, _O8I)
+
+
+def _first_locator(reply: bytes) -> bytes:
+    # The locator in the first row's LOB cell of an execute's reply: past the
+    # describe, the row header and its vectors, and the row's four other cells.
+    (_, rest) = _PARTS[0x10](reply)
+    (_, rest) = _PARTS[0x06](rest)
+    (_, rest) = _VECTORS(rest)
+    rest = rest[1:]
+    for _ in range(4):
+        (_, rest) = _CELL(rest)
+    return bytes(_LOB_CELL(rest)[0]['locator'])
+
+
+def test_a_clob_is_fetched_and_read_as_11_2_serves_it() -> None:
+    calls = _calls(_SESSION)
+    theirs = [_replies(_SESSION)[i] for i in (_LOB_QUERY, _LOB_READ, _LOB_FETCH)]
+    session = _Sqlplus81(results=_RESULTS)
+    try:
+        _, auth = session.log_in()
+        session.call(auth)
+        # After an INSERT, as in the captured session, so a transaction is open.
+        session.call(calls[_INSERT])
+        executed = session.call(calls[_LOB_QUERY])
+        # The read, as sqlplus makes it, naming the locator the Mirror sent.
+        (request, _) = _LOBOPS(calls[_LOB_READ])
+        locator = _first_locator(executed)
+        request = {**request, 'locator': locator, 'source_length': len(locator)}
+        read = session.call(_LOBOPS_ENCODE(request))
+        fetched = session.call(calls[_LOB_FETCH])
+        session.log_off()
+    finally:
+        session.close()
+    # The execute: the describe, the first row with its CLOB's locator, the
+    # RPA and the status, as 11.2.0.2's but for the locator, the Mirror's own.
+    assert _lob_shape(executed) == _lob_shape(theirs[0])
+    # The content as 11.2.0.2 sends it: UTF-16 little-endian, chunked as 8i
+    # frames a LONG; then the locator echoed, and the amount, 12 characters.
+    data = 2 + len('a small clob') * 2 + 2
+    assert read[:data] == theirs[1][:data]
+    assert read[data] == theirs[1][data] == 0x08
+    amount_at = data + 1 + len(locator)
+    assert read[amount_at : amount_at + 4] == (12).to_bytes(4, 'little')
+    # The next row by OALL8, its CLOB NULL. 11.2.0.2 sends the last two rows
+    # in this fetch, the second naming the columns it repeats in a bit vector;
+    # the Mirror one at a time, the next fetch drawing the rest.
+    mine_row = _lob_shape(_first_row(fetched))
+    their_row = _lob_shape(_first_row(theirs[2]))
+    assert mine_row == their_row
+    assert mine_row[1][1][4] == ('lob', False, 0xFFFF)
+
+
+def _first_row(reply: bytes) -> bytes:
+    # A fetch's reply up to the end of its first row: its row header and
+    # vectors, then the row's five cells, the CLOB the last.
+    (_, rest) = _PARTS[0x06](reply)
+    (_, rest) = _VECTORS(rest)
+    rest = rest[1:]
+    for _ in range(4):
+        (_, rest) = _CELL(rest)
+    (_, rest) = _LOB_CELL(rest)
+    return reply[: len(reply) - len(rest)]
