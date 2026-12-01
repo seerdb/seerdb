@@ -86,7 +86,7 @@ The Mirror serves any client that speaks Oracle's thin protocol at the field
 version of Oracle 10.2 or later, and sqlplus (OCI) from 10.2. At
 `--allowed-logon-version 8` it serves JDBC thin 9.2 too, all but a few of its
 calls (*Known limits*), sqlplus / OCI 9.2,
-and sqlplus 8.1.7 but for its LONG and XMLTYPE columns
+and sqlplus 8.1.7 but for its XMLTYPE columns
 ([#2770](https://github.com/seerdb/seerdb/issues/2770)). What is checked, and how
 (measured 2026-10-31):
 
@@ -1495,8 +1495,9 @@ serves.** Those are thin clients from 10.2 on, and sqlplus / OCI from 10.2 on,
 and JDBC thin 9.2 at `--allowed-logon-version 8`. sqlplus / OCI 9.2 is served
 there too, its statements as 10.2's are, and its own startup queries through
 the older cursor calls they use. sqlplus 8.1.7 is served the same way, in
-8i's forms, but for its LONG and XMLTYPE
-columns, which are refused with ORA-03115 so far. By
+8i's forms, but for its XMLTYPE
+columns, which are refused with ORA-03115: sqlplus 8.1.7 hangs up on 11.2.0.2's
+too. By
 default a client from before 10g, JDBC thin 9.2 or sqlplus 9.2 or 8.1.7, is refused
 with ORA-28040 (*No matching authentication protocol*), as 18c and later
 refuse it. With `--allowed-logon-version 8` JDBC

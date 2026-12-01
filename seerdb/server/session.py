@@ -3809,10 +3809,11 @@ def _answer_query_oci(
     )
     xmltype = any(oci_is_xmltype(col) for col in result.columns)
     o8i = _OCI_8I_SESSION.get()
-    if o8i and (xmltype or has_long):
-        # 8i's LONG and XMLTYPE rows aren't served to sqlplus 8.1.7 yet
-        # (#2770): refused, so the session goes on.
-        _refuse_unhandled_oci(stream, 'a LONG or XMLTYPE column to sqlplus 8.1.7', seq)
+    if o8i and xmltype:
+        # An XMLTYPE column isn't served to sqlplus 8.1.7 (#2770): 11.2.0.2
+        # describes the type to it, and sqlplus 8.1.7 hangs up there
+        # (captured). Refused, so the session goes on.
+        _refuse_unhandled_oci(stream, 'an XMLTYPE column to sqlplus 8.1.7', seq)
         return None, [], {}
     # An XMLTYPE column too: a live server answers its execute with the
     # describe alone, as for a LOB, and sends the row on the fetch, after

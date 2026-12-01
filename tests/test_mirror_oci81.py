@@ -13,15 +13,18 @@ compare the replies with 11.2.0.2's:
 - sqlplus81_bad_password_11g.txt: a wrong password, refused with ORA-01017;
 - sqlplus81_refused_18c.txt: 18c's refusal of its login, ORA-28040, which the
   Mirror sends when the option is off.
+- sqlplus81_long_11g.txt: a LONG column's query, then an XMLTYPE column's,
+  whose type 11.2.0.2 describes and sqlplus 8.1.7 hangs up on.
 
 The Mirror serves its login, its startup queries through the v7 cursor
 calls, its `commit` by TTI_EXEC, its statements by 8i's OALL8 with their
-binds, SET_MODULE's ALL7 with its, its DESCRIBE, and a CLOB column, its
-locator in the row and its content by 8i's LOB read, each reply in 8i's
-forms, compared through the client's 8i schemas (_shape, _block_shape,
-_describe_shape). A LONG or XMLTYPE column is refused with ORA-03115 so far,
-the session going on. The session key is the Mirror's own, so the password
-field of the 0x73 is made again for it, as sqlplus makes it.
+binds, SET_MODULE's ALL7 with its, its DESCRIBE, a CLOB column, its locator
+in the row and its content by 8i's LOB read, and a LONG column, a row a
+fetch, each reply in 8i's forms, compared through the client's 8i schemas
+(_shape, _block_shape, _describe_shape). An XMLTYPE column is refused with
+ORA-03115, the session going on: sqlplus 8.1.7 hangs up on 11.2.0.2's
+(sqlplus81_long_11g.txt). The session key is the Mirror's own, so the
+password field of the 0x73 is made again for it, as sqlplus makes it.
 """
 
 from __future__ import annotations
@@ -44,6 +47,7 @@ from seerdb.common.tns import (
     _O8I_DESCRIBE,
     _O8I_IOV,
     _O8I_LOB_CELL,
+    _O8I_LONG_CELL,
     _O8I_OUT_CELL,
     _O8I_RPA,
     _O8I_STATUS,
@@ -58,6 +62,7 @@ from seerdb.common.tns_consts import (
     TNS_MARKER,
     TNS_MARKER_TYPE_BREAK,
     TNS_MARKER_TYPE_RESET,
+    TNS_TYPE_ADT,
     TNS_TYPE_CLOB,
     TNS_TYPE_LONG,
     TNS_TYPE_NUMBER,
@@ -85,6 +90,7 @@ from tests.test_mirror_oci92 import (
 _SESSION = _exchange('sqlplus81_session_11g.txt')
 _BAD = _exchange('sqlplus81_bad_password_11g.txt')
 _REFUSED_18C = _exchange('sqlplus81_refused_18c.txt')
+_LONGS = _exchange('sqlplus81_long_11g.txt')
 _STATUS_FROM_O8I = wire_schema.compile_decoder(_O8I_STATUS, _O8I)
 # Its calls, in order: ANO, PRO, the type request, 0x76, 0x73, 0x54, VERSION,
 # 0x54, then its first startup call, a cursor's open.
@@ -280,12 +286,14 @@ def test_without_the_option_its_login_is_refused_as_18c_refuses_it() -> None:
 
 
 def test_a_call_not_served_yet_is_refused_and_the_session_goes_on() -> None:
-    # A LONG column, not served to it yet: its query is refused as the 10.2
-    # path refuses a call it doesn't serve, with no break.
-    long_banner = Result(
-        columns=[ColumnMeta(b'TEXT', TNS_TYPE_LONG, 0, 0)], rows=[('a long',)]
+    # An XMLTYPE column, not served to it: 11.2.0.2 describes the type and
+    # sqlplus 8.1.7 hangs up (sqlplus81_long_11g.txt). Its query is refused as
+    # the 10.2 path refuses a call it doesn't serve, with no break.
+    doc = ColumnMeta(
+        b'DOC', TNS_TYPE_ADT, 0, 0, type_schema=b'SYS', type_name=b'XMLTYPE'
     )
-    session = _Sqlplus81(results={'SELECT banner': long_banner})
+    xml_banner = Result(columns=[doc], rows=[('<a/>',)])
+    session = _Sqlplus81(results={'SELECT banner': xml_banner})
     calls = _calls(_SESSION)
     try:
         _, auth = session.log_in()
@@ -351,6 +359,7 @@ _PARTS = {
 _VECTORS = wire_schema.compile_decoder(_O7_VECTORS, _O8I)
 _CELL = wire_schema.compile_decoder(_O8I_CELL, _O8I)
 _LOB_CELL = wire_schema.compile_decoder(_O8I_LOB_CELL, _O8I)
+_LONG_CELL = wire_schema.compile_decoder(_O8I_LONG_CELL, _O8I)
 
 
 def _shape(
@@ -359,6 +368,7 @@ def _shape(
     trailers: bool = True,
     columns: int | None = None,
     lobs: frozenset[int] = frozenset(),
+    longs: frozenset[int] = frozenset(),
 ) -> list[tuple]:
     # A statement's reply read with the client's 8i schemas, the fields
     # sqlplus acts on kept: each column the describe gives, the row header's,
@@ -368,7 +378,8 @@ def _shape(
     # zero; the RPA's SCN and cursor, and the status's cursor, error position
     # and call, which the Mirror doesn't keep. Given the row's `columns`, each
     # row is that many cells, those at `lobs` 8i's LOB cells, read as whether
-    # a locator came and the indicator: the locator is the Mirror's own.
+    # a locator came and the indicator: the locator is the Mirror's own; those
+    # at `longs` 8i's LONG cells, the value, the indicator and the return code.
     out: list[tuple] = []
     rest = reply
     while rest:
@@ -384,6 +395,16 @@ def _shape(
                 if index in lobs:
                     (cell, rest) = _LOB_CELL(rest)
                     values.append(('lob', cell['length'] > 0, cell['indicator']))
+                elif index in longs:
+                    (cell, rest) = _LONG_CELL(rest)
+                    values.append(
+                        (
+                            'long',
+                            bytes(cell['value'] or b''),
+                            cell['indicator'],
+                            cell['return_code'],
+                        )
+                    )
                 elif trailers:
                     (cell, rest) = _CELL(rest)
                     values.append((bytes(cell['value']), cell['indicator']))
@@ -669,3 +690,64 @@ def _first_row(reply: bytes) -> bytes:
         (_, rest) = _CELL(rest)
     (_, rest) = _LOB_CELL(rest)
     return reply[: len(reply) - len(rest)]
+
+
+# The query of a table with a LONG column (sqlplus81_long_11g.txt): its
+# execute, then the fetches of its three rows and the one that ends them.
+_LONG_QUERY = 49
+_LONG_FETCHES = range(50, 54)
+_LONG_INSERTS = range(46, 49)
+_LONG_TABLE = [
+    ColumnMeta(b'ID', TNS_TYPE_NUMBER, 22, 22, charset=0, csfrm=0, precision=9),
+    ColumnMeta(b'TXT', TNS_TYPE_LONG, 0, 0),
+]
+_LONG_RESULTS: dict[str, Any] = {
+    'INSERT INTO pyoracle_long81': Result(rowcount=1),
+    'SELECT id, txt': Result(
+        columns=_LONG_TABLE,
+        rows=[(1, 'a short long value'), (2, None), (3, 'x' + 'y' * 149)],
+    ),
+}
+
+
+def _rowless(shape: list[tuple]) -> list[tuple]:
+    # A shape with its status's rows left out.
+    return [part[:1] + part[2:] if part[0] == 'status' else part for part in shape]
+
+
+def _long_shape(reply: bytes) -> list[tuple]:
+    # _shape for its replies, two columns, the second a LONG. Left out: the
+    # first fetch's row header flags, 0x22 from 11.2.0.2, which marks the
+    # cursor's first rows, and 2 from the Mirror, as on every fetch after.
+    return [
+        part[:1] + part[2:] if part[0] == 'rxh' else part
+        for part in _shape(reply, columns=2, longs=frozenset({1}))
+    ]
+
+
+def test_a_long_column_is_fetched_as_11_2_serves_it() -> None:
+    calls = _calls(_LONGS)
+    replies = _replies(_LONGS)
+    session = _Sqlplus81(results=_LONG_RESULTS)
+    try:
+        _, auth = session.log_in()
+        session.call(auth)
+        # After its INSERTs, as in the captured session, so a transaction is open.
+        for insert in _LONG_INSERTS:
+            session.call(calls[insert])
+        executed = session.call(calls[_LONG_QUERY])
+        fetched = [session.call(calls[i]) for i in _LONG_FETCHES]
+        session.log_off()
+    finally:
+        session.close()
+    # The execute: the describe, then the RPA and the status, no row.
+    assert _long_shape(executed) == _long_shape(replies[_LONG_QUERY])
+    # A row a fetch: the LONG chunked in 64 bytes however short, a NULL one a
+    # bare zero with return code 1405; then the end, ORA-01403. Each status's
+    # rows left out: 11.2.0.2 counts the cursor's, 1, 2 and 3, the Mirror
+    # doesn't keep that count, as for sqlplus 9.2's fetches.
+    theirs = [replies[i] for i in _LONG_FETCHES]
+    assert [_rowless(_long_shape(m)) for m in fetched] == [
+        _rowless(_long_shape(t)) for t in theirs
+    ]
+    assert _long_shape(fetched[1])[1][1][1] == ('long', b'', 0xFFFF, 1405)

@@ -7539,8 +7539,29 @@ bytes, as for sqlplus 9.2, and sqlplus 8.1.7 echoes it. The Mirror sends one
 LOB row per fetch, where 11.2.0.2 sent the last two rows in one fetch, the
 second naming its repeated columns in a bit vector.
 
-Not served yet, each refused with ORA-03115, the session going on: LONG and
-XMLTYPE columns.
+**A LONG column** (captured 2026-12-01):
+- **The execute's reply** is the describe, then the RPA and the status, with
+  no row header and no row; the status counts no rows. The describe gives a
+  row with a LONG a size of 0, and the LONG itself is text in the database's
+  character set (flag 0x80, 873, form 1).
+- **Each OALL8 fetch** returns one row. Its options word carries a bit above
+  the fetch option, `0x00040040`. The reply is:
+  - the row header, flags `0x22` the first time and 2 after;
+  - the row, its LONG as 8i's LONG cell (`_O8I_LONG_CELL`): the value chunked
+    however short, `fe`, 64-byte chunks with ub1 lengths, a zero-length chunk,
+    then the indicator and the return code. A NULL LONG is a bare zero with
+    the indicator -1 and return code 1405 (`00 ff ff 7d 05`);
+  - the RPA, and the status, which counts the cursor's rows so far.
+- **The fetch after the last row** gets the RPA and ORA-01403.
+
+The Mirror sends the same, but for two fields sqlplus doesn't act on: the
+first fetch's flags, which are 2, and each status's row count, which it
+doesn't keep.
+
+**An XMLTYPE column** isn't served. 11.2.0.2 itself doesn't serve it to
+sqlplus 8.1.7 either: after the describe, sqlplus asks for the type twice
+(TTI_KOD, 0x5c) and then hangs up without a word. The Mirror refuses the
+query with ORA-03115, and the session goes on.
 
 ### 19.9 Oracle 8i SELECT — the 9.2-era OALL8 request (#244)
 

@@ -6778,6 +6778,9 @@ _FETCH_TO_OCI = wire_schema.compile_encoder(_FETCH, _OCI)
 _AL8I4_FETCH_ROWS = 1
 
 
+_OCI_FETCH_OPTIONS_MASK = 0xFFFF
+
+
 def o9i_fetch_as_oci(payload: bytes) -> bytes | None:
     """sqlplus 9.2's fetch -- an OALL8 of the fetch option alone, with no SQL,
     its cursor in the header and the rows in its second al8i4 entry, which
@@ -6790,7 +6793,9 @@ def o9i_fetch_as_oci(payload: bytes) -> bytes | None:
         (cursor, al8i4_at, head) = _oci_all8_head(payload, sql_present=False)
     except (InterfaceError, ValueError, IndexError):
         return None
-    if head['options'] != TNS_EXEC_OPTION_FETCH:
+    # The fetch option alone in the low word: sqlplus 8.1.7 fetching a LONG
+    # sets a bit above it too, 0x00040040 (#2770, captured).
+    if head['options'] & _OCI_FETCH_OPTIONS_MASK != TNS_EXEC_OPTION_FETCH:
         return None
     at = al8i4_at + 4 * _AL8I4_FETCH_ROWS
     if len(payload) < at + 4:
@@ -14419,12 +14424,16 @@ _OCI_LOB_DESCRIBE_TAIL = _oci_lob_describe_tail()
 _OCI_MORE_ROWS_FLAG = 0x1E
 
 
-def _oci_row_status(sequence: int, *, more: bool = False, rowcount: int = 0) -> bytes:
+def _oci_row_status(
+    sequence: int, *, more: bool = False, rowcount: int = 0, no_rows: bool = False
+) -> bytes:
     # The status frame (offset 11 a required sentinel), then the rows OER, which
-    # the 12c band widens (#1282).
+    # the 12c band widens (#1282). `no_rows`: a reply that carried none, which
+    # 9.2's and 8i's statuses count as 0 (sqlplus 8.1.7's LONG query, #2770).
     return _oci_status_frame_prefix(row_producing=True) + _oci_oer(
         {
             **_OCI_OER_ROWS,
+            **({'row_kind': 0} if no_rows else {}),
             'sequence': sequence,
             'error_pos': _OCI_MORE_ROWS_FLAG if more else 0,
             'rowcount': rowcount,
@@ -14518,9 +14527,41 @@ def _o8i_cell(value: object, col: ColumnMeta, slot: int | None = None) -> bytes:
             )
             + trailer
         )
+    if carried_col.data_type in (TNS_TYPE_LONG, TNS_TYPE_LONGRAW):
+        return _o8i_long_cell(carried)
     if value is None:
         return b'\x00' + trailer
     return _o8i_bare_cell(value, col) + trailer
+
+
+# A LONG or LONG RAW cell to sqlplus 8.1.7 (_O8I_LONG_CELL, #2770), as
+# 11.2.0.2 sends it: the value chunked however short, in 64-byte chunks with
+# ub1 lengths after a 0xFE and up to a zero-length chunk, then the indicator
+# and the return code; NULL a bare zero, the indicator -1 and return code
+# 1405, ORA-01405's (captured).
+_O8I_LONG_CHUNK = 64
+_O8I_NULL_LONG_RETURN_CODE = 1405
+
+
+def _o8i_long_cell(value: object) -> bytes:
+    if value is None:
+        return b'\x00' + _O8I_NULL_CELL_O8I(
+            {
+                'indicator': _O8I_NULL_INDICATOR,
+                'return_code': _O8I_NULL_LONG_RETURN_CODE,
+            }
+        )
+    data = value.encode('utf-8') if isinstance(value, str) else bytes(cast(Any, value))
+    chunks = b''.join(
+        bytes([len(data[at : at + _O8I_LONG_CHUNK])]) + data[at : at + _O8I_LONG_CHUNK]
+        for at in range(0, len(data), _O8I_LONG_CHUNK)
+    )
+    return (
+        bytes([TNS_LONG_LENGTH_INDICATOR])
+        + chunks
+        + b'\x00'
+        + _O8I_NULL_CELL_O8I({'indicator': 0, 'return_code': 0})
+    )
 
 
 def _o8i_bare_cell(value: object, col: ColumnMeta, slot: int | None = None) -> bytes:
@@ -14590,6 +14631,10 @@ def encode_long_fetch_row_oci(
     nor the 1403 terminator — a following empty fetch drains that)."""
     if len(row) != len(columns):
         raise InterfaceError('row width does not match the column count')
+    if _OCI_8I_SESSION.get():
+        # To sqlplus 8.1.7 a fetch's reply like any other, its LONG 8i's LONG
+        # cell, then the RPA and the status (#2770, captured).
+        return encode_fetch_batch_oci(columns, [row], sequence=sequence, more=True)
     out = bytearray(_oci_rxh())
     out += bytes([TTI_RXD]) + b''.join(
         _encode_oci_value(v, col, i) for i, (v, col) in enumerate(zip(row, columns))
@@ -14695,7 +14740,10 @@ def encode_query_response_oci(
     ``sequence`` is the live per-session OER counter for the status trailer.
     """
     out = bytearray(encode_describe_oci(columns))
-    out += _oci_dcb_tail(len(columns))
+    # sqlplus 8.1.7's reply with no row has no row header either, as
+    # 11.2.0.2's to its LONG query (#2770, captured).
+    if rows or not _OCI_8I_SESSION.get():
+        out += _oci_dcb_tail(len(columns))
     # sqlplus 8.1.7's rows in an execute's reply are 8i's cells (#2770).
     cell = _o8i_cell if _OCI_8I_SESSION.get() else _encode_oci_value
     for row in rows:
@@ -14704,7 +14752,8 @@ def encode_query_response_oci(
         out += bytes([TTI_RXD]) + b''.join(
             cell(v, col, i) for i, (v, col) in enumerate(zip(row, columns))
         )
-    out += _oci_row_status(sequence, more=more)
+    no_rows = not rows and _OCI_8I_SESSION.get()
+    out += _oci_row_status(sequence, more=more, no_rows=no_rows)
     return bytes(out)
 
 
@@ -22330,12 +22379,22 @@ def _o8i_describe(columns: list[ColumnMeta]) -> bytes:
     # zero, the row size, and each column as it describes them to JDBC thin
     # 9.2 (_o7_describe_column, captured). The row size adds up the columns'
     # lengths as described, a DATE's as its 7 bytes: 4091 for a NUMBER(9),
-    # a VARCHAR2(40), a NUMBER(10,2), a DATE and a CLOB.
+    # a VARCHAR2(40), a NUMBER(10,2), a DATE and a CLOB. A row with a LONG
+    # has none, 0, and the LONG is text in the database's character set
+    # (captured).
     described = [_o7_describe_column(column) for column in columns]
-    row_size = sum(
-        _O9I_DESCRIBE_DATE if column.data_type == TNS_TYPE_DATE else value['max_length']
-        for column, value in zip(columns, described)
-    )
+    for column, value in zip(columns, described):
+        if column.data_type == TNS_TYPE_LONG:
+            value.update(flags=0x80, charset=column.charset, csfrm=column.csfrm)
+    if any(column.data_type in _OCI_LONG_TYPES for column in columns):
+        row_size = 0
+    else:
+        row_size = sum(
+            _O9I_DESCRIBE_DATE
+            if column.data_type == TNS_TYPE_DATE
+            else value['max_length']
+            for column, value in zip(columns, described)
+        )
     return _O8I_DESCRIBE_TO_O8I(
         {
             'preamble': bytes(_O9I_DESCRIBE_PREAMBLE),
