@@ -75,6 +75,7 @@ from seerdb.common.tns import (
     _O7_CLOSE_FUNC,
     _O7_FREE_FUNC,
     _O9I_FETCH_BY_ALL8,
+    _OCI_8I_CHARSET,
     _OCI_8I_SESSION,
     _SERVER_RUNTIME_CAPS,
     _STATE_KEY_EDITION,
@@ -84,6 +85,7 @@ from seerdb.common.tns import (
     LOBOPS_ERR_ALREADY_OPEN,
     LOBOPS_ERR_NOT_OPENED,
     O7_NOT_PLSQL,
+    OCI8I_CHARSETS,
     OCI_NLS_KEYWORDS,
     ArrayOutBind,
     BfileRef,
@@ -629,9 +631,23 @@ class Pre10gOptions:
 
     ``case_insensitive_passwords``: an O3LOGON password compared upper-cased,
     as a server before 11g compares it, for a client that upper-cases the
-    password it sends, such as the ODBC driver 8.1.7. It weakens the check."""
+    password it sends, such as the ODBC driver 8.1.7. It weakens the check.
+
+    ``oci8i_charset``: the database character set an OCI 8.1.7 client is told
+    in its describes and LOB locators, ``'AL32UTF8'`` as 11.2.0.2 says, or
+    ``'UTF8'`` (:data:`OCI8I_CHARSETS`), which the 8.1.7 utilities need:
+    SQL*Loader and exp stop at AL32UTF8, new in 9i. The data stays the UTF-8
+    the backend returns."""
 
     case_insensitive_passwords: bool = False
+    oci8i_charset: str = 'AL32UTF8'
+
+    def __post_init__(self) -> None:
+        if self.oci8i_charset not in OCI8I_CHARSETS:
+            raise ValueError(
+                f'oci8i_charset must be one of {", ".join(OCI8I_CHARSETS)}, '
+                f'not {self.oci8i_charset!r}'
+            )
 
 
 def handle_login(
@@ -844,6 +860,8 @@ def handle_login(
             # with no timezone-file version (#2770).
             offers = oci_dty_offers(capabilities)
             _OCI_8I_SESSION.set(offers is not None)
+            # And the character set its describes name, at --oci8i-charset.
+            _OCI_8I_CHARSET.set(OCI8I_CHARSETS[pre10g.oci8i_charset])
             stream.send_raw(
                 encode_oci_dty_reply(
                     tz_file_version=offers is None

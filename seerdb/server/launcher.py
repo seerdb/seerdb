@@ -18,6 +18,7 @@ the defaults; the command line wins. The config file is INI::
     encryption = requested      ; accepted | requested | required (ANO)
     allowed_logon_version = 10  ; 8 also takes pre-10g clients' O3LOGON
     ; pre10g_case_insensitive_passwords = no  ; yes: their passwords without case
+    ; oci8i_charset = AL32UTF8  ; UTF8 for SQL*Loader and exp 8.1.7
     log_level = INFO
     ; tls_cert = server.pem     ; TCPS: the server's certificate chain
     ; tls_key = server.key      ;       and its private key
@@ -61,6 +62,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple, cast
 
+from seerdb.common.tns import OCI8I_CHARSETS
 from seerdb.server import lockout
 from seerdb.server.backend import Backend
 from seerdb.server.session import Pre10gOptions
@@ -274,6 +276,14 @@ def _parser() -> argparse.ArgumentParser:
         'without case, as servers before 11g did, for clients that upper-case it '
         '(the ODBC driver 8.1.7); weakens the check, off by default',
     )
+    parser.add_argument(
+        '--oci8i-charset',
+        choices=tuple(OCI8I_CHARSETS),
+        type=str.upper,
+        help='with --allowed-logon-version 8, the database character set an OCI '
+        '8.1.7 client is told: AL32UTF8 (default), as 11.2.0.2 says, or UTF8, '
+        'which SQL*Loader and exp 8.1.7 need',
+    )
     commands = parser.add_subparsers(dest='command', metavar='BACKEND')
     postgres = commands.add_parser('postgres', help='serve from PostgreSQL')
     postgres.add_argument('conninfo', nargs='?', help='a libpq connection string')
@@ -452,6 +462,18 @@ def build(
         raise SystemExit(
             'pre10g_case_insensitive_passwords needs allowed_logon_version 8'
         )
+    # The database character set an OCI 8.1.7 client is told (#2770): UTF8 for
+    # the 8.1.7 utilities, which stop at AL32UTF8.
+    oci8i_charset = option(
+        args.oci8i_charset, server, 'oci8i_charset', 'AL32UTF8'
+    ).upper()
+    if oci8i_charset not in OCI8I_CHARSETS:
+        raise SystemExit(f'oci8i_charset must be one of {", ".join(OCI8I_CHARSETS)}')
+    if oci8i_charset != 'AL32UTF8' and allowed_logon_version != _PRE10G_LOGON:
+        raise SystemExit('oci8i_charset needs allowed_logon_version 8')
+    pre10g = Pre10gOptions(
+        case_insensitive_passwords=case_insensitive, oci8i_charset=oci8i_charset
+    )
     # The WebSocket listener (#1988/#1989): a port beside the TCP one, and a
     # browser Origin allow-list (--ws-origin, or a comma-separated ws_origins).
     ws = option(args.ws_port, server, 'ws_port', '')
@@ -552,7 +574,7 @@ def build(
             query_ws_port=query_ws_port,
             failed_login_attempts=attempts,
             allowed_logon_version=allowed_logon_version,
-            pre10g=Pre10gOptions(case_insensitive_passwords=case_insensitive),
+            pre10g=pre10g,
             warnings=warnings,
         )
 
@@ -615,7 +637,7 @@ def build(
         query_ws_port=query_ws_port,
         failed_login_attempts=attempts,
         allowed_logon_version=allowed_logon_version,
-        pre10g=Pre10gOptions(case_insensitive_passwords=case_insensitive),
+        pre10g=pre10g,
         warnings=warnings,
     )
     if field_version is None:

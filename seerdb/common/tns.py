@@ -365,6 +365,7 @@ from seerdb.common.tns_consts import (
     TTI_UDS,
     TTI_VERSION,
     TTI_WRN,
+    UTF8_CHARSET,
     VERSION_11_2_0_2,
     CharsetDict,
     DictionaryType,
@@ -734,6 +735,22 @@ _ENCODE_TXN_IN_PROGRESS = contextvars.ContextVar(
 # status, a bare call end), rather than 9.2 (#2770). The Mirror sets it at the
 # type negotiation; the OCI encoders and decoders it concerns read it.
 _OCI_8I_SESSION = contextvars.ContextVar('oci_8i_session', default=False)
+# The database character set an OCI 8.1.7 session is told in its describes and
+# LOB locators (#2770): AL32UTF8, as 11.2.0.2 says, or UTF8, which the 8.1.7
+# utilities know where AL32UTF8 (new in 9i) stops them, at the Mirror's
+# --oci8i-charset. The Mirror sets it with _OCI_8I_SESSION.
+_OCI_8I_CHARSET = contextvars.ContextVar('oci_8i_charset', default=AL32UTF8_CHARSET)
+# The character sets --oci8i-charset takes, by name.
+OCI8I_CHARSETS = {'AL32UTF8': AL32UTF8_CHARSET, 'UTF8': UTF8_CHARSET}
+
+
+def _db_charset(Charset: int) -> int:
+    # A charset the codec writes: the database's, AL32UTF8, as an OCI 8.1.7
+    # session is told it (_OCI_8I_CHARSET), any other as it is.
+    if Charset == AL32UTF8_CHARSET and _OCI_8I_SESSION.get():
+        return _OCI_8I_CHARSET.get()
+    return Charset
+
 
 # Set while the Mirror answers sqlplus 9.2's fetch that came as an OALL8 of the
 # fetch option alone, where its others come as TTI_FETCH (#2770). 11.2.0.2
@@ -13141,7 +13158,7 @@ def _oci_lob_locator_fields(
         'flags_3': 0x88 if is_clob and not national else 0x08,
         'flags_4': 0,
         'lob_type': 0x02 if is_clob else 0x01,
-        'charset': (AL16UTF16_CHARSET if national else AL32UTF8_CHARSET)
+        'charset': (AL16UTF16_CHARSET if national else _db_charset(AL32UTF8_CHARSET))
         if is_clob
         else 0,
         'slot': 0 if slot is None else slot + 1,
@@ -14309,7 +14326,7 @@ def _oci_desc_block(col: ColumnMeta, *, last: bool, timestamp: bytes) -> bytes:
             'precision': precision & 0xFF,
             'scale': scale & 0xFF,
             'nullable': 1 if col.null_ok else 0,
-            'charset': col.charset if is_char else 0,
+            'charset': _db_charset(col.charset) if is_char else 0,
             'csfrm': col.csfrm if is_char else 0,
             'mark': 0x04 if wide else 0x24,
             'has_mark_zero': field_version >= FIELD_VERSION_11_2,
@@ -20438,7 +20455,9 @@ def _o7_describe_column(Col: ColumnMeta) -> dict[str, Any]:
         if Col.data_type == TNS_TYPE_CLOB:
             Character = True
             National = Col.csfrm == _CSFRM_NCHAR
-            (Charset, Csfrm) = (2000, _CSFRM_NCHAR) if National else (873, 1)
+            (Charset, Csfrm) = (
+                (2000, _CSFRM_NCHAR) if National else (AL32UTF8_CHARSET, 1)
+            )
     return {
         'data_type': Col.data_type,
         'flags': 0x80 if Character else 0,
@@ -20450,7 +20469,7 @@ def _o7_describe_column(Col: ColumnMeta) -> dict[str, Any]:
         'toid_length': 0,
         'toid': b'',
         'version': 0,
-        'charset': Charset,
+        'charset': _db_charset(Charset),
         'csfrm': Csfrm,
         'null_ok': Col.null_ok,
         'name_bytes': min(len(Name), 255),
@@ -22385,7 +22404,9 @@ def _o8i_describe(columns: list[ColumnMeta]) -> bytes:
     described = [_o7_describe_column(column) for column in columns]
     for column, value in zip(columns, described):
         if column.data_type == TNS_TYPE_LONG:
-            value.update(flags=0x80, charset=column.charset, csfrm=column.csfrm)
+            value.update(
+                flags=0x80, charset=_db_charset(column.charset), csfrm=column.csfrm
+            )
     if any(column.data_type in _OCI_LONG_TYPES for column in columns):
         row_size = 0
     else:

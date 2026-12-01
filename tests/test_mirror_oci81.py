@@ -35,6 +35,8 @@ import threading
 from binascii import unhexlify
 from typing import Any
 
+import pytest
+
 from seerdb.common import wire_schema
 from seerdb.common.tns import (
     _O7_LOBOPS,
@@ -52,11 +54,16 @@ from seerdb.common.tns import (
     _O8I_RPA,
     _O8I_STATUS,
     _O9I_DESC_HEAD,
+    _OCI_8I_CHARSET,
+    _OCI_8I_SESSION,
     ColumnMeta,
+    _db_charset,
     decode_marker_type,
     encode_marker_body,
 )
 from seerdb.common.tns_consts import (
+    AL16UTF16_CHARSET,
+    AL32UTF8_CHARSET,
     ORA_UNSUPPORTED_NETWORK_DATATYPE,
     TNS_DATA,
     TNS_MARKER,
@@ -67,11 +74,12 @@ from seerdb.common.tns_consts import (
     TNS_TYPE_LONG,
     TNS_TYPE_NUMBER,
     TNS_TYPE_VARCHAR,
+    UTF8_CHARSET,
 )
 from seerdb.server.backend import BackendError, Result
 from seerdb.server.framing import PacketStream
 from seerdb.server.handshake import oci_dty_offers, opens_with_oci_ano
-from seerdb.server.session import serve_session
+from seerdb.server.session import Pre10gOptions, serve_session
 from tests.test_mirror_oci92 import (
     _E2E92,
     _Backend,
@@ -124,7 +132,10 @@ class _Sqlplus81:
     """sqlplus 8.1.7 at a Mirror over a socket pair, through its type round."""
 
     def __init__(
-        self, allowed_logon_version: int = 8, results: dict[str, Any] | None = None
+        self,
+        allowed_logon_version: int = 8,
+        results: dict[str, Any] | None = None,
+        pre10g: Pre10gOptions = Pre10gOptions(),
     ) -> None:
         self.backend = _Backend81(results)
         self.left, self.right = socket.socketpair()
@@ -137,6 +148,7 @@ class _Sqlplus81:
                         PacketStream(self.right, sdu=8192),
                         self.backend,  # type: ignore[arg-type]
                         allowed_logon_version=allowed_logon_version,
+                        pre10g=pre10g,
                     )
                 )
             except BaseException as exc:  # checked by the tests
@@ -477,9 +489,11 @@ def _run(calls: list[bytes]) -> list[bytes]:
     return _run_session(calls)[0]
 
 
-def _run_session(calls: list[bytes]) -> tuple[list[bytes], _Backend81]:
+def _run_session(
+    calls: list[bytes], pre10g: Pre10gOptions = Pre10gOptions()
+) -> tuple[list[bytes], _Backend81]:
     # As _run, the backend too.
-    session = _Sqlplus81(results=_RESULTS)
+    session = _Sqlplus81(results=_RESULTS, pre10g=pre10g)
     try:
         _, auth = session.log_in()
         session.call(auth)
@@ -649,6 +663,45 @@ def test_describe_is_answered_as_11_2_answers_it() -> None:
     # A CLOB as 11.2.0.2 describes it: its locator's size and the database's
     # character set.
     assert shape[5] == (b'NOTE', TNS_TYPE_CLOB, 86, 0, 1, 873, 1)
+
+
+def _as_utf8(reply: bytes) -> bytes:
+    # A reply with AL32UTF8's id, 873, as UTF8's, 871, in either byte order.
+    return reply.replace(b'\x69\x03', b'\x67\x03').replace(b'\x03\x69', b'\x03\x67')
+
+
+def test_at_oci8i_charset_utf8_its_describes_name_utf8() -> None:
+    # --oci8i-charset UTF8 (#2770): the DESCRIBE, the query's describe and its
+    # CLOB's locator name UTF8 where they named AL32UTF8, and nothing else
+    # changes. SQL*Loader 8.1.7 reads the DESCRIBE's, and stops at AL32UTF8.
+    calls = _calls(_SESSION)
+    asked = [calls[i] for i in (_DESCRIBE, _INSERT, _LOB_QUERY)]
+    (theirs, _) = _run_session(asked)
+    (mine, _) = _run_session(asked, Pre10gOptions(oci8i_charset='UTF8'))
+    for default, utf8 in zip(theirs, mine):
+        assert utf8 == _as_utf8(default)
+    (described, _, queried) = mine
+    assert _describe_shape(described)[5] == (b'NOTE', TNS_TYPE_CLOB, 86, 0, 1, 871, 1)
+    assert queried != theirs[2]
+    assert b'\x03\x67' in _first_locator(queried)
+
+
+def test_the_utf8_charset_is_an_8i_sessions_alone() -> None:
+    # Set for the session, read only where it is OCI 8.1.7's: a 9.2 or modern
+    # session keeps AL32UTF8, and any other charset stays as it is.
+    token = _OCI_8I_CHARSET.set(UTF8_CHARSET)
+    try:
+        assert _db_charset(AL32UTF8_CHARSET) == AL32UTF8_CHARSET
+        flag = _OCI_8I_SESSION.set(True)
+        try:
+            assert _db_charset(AL32UTF8_CHARSET) == UTF8_CHARSET
+            assert _db_charset(AL16UTF16_CHARSET) == AL16UTF16_CHARSET
+        finally:
+            _OCI_8I_SESSION.reset(flag)
+    finally:
+        _OCI_8I_CHARSET.reset(token)
+    with pytest.raises(ValueError, match='oci8i_charset'):
+        Pre10gOptions(oci8i_charset='WE8ISO8859P1')
 
 
 # The query of the table's rows, a CLOB among them: its execute, the read of
