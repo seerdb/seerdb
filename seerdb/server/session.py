@@ -173,6 +173,7 @@ from seerdb.common.tns import (
     encode_o7_rows,
     encode_o7_value,
     encode_o8i_bind_request,
+    encode_o8i_direct_path_refusal,
     encode_o8i_exec_reply,
     encode_o9i_closed,
     encode_o9i_executed,
@@ -207,6 +208,7 @@ from seerdb.common.tns import (
     fetch_cursor_oci,
     inline_long_after_type_change,
     inline_long_for_defines,
+    is_o8i_direct_path_call,
     is_o9i_startup_call,
     is_reexecute_oci,
     is_version_call_oci,
@@ -3286,6 +3288,12 @@ def _serve_oci_session(
             # stripped, never a piggyback's own (§36.1). Publish it for the
             # encoders the same way the thin path publishes its counter (#842).
             _ENCODE_OCI_CALL_SEQ.set(body[2])
+        if _OCI_8I_SESSION.get() and is_o8i_direct_path_call(body):
+            # SQL*Loader 8.1.7's direct path, which a server from 9i on refuses
+            # with ORA-02371 after a break and a reset (#2770). It stops there.
+            _break_and_reset(stream)
+            stream.write_packet(TNS_DATA, encode_o8i_direct_path_refusal(seq.next()))
+            continue
         if _OCI_8I_SESSION.get() and not _o8i_served(body):
             # sqlplus 8.1.7 is served its login, 0x54, VERSION and its startup
             # calls so far (#2770). Its other calls are in 8i's forms, which the

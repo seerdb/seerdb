@@ -261,6 +261,9 @@ ORA_PARENT_KEY_NOT_FOUND = 2291  # integrity constraint violated - parent key no
 ORA_TYPE_HAS_DEPENDENTS = 2303  # cannot drop or replace a type with ... dependents
 ORA_NUMERIC_OR_VALUE_ERROR = 6502  # PL/SQL: numeric or value error
 ORA_PLSQL_COMPILATION_ERROR = 6550  # line %s, column %s: <the PLS- error>
+ORA_LOADER_TOO_OLD_FOR_DIRECT_PATH = (
+    2371  # Loader must be at least version 9.0.0.0.0 ...
+)
 ORA_UNIMPLEMENTED_FEATURE = 3001
 ORA_UNSUPPORTED_NETWORK_DATATYPE = 3115  # ... datatype or representation
 ORA_VALUE_TOO_LARGE_FOR_COLUMN = 12899
@@ -445,6 +448,7 @@ TTI_DSCRARR = 43
 TTI_STRT = 48
 TTI_STOP = 49
 TTI_VERSION = 59
+TTI_O8I_DIRECT_PATH = 65  # SQL*Loader 8.1.7's first direct-path call (#2770)
 TTI_K2RPC = 67
 TTI_ALL7 = 71
 TTI_SQL7 = 74

@@ -193,6 +193,7 @@ from seerdb.common.tns_consts import (
     ISO_LATIN_1_CHARSET,
     O8I_STATUS_FLAG_NO_TRANSACTION,
     ORA_ARRAY_DML_ERRORS,
+    ORA_LOADER_TOO_OLD_FOR_DIRECT_PATH,
     ORA_LOB_ALREADY_OPENED,
     ORA_LOB_NOT_OPENED,
     ORA_NO_DATA_FOUND,
@@ -343,6 +344,7 @@ from seerdb.common.tns_consts import (
     TTI_LOBOPS,
     TTI_LOGOFF,
     TTI_MSG_TYPE_PIGGYBACK,
+    TTI_O8I_DIRECT_PATH,
     TTI_OAC,
     TTI_OCCA,
     TTI_OER,
@@ -14786,6 +14788,30 @@ def encode_error_oci(
     )
     text = f'ORA-{ora_code:05d}: {message}\n'.encode('utf-8')
     return oer + _oci_error_text(text)
+
+
+def is_o8i_direct_path_call(Body: bytes) -> bool:
+    """True for SQL*Loader 8.1.7's first direct-path call (TTI_O8I_DIRECT_PATH),
+    which a server from 9i on refuses (:func:`encode_o8i_direct_path_refusal`)."""
+    return Body[:2] == bytes([TTI_FUN, TTI_O8I_DIRECT_PATH])
+
+
+def encode_o8i_direct_path_refusal(Sequence: int) -> bytes:
+    """SQL*Loader 8.1.7's direct path refused, as 9.2.0.4 refuses it, after a
+    break and a reset (captured, #2770): ORA-02371, the loader too old for a
+    9i server's direct path, in a status with no command type or position.
+    SQL*Loader prints it and stops; its conventional path is served."""
+    oer = encode_oci_oer(
+        oci.OCI_OER_STATUS_ERROR,
+        sequence=Sequence,
+        error_code=ORA_LOADER_TOO_OLD_FOR_DIRECT_PATH,
+        command_type=0,
+    )
+    text = (
+        f'ORA-{ORA_LOADER_TOO_OLD_FOR_DIRECT_PATH:05d}: Loader must be at least '
+        'version 9.0.0.0.0 for direct path\n'
+    )
+    return oer + _oci_error_text(text.encode('ascii'))
 
 
 def encode_login_refusal_oci(

@@ -101,6 +101,7 @@ _REFUSED_18C = _exchange('sqlplus81_refused_18c.txt')
 _LONGS = _exchange('sqlplus81_long_11g.txt')
 _LOADER_9I = _exchange('sqlldr81_9i.txt')
 _LOADER_CALLS = _calls(_exchange('sqlldr81_mirror_calls.txt'))
+_DIRECT_9I = _exchange('sqlldr81_direct_9i.txt')
 _STATUS_FROM_O8I = wire_schema.compile_decoder(_O8I_STATUS, _O8I)
 # Its calls, in order: ANO, PRO, the type request, 0x76, 0x73, 0x54, VERSION,
 # 0x54, then its first startup call, a cursor's open.
@@ -906,3 +907,35 @@ def test_sqlldrs_array_insert_runs_each_row_as_9_2_runs_it() -> None:
     assert _status(theirs[0]) == (1, 1841, 2, 1)
     assert _status(theirs[1]) == (1, 0, 2, 3)
     assert [_status(reply) for reply in mine] == [_status(t) for t in theirs]
+
+
+def test_sqlldrs_direct_path_is_refused_as_9_2_refuses_it() -> None:
+    # SQL*Loader 8.1.7's direct path (#2770): its first direct-path call
+    # refused after a break and a reset with ORA-02371, as 9.2.0.4 refuses it,
+    # and the session goes on to its logoff.
+    at = next(
+        i
+        for (i, (kind, data)) in enumerate(_DIRECT_9I)
+        if kind == 'call' and data[:2] == b'\x03\x41'
+    )
+    call = _DIRECT_9I[at][1]
+    assert [kind for (kind, _) in _DIRECT_9I[at + 1 : at + 4]] == [
+        'break-reset',
+        'reset',
+        'reply',
+    ]
+    theirs = _STATUS_FROM_O8I(_DIRECT_9I[at + 3][1])[0]
+    session = _Sqlplus81()
+    try:
+        _, auth = session.log_in()
+        session.call(auth)
+        # A Mirror that sends no break would leave the read waiting.
+        session.left.settimeout(5)
+        mine = _STATUS_FROM_O8I(session.refused(call))[0]
+        session.log_off()
+    finally:
+        session.close()
+    # Its rows and cursor left out: 9.2.0.4 repeats the call before's.
+    keep = ('code', 'sql_type', 'position', 'iterations', 'message')
+    assert {k: mine[k] for k in keep} == {k: theirs[k] for k in keep}
+    assert theirs['code'] == 2371
