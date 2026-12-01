@@ -17,9 +17,17 @@ from __future__ import annotations
 
 from hashlib import sha1
 
+import pytest
 from Crypto.Cipher import AES
 
-from seerdb.common.crypto import VFR_11G_SHA1, cat_key, conn_key, o5logon
+from seerdb.common.crypto import (
+    VFR_11G_SHA1,
+    cat_key,
+    conn_key,
+    decrypt_password,
+    des_verifier,
+    o5logon,
+)
 from seerdb.common.tns import decode_token_rpa, encode_kv, encode_sb4
 
 
@@ -57,3 +65,88 @@ def test_o5logon_picks_192_for_sha1_verifier_on_a_modern_server() -> None:
 
     *_, conn_256 = o5logon(sess, salt, derived, b'PYO', password, None, None, None)
     assert len(conn_256) == 32
+
+
+# #2908: a login 18.4 accepted, for an account holding only the legacy DES
+# verifier, on a server allowing legacy logons (captured 2026-12-01 through
+# tools/capture_proxy.py; a throwaway user, PYO2908 / PW2908, since dropped).
+# The challenge's AUTH_VFR_DATA is empty, flagged 0x0939, and it carries a CSK
+# salt and an SDER count of 3.
+_LEGACY_USER, _LEGACY_PASSWORD = b'PYO2908', b'PW2908'
+_LEGACY_SERVER_SESSKEY = bytes.fromhex(
+    '04AFE77FE086169DF3263B70E43B0E7EE0328DAE390BE90B18891002662BDA92'
+)
+_LEGACY_CSK_SALT = bytes.fromhex('8D57660BD28FFE0284404484E46AEC8F')
+_LEGACY_SDER_COUNT = 3
+_LEGACY_CLIENT_SESSKEY = bytes.fromhex(
+    '4F62B959981DD01D76EC71C581FC2F2CFF209A8F79838DC372A18BD0690B8B75'
+)
+_LEGACY_CLIENT_PASSWORD = bytes.fromhex(
+    '39F14468DCBE25A758284666D3F2E353FFEC5DD1CA707F6B6B1CF4FC78057556'
+)
+
+
+def _legacy_server_password(
+    server_sesskey: bytes,
+    client_sesskey: bytes,
+    cipher: bytes,
+    user: bytes,
+    password: bytes,
+) -> bytes:
+    # The server's side of the legacy-verifier login on a 12.1+ server: the
+    # 10g key opens both session keys, which combine and derive the connection
+    # key with the CSK salt at 128 bits; that opens the client's password.
+    key_sess = des_verifier(user, password) + bytes(8)
+    server = AES.new(key_sess, AES.MODE_CBC, bytes(16)).decrypt(server_sesskey)
+    client = AES.new(key_sess, AES.MODE_CBC, bytes(16)).decrypt(client_sesskey)
+    combined = cat_key(server, client, _LEGACY_CSK_SALT, 128)
+    key = conn_key(combined, _LEGACY_CSK_SALT, 128, _LEGACY_SDER_COUNT)
+    return decrypt_password(key, cipher)
+
+
+def test_the_legacy_verifier_login_18_4_accepted_derives_this_connection_key() -> None:
+    # The connection key the codec derives opens the password in the login 18.4
+    # took, so the server derived the same key. The 64-byte or lowercase-hex
+    # key the 128-bit branch derived before can't open it.
+    assert (
+        _legacy_server_password(
+            _LEGACY_SERVER_SESSKEY,
+            _LEGACY_CLIENT_SESSKEY,
+            _LEGACY_CLIENT_PASSWORD,
+            _LEGACY_USER,
+            _LEGACY_PASSWORD,
+        )
+        == _LEGACY_PASSWORD
+    )
+
+
+@pytest.mark.parametrize(
+    ('user', 'password'),
+    [
+        (b'AB', b'CD'),
+        (b'ABCD', b'EFGH'),
+        (b'PYO', b'PYO123'),
+        (_LEGACY_USER, _LEGACY_PASSWORD),
+    ],
+)
+def test_o5logon_logs_a_legacy_verifier_in_on_a_modern_server(
+    user: bytes, password: bytes
+) -> None:
+    # A CSK salt and no verifier salt: the branch used to raise for every
+    # password. Now its login is one the server's side above takes.
+    (auth_pass, auth_sess, _speedy, _speedy_ind, conn) = o5logon(
+        _LEGACY_SERVER_SESSKEY,
+        None,
+        _LEGACY_CSK_SALT,
+        user,
+        password,
+        None,
+        _LEGACY_SDER_COUNT,
+    )
+    assert len(conn) == 16
+    assert (
+        _legacy_server_password(
+            _LEGACY_SERVER_SESSKEY, auth_sess, auth_pass, user, password
+        )
+        == password
+    )
