@@ -13,121 +13,58 @@ from __future__ import annotations
 import os
 import random
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import TypeAlias
 
 from seerdb.common.exceptions import (
     NotSupportedError,
     OperationalError,
     ProgrammingError,
 )
-
-# A parsed descriptor node is either a leaf string or a *branch*: a list of
-# ``(key, node)`` pairs. Keys are lower-cased; the list preserves order and
-# duplicates (an ADDRESS_LIST may repeat ADDRESS), which a plain dict could not.
-Node: TypeAlias = 'str | list[tuple[str, Node]]'
+from seerdb.common.nvpair import (
+    Node,
+    NVPairError,
+    find_first,
+    parse_descriptor_text,
+    parse_value,
+    tokenize,
+)
 
 
 class NetConfigError(ProgrammingError):
     """Oracle Net configuration text could not be read."""
 
 
+@contextmanager
+def _nvpair_errors() -> Iterator[None]:
+    # The name-value grammar is common's (#2916), and raises common's error;
+    # the client reports it as its own, with the same message.
+    try:
+        yield
+    except NVPairError as exc:
+        raise NetConfigError(str(exc)) from exc
+
+
 # --------------------------------------------------------------------------- #
-# tnsnames.ora / sqlnet.ora descriptor grammar
+# tnsnames.ora / sqlnet.ora
 # --------------------------------------------------------------------------- #
 #
-# Both files are the same nested S-expression-ish syntax Oracle Net uses
-# everywhere::
+# Both files bind names to values in Oracle Net's name-value syntax
+# (seerdb.common.nvpair)::
 #
 #     alias = (DESCRIPTION = (ADDRESS = (PROTOCOL = tcps)(HOST = h)(PORT = 1522))
 #                            (CONNECT_DATA = (SERVICE_NAME = svc)))
-#
-# A parameter is ``(NAME = VALUE)`` where VALUE is either a run of child
-# parameters or a single atom (bareword or double-quoted string — the server
-# certificate DN arrives quoted because it is full of spaces and commas).
 
 
-def _tokenize(Text: str) -> list[tuple[str, str]]:
-    """Split descriptor text into ``(kind, value)`` tokens.
-
-    ``kind`` is one of ``lparen`` / ``rparen`` / ``eq`` / ``comma`` / ``atom``.
-    ``#`` starts a comment to end-of-line; whitespace is insignificant.
-    """
-    Tokens: list[tuple[str, str]] = []
-    i = 0
-    N = len(Text)
-    Punct = {'(': 'lparen', ')': 'rparen', '=': 'eq', ',': 'comma'}
-    while i < N:
-        Ch = Text[i]
-        if Ch.isspace():
-            i += 1
-            continue
-        if Ch == '#':
-            # Comment: skip to (and including) the newline.
-            End = Text.find('\n', i)
-            i = N if End < 0 else End + 1
-            continue
-        if Ch in Punct:
-            Tokens.append((Punct[Ch], Ch))
-            i += 1
-            continue
-        if Ch == '"':
-            End = Text.find('"', i + 1)
-            if End < 0:
-                raise NetConfigError('unterminated quoted string in descriptor')
-            Tokens.append(('atom', Text[i + 1 : End]))
-            i = End + 1
-            continue
-        # Bareword: everything up to whitespace or a structural character.
-        Start = i
-        while i < N and not Text[i].isspace() and Text[i] not in '()=,#"':
-            i += 1
-        Tokens.append(('atom', Text[Start:i]))
-    return Tokens
-
-
-def _parse_value(Tokens: list[tuple[str, str]], i: int) -> tuple[Node, int]:
-    """Parse the VALUE that follows an ``=`` at ``Tokens[i]``.
-
-    A value is either a sequence of child parameters (when it opens with
-    ``(``) or a single atom. Returns ``(node, next_index)``.
-    """
-    if i < len(Tokens) and Tokens[i][0] == 'lparen':
-        Children: list[tuple[str, Node]] = []
-        while i < len(Tokens) and Tokens[i][0] == 'lparen':
-            (Param, i) = _parse_param(Tokens, i)
-            Children.append(Param)
-        return (Children, i)
-    if i < len(Tokens) and Tokens[i][0] == 'atom':
-        return (Tokens[i][1], i + 1)
-    raise NetConfigError('expected a value in descriptor')
-
-
-def _parse_param(Tokens: list[tuple[str, str]], i: int) -> tuple[tuple[str, Node], int]:
-    """Parse one ``(NAME = VALUE)`` parameter. Returns ``((name, node), next)``."""
-    if i >= len(Tokens) or Tokens[i][0] != 'lparen':
-        raise NetConfigError("expected '(' in descriptor")
-    i += 1
-    if i >= len(Tokens) or Tokens[i][0] != 'atom':
-        raise NetConfigError('expected a parameter name in descriptor')
-    Name = Tokens[i][1].lower()
-    i += 1
-    if i >= len(Tokens) or Tokens[i][0] != 'eq':
-        raise NetConfigError(f"expected '=' after {Name!r} in descriptor")
-    i += 1
-    (Value, i) = _parse_value(Tokens, i)
-    if i >= len(Tokens) or Tokens[i][0] != 'rparen':
-        raise NetConfigError(f"expected ')' closing {Name!r} in descriptor")
-    return ((Name, Value), i + 1)
-
-
+@_nvpair_errors()
 def parse_tnsnames(Text: str) -> dict[str, Node]:
     """Parse a ``tnsnames.ora`` into ``{alias: descriptor_node}``.
 
     Aliases are lower-cased. A comma-separated alias list (``a, b = (...)``)
     binds every name to the same descriptor.
     """
-    Tokens = _tokenize(Text)
+    Tokens = tokenize(Text)
     Entries: dict[str, Node] = {}
     i = 0
     while i < len(Tokens):
@@ -146,15 +83,16 @@ def parse_tnsnames(Text: str) -> dict[str, Node]:
         if i >= len(Tokens) or Tokens[i][0] != 'eq':
             raise NetConfigError(f"expected '=' after alias {Names[-1]!r}")
         i += 1
-        (Value, i) = _parse_value(Tokens, i)
+        (Value, i) = parse_value(Tokens, i)
         for Name in Names:
             Entries[Name] = Value
     return Entries
 
 
+@_nvpair_errors()
 def parse_sqlnet(Text: str) -> dict[str, Node]:
     """Parse a ``sqlnet.ora`` into ``{param: node}`` (params lower-cased)."""
-    Tokens = _tokenize(Text)
+    Tokens = tokenize(Text)
     Params: dict[str, Node] = {}
     i = 0
     while i < len(Tokens):
@@ -165,26 +103,9 @@ def parse_sqlnet(Text: str) -> dict[str, Node]:
         if i >= len(Tokens) or Tokens[i][0] != 'eq':
             raise NetConfigError(f"expected '=' after {Name!r} in sqlnet.ora")
         i += 1
-        (Value, i) = _parse_value(Tokens, i)
+        (Value, i) = parse_value(Tokens, i)
         Params[Name] = Value
     return Params
-
-
-def _find_all(Node_: Node, Key: str) -> list[Node]:
-    """Every value bound to ``Key`` anywhere in the subtree, in document order."""
-    Found: list[Node] = []
-    if isinstance(Node_, list):
-        for K, V in Node_:
-            if K == Key:
-                Found.append(V)
-            Found.extend(_find_all(V, Key))
-    return Found
-
-
-def _find_first(Node_: Node, Key: str) -> Node | None:
-    """The first value bound to ``Key`` in the subtree, or ``None``."""
-    Matches = _find_all(Node_, Key)
-    return Matches[0] if Matches else None
 
 
 # --------------------------------------------------------------------------- #
@@ -343,14 +264,12 @@ def _refuse_unread(
         )
 
 
+@_nvpair_errors()
 def parse_descriptor(text: str) -> DescriptorTarget:
     """Read a connect descriptor with one TCP address:
     ``(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=p))(CONNECT_DATA=...))``.
     """
-    tokens = _tokenize(text)
-    ((name, value), end) = _parse_param(tokens, 0)
-    if end != len(tokens):
-        raise NetConfigError('text follows the connect descriptor')
+    (name, value) = parse_descriptor_text(text)
     return descriptor_target(name, value)
 
 
@@ -392,16 +311,16 @@ def _route_options(entries: list[tuple[str, Node]], options: _RouteOptions) -> N
 def _address(node: Node, data: Address) -> Address:
     address = _branch(node, 'address')
     _refuse_unread(address, _ADDRESS_KEYS, 'ADDRESS parameter')
-    found_protocol = _find_first(address, 'protocol')
+    found_protocol = find_first(address, 'protocol')
     protocol = found_protocol.lower() if isinstance(found_protocol, str) else 'tcp'
     # ws / wss are the seerdb WebSocket transport extension (#1988), carried
     # beside TCP / TCPS so a descriptor can name them too.
     if protocol not in ('tcp', 'tcps', 'ws', 'wss'):
         raise NetConfigError(f'PROTOCOL={found_protocol} is not TCP, TCPS, WS or WSS')
-    host = _find_first(address, 'host')
+    host = find_first(address, 'host')
     if not isinstance(host, str) or not host:
         raise NetConfigError('the connect descriptor names no HOST')
-    port = _find_first(address, 'port')
+    port = find_first(address, 'port')
     if port is None:
         port_number = _DEFAULT_PORT
     elif isinstance(port, str) and port.isdigit():
@@ -409,7 +328,7 @@ def _address(node: Node, data: Address) -> Address:
     else:
         raise NetConfigError(f'PORT={port!r} in the connect descriptor is not a number')
     (proxy, proxy_port) = proxy_address(
-        _find_first(address, 'https_proxy'), _find_first(address, 'https_proxy_port')
+        find_first(address, 'https_proxy'), find_first(address, 'https_proxy_port')
     )
     return replace(
         data,
@@ -442,18 +361,18 @@ def _connect_data(description: list[tuple[str, Node]]) -> Address:
     if connect_data:
         data = _branch(connect_data[0], 'connect_data')
         _refuse_unread(data, _CONNECT_DATA_KEYS, 'CONNECT_DATA parameter')
-        found = _find_first(data, 'service_name')
+        found = find_first(data, 'service_name')
         service_name = found if isinstance(found, str) else ''
-        found = _find_first(data, 'sid')
+        found = find_first(data, 'sid')
         sid = found if isinstance(found, str) else ''
-        found = _find_first(data, 'instance_name')
+        found = find_first(data, 'instance_name')
         instance_name = found if isinstance(found, str) else ''
-        found = _find_first(data, 'server')
+        found = find_first(data, 'server')
         if found is not None:
             if not isinstance(found, str):
                 raise NetConfigError('SERVER in CONNECT_DATA must be a word')
             server_type = server_type_value(found)
-        found = _find_first(data, 'pool_boundary')
+        found = find_first(data, 'pool_boundary')
         if found is not None:
             if not isinstance(found, str):
                 raise NetConfigError('POOL_BOUNDARY in CONNECT_DATA must be a word')

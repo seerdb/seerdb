@@ -401,6 +401,7 @@ from seerdb.server.backend import (
 )
 from seerdb.server.framing import BreakWatch, PacketStream, ProtocolLimitError
 from seerdb.server.handshake import (
+    DescriptorError,
     client_compile_cap,
     client_field_version,
     client_sends_tz_file_version,
@@ -412,6 +413,7 @@ from seerdb.server.handshake import (
     encode_oci_dty_reply,
     encode_pro_reply,
     encode_refuse,
+    encode_refuse_unparsed,
     fast_auth_field_version,
     is_ano_negotiation,
     is_pre10g_thin_dty,
@@ -721,7 +723,12 @@ def handle_login(
     # step and the login stalled (#1769).
     if connect_data_follows(connect):
         connect += _expect(stream, TNS_DATA, 'connect data')
-    request = parse_connect(connect)
+    try:
+        request = parse_connect(connect)
+    except DescriptorError:
+        # A listener refuses a descriptor it can't parse (#2916).
+        stream.send_raw(encode_refuse_unparsed(identity.version_no))
+        raise
     # A listener refuses a service or an instance it doesn't serve (#2471): the
     # backend says which, and one that has no opinion is served whatever the
     # client names.

@@ -36,12 +36,12 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 
 from seerdb.client.netconfig import (
     NetConfigError,
-    Node,
-    _find_all,
-    _find_first,
     parse_sqlnet,
     parse_tnsnames,
 )
+from seerdb.common.nvpair import Node
+from seerdb.common.nvpair import find_all as _find_all
+from seerdb.common.nvpair import find_first as _find_first
 
 
 class WalletError(NetConfigError):

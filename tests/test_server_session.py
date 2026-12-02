@@ -5773,3 +5773,40 @@ def test_a_connect_the_backend_refuses_is_refused_as_by_a_listener() -> None:
         server.close()
         client.close()
     assert backend.asked == ('XE', None)
+
+
+def test_a_connect_whose_descriptor_does_not_parse_is_refused() -> None:
+    # A descriptor that doesn't parse gets the refusal the 11g XE and 23ai Free
+    # listeners send, TNS-01153 over TNS-00303, before the backend is asked
+    # anything; the regexes that read it before took what they could find and
+    # accepted it (#2916).
+    import struct
+
+    import handshake_11g as fx
+
+    from seerdb.server.handshake import DescriptorError, encode_refuse_unparsed
+
+    offset = struct.unpack('>H', fx.CONNECT[26:28])[0]
+    descriptor = b'(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=XE))'  # one ')' short
+    connect = bytearray(fx.CONNECT[:offset] + descriptor)
+    connect[0:2] = struct.pack('>H', len(connect))
+    connect[24:26] = struct.pack('>H', len(descriptor))
+
+    class _Asked(_DualBackend):
+        asked = False
+
+        def refuse_connect(self, service, instance):
+            self.asked = True
+
+    backend = _Asked()
+    server, client = socket.socketpair()
+    client.sendall(bytes(connect))
+    try:
+        with pytest.raises(DescriptorError):
+            handle_login(PacketStream(server), backend)
+        client.settimeout(5)
+        assert client.recv(4096) == encode_refuse_unparsed(0x0B200200)
+    finally:
+        server.close()
+        client.close()
+    assert not backend.asked
