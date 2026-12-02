@@ -93,6 +93,7 @@ from seerdb.common.tns import (
     OCI8I_CHARSETS,
     OCI_NLS_KEYWORDS,
     ArrayOutBind,
+    AuthWalk,
     BfileRef,
     ColumnMeta,
     ExecRequest,
@@ -359,7 +360,6 @@ from seerdb.common.tns_consts import (
 from seerdb.common.types import DbZoneDatetime
 from seerdb.server import lockout, stats
 from seerdb.server.auth import (
-    AuthWalk,
     derive_conn_key,
     find_fast_auth_osesskey,
     is_token_auth,
