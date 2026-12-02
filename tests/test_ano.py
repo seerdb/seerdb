@@ -358,5 +358,64 @@ class TestServerSide(unittest.TestCase):
         self.assertEqual(parsed, Key)
 
 
+class TestClientNegotiation(unittest.TestCase):
+    # The client's half, which the sync and async connections each wrote out
+    # (#2914): its request and its reading of the server's choice.
+
+    def test_the_request_is_the_one_both_connections_sent(self):
+        for kerberos in (False, True):
+            written_out = ano.encode_ano(
+                [
+                    ano.supervisor_service(),
+                    ano.auth_service(kerberos=kerberos),
+                    ano.encryption_service(
+                        [
+                            'RC4_40',
+                            'RC4_56',
+                            'RC4_128',
+                            'RC4_256',
+                            'DES56C',
+                            'AES128',
+                            'AES192',
+                            'AES256',
+                        ]
+                    ),
+                    ano.data_integrity_service(
+                        ['MD5', 'SHA1', 'SHA512', 'SHA256', 'SHA384']
+                    ),
+                ]
+            )
+            self.assertEqual(ano.client_request(kerberos=kerberos), written_out)
+
+    @staticmethod
+    def _reply(encryption: int, integrity_tail: list) -> dict:
+        Enc = ano.encode_service(
+            ano.SERVICE_ENCRYPTION, [ano.sp_version(), ano.sp_ub1(encryption)]
+        )
+        Integ = ano.encode_service(
+            ano.SERVICE_DATA_INTEGRITY,
+            [ano.sp_version(), ano.sp_ub1(5), *integrity_tail],
+        )
+        return ano.decode_container(ano.encode_ano([Enc, Integ]))
+
+    def test_a_chosen_cipher_brings_its_diffie_hellman_exchange(self):
+        tail = [
+            ano.sp_ub2(1024),
+            ano.sp_ub2(1024),
+            ano.sp_bytes(_GEN_2),
+            ano.sp_bytes(_MODP_1024),
+            ano.sp_bytes(b'\xab' * 128),
+            ano.sp_bytes(b'\x01' * 16),
+        ]
+        chosen = ano.client_selection(self._reply(17, tail))
+        self.assertEqual((chosen.encryption, chosen.integrity), (17, 5))
+        self.assertEqual(chosen.dh, (_GEN_2, _MODP_1024, b'\xab' * 128, b'\x01' * 16))
+
+    def test_no_cipher_chosen_is_a_plain_session(self):
+        # The null algorithm, or a reply with no exchange: no DH to run.
+        self.assertIsNone(ano.client_selection(self._reply(0, [])).dh)
+        self.assertIsNone(ano.client_selection(self._reply(17, [])).dh)
+
+
 if __name__ == '__main__':
     unittest.main()

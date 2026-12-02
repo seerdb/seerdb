@@ -379,6 +379,61 @@ def extract_dh_params(Service: dict) -> tuple[bytes, bytes, bytes, bytes]:
     return (Sub[4][1], Sub[5][1], Sub[6][1], Sub[7][1])
 
 
+# The algorithms the seerdb client offers, in the order it offers them (#437).
+CLIENT_ENCRYPTION_OFFER = (
+    'RC4_40',
+    'RC4_56',
+    'RC4_128',
+    'RC4_256',
+    'DES56C',
+    'AES128',
+    'AES192',
+    'AES256',
+)
+CLIENT_INTEGRITY_OFFER = ('MD5', 'SHA1', 'SHA512', 'SHA256', 'SHA384')
+
+
+def client_request(kerberos: bool = False) -> bytes:
+    """The client's ANO request: the supervisor, authentication (Kerberos's
+    when ``kerberos``), encryption and data-integrity services, offering
+    :data:`CLIENT_ENCRYPTION_OFFER` and :data:`CLIENT_INTEGRITY_OFFER` (#437,
+    #2914). The sync and async connections each wrote it out."""
+    return encode_ano(
+        [
+            supervisor_service(),
+            auth_service(kerberos=kerberos),
+            encryption_service(list(CLIENT_ENCRYPTION_OFFER)),
+            data_integrity_service(list(CLIENT_INTEGRITY_OFFER)),
+        ]
+    )
+
+
+@dataclass(frozen=True)
+class ClientSelection:
+    """What the server chose from the client's ANO request
+    (:func:`client_selection`): the encryption and data-integrity algorithm
+    ids, and the Diffie-Hellman exchange ``(generator, prime, server_public,
+    iv)``, None when the server chose no encryption."""
+
+    encryption: int
+    integrity: int
+    dh: tuple[bytes, bytes, bytes, bytes] | None
+
+
+def client_selection(Response: dict) -> ClientSelection:
+    """The server's choice in its ANO reply, decoded (:func:`decode_container`),
+    as the client acts on it (#2914). A server that only *supports* ANO --
+    encryption neither required nor configured -- selects the null algorithm
+    and sends no Diffie-Hellman exchange: the session stays in plain text."""
+    ByType = {S['type']: S for S in Response['services']}
+    Encryption = ByType[SERVICE_ENCRYPTION]['subpackets'][1][1]
+    Integrity = ByType[SERVICE_DATA_INTEGRITY]
+    IntegrityId = Integrity['subpackets'][1][1]
+    if Encryption == 0 or len(Integrity['subpackets']) < 8:
+        return ClientSelection(Encryption, IntegrityId, None)
+    return ClientSelection(Encryption, IntegrityId, extract_dh_params(Integrity))
+
+
 def compute_dh(
     Generator: bytes,
     Prime: bytes,
