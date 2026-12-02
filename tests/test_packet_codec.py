@@ -93,7 +93,7 @@ def test_the_mirror_s_oci_login_reply_is_what_the_client_reads() -> None:
 
 
 def test_a_call_s_head_is_its_type_function_and_sequence() -> None:
-    # What the Mirror's thin loop dispatches on (#2918): TTI_FUN, the function,
+    # What the Mirror's call loops dispatch on (#2918): TTI_FUN, the function,
     # the sequence; a message too short for all three has None for the rest.
     from seerdb.common.tns import CallHead, decode_call_head
     from seerdb.common.tns_consts import TTI_COMMIT, TTI_FUN
@@ -105,6 +105,9 @@ def test_a_call_s_head_is_its_type_function_and_sequence() -> None:
         TTI_FUN, TTI_COMMIT, None
     )
     assert decode_call_head(b'') == CallHead(None, None, None)
+    # A refusal names the call by its first two bytes, as many as there are.
+    for body in (bytes([TTI_FUN, TTI_COMMIT, 7]), bytes([TTI_FUN]), b''):
+        assert decode_call_head(body).hex() == body[:2].hex()
 
 
 def test_a_pipelined_call_s_token_follows_its_head_from_23_1() -> None:

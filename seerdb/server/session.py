@@ -3228,6 +3228,7 @@ def _serve_oci_session(
         if packet_type != TNS_DATA:
             continue
         watch.arm()
+        head = decode_call_head(body)
         pre10g_version = (
             o9i_version_call(body)
             if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
@@ -3235,7 +3236,8 @@ def _serve_oci_session(
         )
         if pre10g_version is not None or (
             _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
-            and body[:2] == bytes([TTI_FUN, _O9I_SESSION_CALL])
+            and head.message_type == TTI_FUN
+            and head.function == _O9I_SESSION_CALL
         ):
             # sqlplus 9.2's 0x54 and VERSION, as 11.2.0.2 answers them (#2770);
             # the ODBC driver 8.1.7's VERSION too, in a piggyback, its banner
@@ -3281,12 +3283,14 @@ def _serve_oci_session(
             )
             if behind is not None:
                 body = behind
-        if len(body) >= 3 and body[0] == TTI_FUN:
+        # The call behind the piggybacks, once they are stripped.
+        head = decode_call_head(body)
+        if head.message_type == TTI_FUN and head.sequence is not None:
             # The OER's offset-49 field echoes the sequence of the CALL being
             # answered — this byte, after the piggybacks in front of it have been
             # stripped, never a piggyback's own (§36.1). Publish it for the
             # encoders the same way the thin path publishes its counter (#842).
-            _ENCODE_OCI_CALL_SEQ.set(body[2])
+            _ENCODE_OCI_CALL_SEQ.set(head.sequence)
         if _OCI_8I_SESSION.get() and is_o8i_direct_path_call(body):
             # SQL*Loader 8.1.7's direct path, which a server from 9i on refuses
             # with ORA-02371 after a break and a reset (#2770). It stops there.
@@ -3299,7 +3303,7 @@ def _serve_oci_session(
             # 9.2 path below would misread, so each is refused before it is
             # read, and the session goes on.
             _refuse_unhandled_oci(
-                stream, f'OCI call {body[:2].hex()} from sqlplus 8.1.7', seq
+                stream, f'OCI call {head.hex()} from sqlplus 8.1.7', seq
             )
             continue
         if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
@@ -3308,21 +3312,25 @@ def _serve_oci_session(
             as_fetch = o9i_fetch_as_oci(body)
             _O9I_FETCH_BY_ALL8.set(as_fetch is not None)
             body = as_fetch or body
+            head = decode_call_head(body)
             # sqlplus 8.1.7 runs a statement parsed on such a cursor with
             # TTI_EXEC, where 10.2's TTI_EXEC re-runs a block (#2770).
-            runs_parsed = _OCI_8I_SESSION.get() and body[:2] == bytes(
-                [TTI_FUN, TTI_EXEC]
+            runs_parsed = (
+                _OCI_8I_SESSION.get()
+                and head.message_type == TTI_FUN
+                and head.function == TTI_EXEC
             )
             if is_o9i_startup_call(body) or runs_parsed:
                 # Its own startup queries, through the v7 cursor calls; a
                 # query's rows wait for its TTI_FETCH, as a statement's do,
                 # and with none the fetch finds the end.
                 ran = startup.answer(stream, backend, body)
-                if body[1] == TTI_ALL7:
+                if head.function == TTI_ALL7:
                     parked = ran
                 continue
-        if len(body) >= 2 and body[0] == TTI_FUN:
-            if body[1] == TTI_ALL8:
+        function = head.function if head.message_type == TTI_FUN else None
+        if function is not None:
+            if function == TTI_ALL8:
                 streamed = (
                     ref_cursors.take_streamed(body) if is_reexecute_oci(body) else None
                 )
@@ -3358,31 +3366,31 @@ def _serve_oci_session(
                 current_lob = None
                 slot_current = {}
                 continue
-            if body[1] == TTI_EXEC:
+            if function == TTI_EXEC:
                 # A block run again by cursor id, with new IN values: sqlplus
                 # fetching SERVEROUTPUT's lines after the first batch (#2041).
                 _answer_exec_by_cursor_oci(
                     stream, backend, body, seq, blocks, ref_cursors, lob_vars
                 )
                 continue
-            if body[1] == TTI_PING:
+            if function == TTI_PING:
                 # sqlplus pings after a cancel, to see the session is alive
                 # (#2036). Relayed when the backend can be pinged, as on the
                 # thin path, and acknowledged as a live 18c does.
                 _answer_ping_oci(stream, backend, seq)
                 continue
-            if body[1] == TTI_KOD:
+            if function == TTI_KOD:
                 # An object-type describe (§40). sqlplus asks for a collection
                 # type by name, then for SYS.KOTTD by REF to learn how to read
                 # the answer; anything not served yet is refused as before.
                 _answer_kod_oci(stream, backend, body, seq, user)
                 continue
-            if body[1] == TTI_DESCRIBE:
+            if function == TTI_DESCRIBE:
                 # sqlplus `DESCRIBE <object>` — reply with the object's column
                 # metadata (a dedicated describe message, not a query describe).
                 _answer_describe_oci(stream, backend, body, seq, user)
                 continue
-            if body[1] == TTI_LOBOPS:
+            if function == TTI_LOBOPS:
                 # sqlplus reads a LOB column's content, looping over the LOB in
                 # SET LONGCHUNKSIZE-sized slices. A read that starts at offset 1 is
                 # the first read of the next LOB (row-major); later offsets continue
@@ -3435,7 +3443,7 @@ def _serve_oci_session(
                     ),
                 )
                 continue
-            if body[1] == TTI_FETCH:
+            if function == TTI_FETCH:
                 if ref_cursors.serve_fetch(stream, body, seq):
                     pass
                 elif parked is not None and _is_long_result(parked[0]):
@@ -3480,17 +3488,17 @@ def _serve_oci_session(
                         TNS_DATA, encode_fetch_terminator_oci(seq.next())
                     )
                 continue
-            if body[1] in (TTI_COMMIT, TTI_ROLLBACK):
-                _answer_txn_oci(stream, backend, seq, commit=body[1] == TTI_COMMIT)
+            if function in (TTI_COMMIT, TTI_ROLLBACK):
+                _answer_txn_oci(stream, backend, seq, commit=function == TTI_COMMIT)
                 continue
-            if body[1] == TTI_AUTH:
+            if function == TTI_AUTH:
                 # A post-login TTI_AUTH is a password change: sqlplus's PASSWORD
                 # command (OCIPasswordChange), unwrapped from its TTI_80SES
                 # piggyback above. It carries AUTH_PASSWORD (current) and
                 # AUTH_NEWPASSWORD (new), the same pair as the thin changepassword.
                 _answer_changepassword_oci(stream, backend, body, conn_key, user, seq)
                 continue
-            if body[1] == TTI_LOGOFF:
+            if function == TTI_LOGOFF:
                 # sqlplus's EXIT (EXITCOMMIT ON, the default) sends no COMMIT,
                 # only this logoff, and relies on the server committing at it
                 # (#1429).
@@ -3503,7 +3511,7 @@ def _serve_oci_session(
         # whole session down for one unimplemented call. The thin loop was
         # taught this in #832/#836; the OCI loop keeps the session usable the
         # same way, so the statements after the gap still run.
-        _refuse_unhandled_oci(stream, f'OCI call {body[:2].hex()}', seq)
+        _refuse_unhandled_oci(stream, f'OCI call {head.hex()}', seq)
         continue
 
 
