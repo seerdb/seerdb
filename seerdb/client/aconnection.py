@@ -2825,7 +2825,7 @@ class AsyncOracleConnect(_ConnectionLogic):
     async def _read_lob_response(self, LocatorLen: int) -> bytes:
         """Async port of the sync `_read_lob_response`: the reply walked over
         the bytes received so far and carried on packet by packet (#1845)."""
-        from seerdb.client.connection import _lob_reply_step
+        from seerdb.common.tns import lob_read_reply_step
 
         Out = bytearray()
         Data = b''
@@ -2839,7 +2839,7 @@ class AsyncOracleConnect(_ConnectionLogic):
             if Type != TNS_DATA:
                 raise InternalError(f'unexpected LOBOPS response type: {Type!r}')
             Data = Data[Pos:] + Packet
-            (Pos, Chunked, Done) = _lob_reply_step(
+            (Pos, Chunked, Done) = lob_read_reply_step(
                 Data,
                 0,
                 Out,

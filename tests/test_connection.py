@@ -502,13 +502,13 @@ class TestLobReplyAcrossPackets(unittest.TestCase):
     OER_POOLED = bytes([_OER, 0x02, 0x40, 0x01, 0x02, 0x38, 0x52, 0x00])
 
     def _walk(self, reply: bytes, split: int, ub4: bool) -> bytes:
-        from seerdb.client.connection import _lob_reply_step
+        from seerdb.common.tns import lob_read_reply_step
 
         out = bytearray()
         data, pos, chunked = b'', 0, False
         for packet in (reply[:split], reply[split:]):
             data = data[pos:] + packet
-            pos, chunked, done = _lob_reply_step(
+            pos, chunked, done = lob_read_reply_step(
                 data, 0, out, chunked, ub4, len(self.LOCATOR)
             )
             if done:
@@ -536,6 +536,26 @@ class TestLobReplyAcrossPackets(unittest.TestCase):
         ):
             for split in range(1, len(reply)):
                 self.assertEqual(self._walk(reply, split, False), want, split)
+
+    def test_the_mirrors_reply_reads_back_at_each_chunk_form(self):
+        # The decoder beside its encoder (#2915): the Mirror's thin READ reply
+        # at 11.2, chunks with one-byte lengths, and at 12.1, a width before
+        # each length, reads back to the content, split anywhere.
+        from seerdb.common.tns import (
+            _ENCODE_FIELD_VERSION,
+            encode_lob_read_response_thin,
+        )
+        from seerdb.common.tns_consts import FIELD_VERSION_11_2, FIELD_VERSION_12_1
+
+        content = bytes(range(256)) * 2
+        for version, ub4 in ((FIELD_VERSION_11_2, False), (FIELD_VERSION_12_1, True)):
+            token = _ENCODE_FIELD_VERSION.set(version)
+            try:
+                reply = encode_lob_read_response_thin(content, locator=self.LOCATOR)
+            finally:
+                _ENCODE_FIELD_VERSION.reset(token)
+            for split in range(1, len(reply)):
+                self.assertEqual(self._walk(reply, split, ub4), content, split)
 
     def test_a_two_byte_call_status_ends_the_reply(self):
         # Under implicit pooling the OER's call status is 0x4001, written in
