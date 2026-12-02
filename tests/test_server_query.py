@@ -4423,6 +4423,26 @@ def test_ddl_command_type_follows_v_sqlcommand(sql: str, command_type: int) -> N
     assert ddl_command_type(sql) == command_type
 
 
+def test_statement_command_type_names_every_statement() -> None:
+    # A pre-10g status's command type (#2918): a block's PL/SQL EXECUTE, a
+    # query's SELECT, a WITH one too, which ddl_command_type doesn't name, a
+    # bare COMMIT's and ROLLBACK's, a DDL's and a DML's verb, and 0 for one it
+    # doesn't name. The Mirror's session wrote this out twice.
+    from seerdb.common.tns import statement_command_type
+
+    assert statement_command_type('BEGIN NULL; END;') == 47
+    assert statement_command_type('select 1 from dual') == 3
+    assert (
+        statement_command_type('WITH a AS (SELECT 1 x FROM dual) SELECT x FROM a') == 3
+    )
+    assert statement_command_type('commit') == 44
+    assert statement_command_type('ROLLBACK;') == 45
+    assert statement_command_type("ALTER SESSION SET nls_date_format = 'YYYY'") == 42
+    assert statement_command_type('create table t (x number)') == 1
+    assert statement_command_type('INSERT INTO t VALUES (1)') == 2
+    assert statement_command_type('frobnicate') == 0
+
+
 def test_oci_no_row_status_tags_commit_and_rollback() -> None:
     # A bare COMMIT / ROLLBACK typed in sqlplus is executed as a SQL statement
     # (not OCITransCommit), so it reaches the OCI execute path. The Mirror must

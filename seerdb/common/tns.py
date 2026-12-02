@@ -6940,8 +6940,9 @@ def _kod_text(data: bytes, at: int) -> tuple[str, int]:
     return data[at + 5 : end].decode('utf-8'), end
 
 
-def _kod_ref_id(ref: bytes) -> bytes:
-    # A 36-byte REF item: `24 00`, a flags triple, the 16-byte id, 15 more bytes.
+def kod_ref_id(ref: bytes) -> bytes:
+    """The type id a 36-byte KOD REF carries: `24 00`, a flags triple, the
+    16-byte id, 15 more bytes. The Mirror's session asks by it (#2918)."""
     if len(ref) != _KOD_REF_LEN:
         raise InterfaceError(f'KOD REF of {len(ref)} bytes, not {_KOD_REF_LEN}')
     return ref[5:21]
@@ -7020,7 +7021,7 @@ def decode_kod_reply(payload: bytes) -> KodReply:
             (_desc, at) = _kod_item(payload, at)
         at += 3 + 4 + 2  # 00 01 00, the ub4 image length, 09 00
         (image, at) = _kod_dalc(payload, at)
-        records.append(KodRecord(_kod_ref_id(type_ref), _kod_ref_id(own_ref), image))
+        records.append(KodRecord(kod_ref_id(type_ref), kod_ref_id(own_ref), image))
     return KodReply(named, records)
 
 
@@ -15035,6 +15036,18 @@ def ddl_command_type(sql: str) -> int | None:
     if verb in _OCI_DDL_VERB_DEFAULT_OBJECT:
         return oci.SQL_COMMAND_TYPES[f'{verb} {_OCI_DDL_VERB_DEFAULT_OBJECT[verb]}']
     return None
+
+
+def statement_command_type(sql: str) -> int:
+    """V$SQLCOMMAND's type of any statement, as a pre-10g status reports it: a
+    PL/SQL block's PL/SQL EXECUTE, a query's SELECT (a WITH one included, which
+    :func:`ddl_command_type` doesn't name), else its verb's -- a bare COMMIT's
+    and ROLLBACK's among them -- and 0 for one it doesn't name (#2918)."""
+    if is_plsql(sql):
+        return oci.OCI_CMD_PLSQL
+    if is_query(sql):
+        return oci.OCI_CMD_SELECT
+    return ddl_command_type(sql) or 0
 
 
 def encode_dml_status_oci(
