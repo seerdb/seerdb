@@ -28,6 +28,7 @@ from seerdb.common.crypto import (
 from seerdb.common.exceptions import InterfaceError
 from seerdb.common.tns import (
     AUTH_SERIAL_NUM,
+    check_auth_complete,
     decode_token_rpa,
     encode_challenge,
     encode_dictionary_auth,
@@ -49,7 +50,6 @@ from seerdb.common.tns_consts import (
     VERSION_23_26_2_0,
 )
 from seerdb.server.auth import (
-    check_auth_complete,
     derive_conn_key,
     make_challenge,
     parse_auth_response,
@@ -1205,7 +1205,7 @@ def test_the_auth_walk_agrees_with_a_whole_walk(_codec_at: int) -> None:
     # GHSA-vxvf-jx7x-rcx8: the resumable walk tells a whole AUTH from a cut one
     # as walking the whole message from its start does, at every cut, whether
     # it starts afresh or goes on from the shorter message before.
-    from seerdb.server.auth import AuthWalk
+    from seerdb.common.tns import AuthWalk
 
     field_version = _codec_at
     for whole in _auths(field_version):
@@ -1226,7 +1226,7 @@ def test_the_auth_walk_refuses_what_a_whole_walk_refuses(_codec_at: int) -> None
     # of what it had, and the resumable one refuses.
     import random
 
-    from seerdb.server.auth import AuthWalk
+    from seerdb.common.tns import AuthWalk
 
     field_version = _codec_at
     rng = random.Random(1770)
@@ -1249,25 +1249,29 @@ def test_a_split_auth_is_walked_once(monkeypatch) -> None:
     # GHSA-vxvf-jx7x-rcx8: an AUTH read packet by packet is walked from where
     # the last packet left off, not from its start for every packet, so the
     # integers read stay in proportion to the message, not to its square.
+    from seerdb.common import tns
     from seerdb.common.exceptions import Truncated
-    from seerdb.server import auth
 
     calls = 0
-    decode = auth.decode_ub4
+    decode = tns.decode_ub4
 
     def counted(data: bytes) -> tuple[int, bytes]:
         nonlocal calls
         calls += 1
         return decode(data)
 
-    monkeypatch.setattr(auth, 'decode_ub4', counted)
+    monkeypatch.setattr(tns, 'decode_ub4', counted)
     pairs = 20_000
     whole = _auth_head(FIELD_VERSION_12_1, pairs) + b'\x00\x00\x00' * pairs
+    # The message walked whole: each pair's three integers, and the head's own.
+    tns.AuthWalk(FIELD_VERSION_12_1)(whole)
+    (once, calls) = (calls, 0)
+    assert once <= 3 * pairs + 3
     packets = range(8192, len(whole), 8192)
-    walk = auth.AuthWalk(FIELD_VERSION_12_1)
+    walk = tns.AuthWalk(FIELD_VERSION_12_1)
     for end in packets:
         with pytest.raises(Truncated):
             walk(whole[:end])
     walk(whole)
-    # Each pair's three integers once, and a cut one again per packet.
-    assert calls <= 3 * pairs + len(packets) + 1
+    # Walked packet by packet: the same, and a cut integer again per packet.
+    assert calls <= once + len(packets)
