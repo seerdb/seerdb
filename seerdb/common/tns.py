@@ -5244,6 +5244,49 @@ def _skip_fun_header(payload: bytes, header: int = 3) -> bytes:
     return rest
 
 
+class CallHead(NamedTuple):
+    """A client message's first three bytes: its TTC message type (TTI_FUN for a
+    call), the call's function and its sequence number. A byte the message is
+    too short to carry is None (#2918)."""
+
+    message_type: int | None
+    function: int | None
+    sequence: int | None
+
+
+# The head every call opens with, as the call schemas spell it out (_FETCH,
+# _EXEC_BY_CURSOR, _ALL8_HEAD, ...): TTI_FUN, the function and the sequence,
+# then, from 23.1 in thin, the token number.
+_CALL_HEAD: wire_schema.Schema = (
+    ('u8', 'message_type'),
+    ('u8', 'function'),
+    ('u8', 'seq'),
+)
+_CALL_HEAD_FROM_THIN = wire_schema.compile_decoder(_CALL_HEAD, _THIN)
+_CALL_TOKEN_FROM_THIN = wire_schema.compile_decoder(
+    (*_CALL_HEAD, ('token', 'token_number')), _THIN
+)
+
+
+def decode_call_head(body: bytes) -> CallHead:
+    """The :class:`CallHead` of a client message, read without parsing the rest
+    of it, for the Mirror's dispatch (#2918)."""
+    if len(body) < 3:
+        # A message too short to be a call: what bytes it has.
+        return CallHead(*body, *(None,) * (3 - len(body)))
+    fields = _CALL_HEAD_FROM_THIN(body)[0]
+    return CallHead(fields['message_type'], fields['function'], fields['seq'])
+
+
+def decode_response_token(body: bytes) -> int | None:
+    """The token number a pipelined call carries after its head, from 23.1 at
+    the decode field version, or None for a call that ends with its head
+    (#1059, #2918)."""
+    if len(body) <= 3:
+        return None
+    return _CALL_TOKEN_FROM_THIN(body)[0]['token_number']
+
+
 def peek_exec_cursor(payload: bytes) -> tuple[int, bool]:
     """The cursor id and whether SQL is present, read from an OALL8 header without
     a full parse (#80/#486). A cached re-execute (cursor set, no SQL) carries no

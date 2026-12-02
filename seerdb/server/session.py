@@ -112,6 +112,7 @@ from seerdb.common.tns import (
     ddl_command_type,
     decode_auth_oci,
     decode_bfile_locator,
+    decode_call_head,
     decode_client_piggyback,
     decode_marker_type,
     decode_o3logon_call,
@@ -125,7 +126,7 @@ from seerdb.common.tns import (
     decode_o9i_all7_cursor,
     decode_o9i_close,
     decode_o9i_parse,
-    decode_ub4,
+    decode_response_token,
     encode_batch_errors_status,
     encode_challenge,
     encode_challenge_oci,
@@ -2928,14 +2929,14 @@ def _serve_thin_session(
         if (
             stream.last_data_flags & TNS_DATA_FLAGS_END_OF_REQUEST
             and field_version >= FIELD_VERSION_23_1_EXT_1
-            and len(body) > 3
         ):
-            stream.response_token, _ = decode_ub4(body[3:])
+            stream.response_token = decode_response_token(body)
         refused: list[BackendError] = []
         body = _skip_piggybacks(
             body, backend, temp_lobs, refused, stream.reply_prefix
         )  # CLOSE_CURSORS, …
-        if body[:1] == bytes([TNS_MSG_TYPE_ONEWAY_FN]):
+        head = decode_call_head(body)
+        if head.message_type == TNS_MSG_TYPE_ONEWAY_FN:
             # A one-way message, which nothing answers (#2559): an answer is
             # read as the reply to the client's next call, and the session
             # desyncs. The one a client sends is the session release a
@@ -2943,17 +2944,18 @@ def _serve_thin_session(
             # back from. The Mirror serves a pooled request with the session
             # it has, as a DRCP pool that always hands the same server back,
             # so the release keeps it: there is nothing to give back.
-            if body[1:2] != bytes([TNS_FUNC_SESSION_RELEASE]):
-                logger.info('one-way message dropped: %s', body[:2].hex())
+            if head.function != TNS_FUNC_SESSION_RELEASE:
+                logger.info('one-way message dropped: function %s', head.function)
             continue
-        if refused and len(body) >= 2 and body[0] == TTI_FUN:
+        function = head.function if head.message_type == TTI_FUN else None
+        if refused and function is not None:
             # A piggyback the backend refused fails the call behind it, which a
             # real server then does not run (#1778).
             stream.write_packet(
                 TNS_DATA, encode_error(refused[0].ora_code, refused[0].ora_message)
             )
             continue
-        if len(body) < 2 or body[0] != TTI_FUN:
+        if function is None:
             # Piggyback processing could not reach a call. That is what happens
             # when the message leads with a piggyback the Mirror does not know:
             # _skip_piggybacks stops rather than guess its length (guessing would
@@ -2963,13 +2965,13 @@ def _serve_thin_session(
             # the client is already blocked reading that call's reply (#836).
             _refuse_unhandled(stream, _unreachable_call(body))
             continue
-        if body[1] == TNS_FUNC_PIPELINE_END:
+        if function == TNS_FUNC_PIPELINE_END:
             # Closes the burst. A live 23ai answers it with a bare status and
             # nothing else -- `09 01 01 00`, then the end-of-response marker --
             # and the client reads that one reply and discards it (#1059).
             stream.write_packet(TNS_DATA, encode_pipeline_end_status_thin())
             continue
-        if body[1] == TTI_ALL8:
+        if function == TTI_ALL8:
             # A cached-cursor re-execute (cursor set, no SQL) omits the OACs; hand
             # parse_exec the bind types the Mirror remembered for that cursor so
             # its RXD decodes (#80/#486).
@@ -3013,7 +3015,7 @@ def _serve_thin_session(
                 lobs = _answer_scroll(stream, backend, request, cursors)
             else:
                 lobs = _answer_query(stream, backend, request, cursors, object_lobs)
-        elif body[1] == TTI_LOBOPS:
+        elif function == TTI_LOBOPS:
             completed = _complete_message(stream, body, parse_lobops_request)
             if completed is None:
                 continue
@@ -3029,7 +3031,7 @@ def _serve_thin_session(
                 lob_emit_log,
                 backend,
             )
-        elif body[1] == TNS_FUNC_REEXECUTE_AND_FETCH:
+        elif function == TNS_FUNC_REEXECUTE_AND_FETCH:
             # The rows carry no OACs -- the cursor's opening execute declared the
             # types -- so look those up from the header first, then read the
             # whole message with them, rows included, which can span packets
@@ -3064,7 +3066,7 @@ def _serve_thin_session(
                 ),
                 cursors,
             )
-        elif body[1] == TNS_FUNC_REEXECUTE:
+        elif function == TNS_FUNC_REEXECUTE:
             # The plain re-execute (#854): the cursor's statement again with
             # fresh bind rows. The rows carry no OACs, so the types the cursor
             # was opened with are looked up first (the header names the cursor)
@@ -3103,15 +3105,15 @@ def _serve_thin_session(
             lobs = _answer_reexecute_binds(
                 stream, backend, reexecute, cursors, temp_lobs
             )
-        elif body[1] == TTI_FETCH:
+        elif function == TTI_FETCH:
             lobs += _answer_fetch(stream, parse_fetch(body), cursors)
-        elif body[1] == TTI_COMMIT:
+        elif function == TTI_COMMIT:
             _answer_txn(stream, backend, commit=True)
-        elif body[1] == TTI_ROLLBACK:
+        elif function == TTI_ROLLBACK:
             _answer_txn(stream, backend, commit=False)
-        elif body[1] == TNS_FUNC_TPC_TXN_SWITCH:
+        elif function == TNS_FUNC_TPC_TXN_SWITCH:
             _answer_sessionless_switch(stream, backend, body, field_version)
-        elif body[1] == TTI_PING:
+        elif function == TTI_PING:
             # A keepalive / pool health check (conn.ping()). RELAY it when the
             # backend can be pinged: answering locally makes the Mirror report
             # healthy while the database behind it is gone, which is the one
@@ -3133,12 +3135,12 @@ def _serve_thin_session(
                     stream.write_packet(TNS_DATA, _backend_fault_error(exc))
                 else:
                     stream.write_packet(TNS_DATA, encode_status(0))
-        elif body[1] == TTI_AUTH:
+        elif function == TTI_AUTH:
             # A post-login TTI_AUTH is a password change (#21/#486): it reuses the
             # login session key, so decrypt the old / new passwords with conn_key
             # and drive the backend's password change.
             _answer_changepassword(stream, backend, body, conn_key, user, field_version)
-        elif body[1] == TTI_LOGOFF:
+        elif function == TTI_LOGOFF:
             # A clean logoff commits what the session left open, as Oracle's does
             # (#1429). Then acknowledge it before ending the session.
             # python-oracledb 26.0.0 reads this reply and hits DPY-4011 on a
@@ -3147,7 +3149,7 @@ def _serve_thin_session(
             _commit_at_logoff(backend)
             stream.write_packet(TNS_DATA, encode_logoff_status_thin())
             return user
-        elif body[1] == TTI_VERSION:
+        elif function == TTI_VERSION:
             # The server's banner and release. JDBC thin 11.2 asks once after
             # its login, and refused it closed the connection (#2854).
             stream.write_packet(
@@ -3155,7 +3157,7 @@ def _serve_thin_session(
             )
         else:
             # A TTC function the Mirror does not implement (#832).
-            _refuse_unhandled(stream, f'TTC function {body[1]}')
+            _refuse_unhandled(stream, f'TTC function {function}')
 
 
 @_in_own_context
