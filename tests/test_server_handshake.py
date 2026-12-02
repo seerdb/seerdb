@@ -579,3 +579,125 @@ def test_a_connect_names_its_instance() -> None:
     body[start:] = descriptor
     struct.pack_into('>H', body, 16, len(descriptor))
     assert parse_connect(bytes(body)).instance_name == 'xe1'
+
+
+def _with_descriptor(descriptor: bytes) -> bytes:
+    # The captured 11g CONNECT's body, carrying ``descriptor`` instead.
+    body = bytearray(fx.CONNECT[8:])
+    start = struct.unpack('>H', body[18:20])[0] - 8
+    body[start:] = descriptor
+    struct.pack_into('>H', body, 16, len(descriptor))
+    return bytes(body)
+
+
+_CID = b'(CID=(PROGRAM=probe)(HOST=h)(USER=u))'
+_ADDR = b'(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))'
+
+
+@pytest.mark.parametrize(
+    ('descriptor', 'service', 'program', 'user'),
+    [
+        (
+            b'( description = ( connect_data = ( service_name = XE ) '
+            + _CID
+            + b' ) '
+            + _ADDR
+            + b' )',
+            'XE',
+            'probe',
+            'u',
+        ),
+        # The regex kept the quotes, and the Mirror refused "XE" with 12514.
+        (
+            b'(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME="XE")'
+            + _CID
+            + b')'
+            + _ADDR
+            + b')',
+            'XE',
+            'probe',
+            'u',
+        ),
+        # JDBC thin: a program with spaces in it, and an empty value.
+        (
+            b'(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=XE)(CID=(PROGRAM=JDBC Thin '
+            b'Client)(HOST=__jdbc__)(USER=)))' + _ADDR + b')',
+            'XE',
+            'JDBC Thin Client',
+            '',
+        ),
+        (
+            b'(DESCRIPTION=(CONNECT_DATA=' + _CID + b')' + _ADDR + b')',
+            None,
+            'probe',
+            'u',
+        ),
+        (
+            b'(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=)' + _CID + b')' + _ADDR + b')',
+            None,
+            'probe',
+            'u',
+        ),
+        (
+            b'(DESCRIPTION=(SERVICE_NAME=XE)(CONNECT_DATA='
+            + _CID
+            + b')'
+            + _ADDR
+            + b')',
+            'XE',
+            'probe',
+            'u',
+        ),
+        (
+            b'(DESCRIPTION=(CONNECT_DATA=(SID=XE)' + _CID + b')' + _ADDR + b')',
+            'XE',
+            'probe',
+            'u',
+        ),
+    ],
+)
+def test_a_descriptor_is_read_as_a_listener_reads_it(
+    descriptor: bytes, service: str | None, program: str, user: str
+) -> None:
+    # Each one served by the 11g XE and 23ai Free listeners, in a probe of one
+    # CONNECT apiece (#2916).
+    req = parse_connect(_with_descriptor(descriptor))
+    assert (req.service_name, req.program, req.user) == (service, program, user)
+
+
+@pytest.mark.parametrize(
+    'descriptor',
+    [
+        b'(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=XE)' + _CID + b')' + _ADDR,
+        b'(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=XE)' + _CID + b')' + _ADDR + b'))',
+        b'(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=XE)'
+        + _CID
+        + b')'
+        + _ADDR
+        + b')junk',
+        b'(DESCRIPTION=(CONNECT_DATA(SERVICE_NAME=XE)' + _CID + b')' + _ADDR + b')',
+        b'hello',
+        b'(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME',
+    ],
+)
+def test_a_descriptor_a_listener_refuses_does_not_parse(descriptor: bytes) -> None:
+    # Each one refused by the 11g XE and 23ai Free listeners, which the regexes
+    # read a service from and accepted (#2916).
+    from seerdb.server.handshake import DescriptorError
+
+    with pytest.raises(DescriptorError):
+        parse_connect(_with_descriptor(descriptor))
+
+
+def test_the_unparsed_refusal_is_the_listener_s() -> None:
+    # 23ai Free's refusal of the descriptor ``hello``, without the ARGS that
+    # quote it (#2916).
+    from seerdb.server.handshake import encode_refuse_unparsed
+
+    packet = encode_refuse_unparsed(0x17000000)
+    assert packet[4] == 4  # TNS_REFUSE
+    assert packet[8:10] == b'\x22\x00'
+    assert packet[12:] == (
+        b'(DESCRIPTION=(ERR=1153)(VSNNUM=0)(ERROR_STACK=(ERROR=(CODE=1153)'
+        b'(EMFI=4))(ERROR=(CODE=303)(EMFI=1))))'
+    )

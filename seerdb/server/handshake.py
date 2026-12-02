@@ -27,12 +27,12 @@ capability block advertises is the one parameter that follows the session.
 
 from __future__ import annotations
 
-import re
 import secrets
 from dataclasses import dataclass
 
 from seerdb.common import ano
 from seerdb.common.exceptions import InterfaceError
+from seerdb.common.nvpair import Node, NVPairError, find_first, parse_descriptor_text
 from seerdb.common.tns import (
     _PRO_CHARSET_ELEMENTS,
     _PRO_FDO,
@@ -214,11 +214,9 @@ def opens_with_oci_ano(first: bytes) -> bool:
     )
 
 
-_SERVICE_RE = re.compile(rb'\(SERVICE_NAME\s*=\s*([^)\s]+)', re.IGNORECASE)
-_SID_RE = re.compile(rb'\(SID\s*=\s*([^)\s]+)', re.IGNORECASE)
-_INSTANCE_RE = re.compile(rb'\(INSTANCE_NAME\s*=\s*([^)\s]+)', re.IGNORECASE)
-_PROGRAM_RE = re.compile(rb'\(PROGRAM\s*=\s*([^)]*)\)', re.IGNORECASE)
-_USER_RE = re.compile(rb'\(USER\s*=\s*([^)]*)\)', re.IGNORECASE)
+class DescriptorError(InterfaceError):
+    """A CONNECT whose descriptor does not parse. A listener refuses it
+    (:func:`encode_refuse_unparsed`) rather than guess at its fields (#2916)."""
 
 
 @dataclass(frozen=True)
@@ -237,9 +235,12 @@ class ConnectRequest:
     instance_name: str | None = None
 
 
-def _match(pattern: re.Pattern[bytes], descriptor: bytes) -> str | None:
-    found = pattern.search(descriptor)
-    return found.group(1).decode('ascii', 'replace') if found else None
+def _leaf(tree: Node, key: str) -> str | None:
+    # The first value of ``key`` anywhere in the descriptor, as the listeners
+    # find SERVICE_NAME even outside CONNECT_DATA; one that holds parameters
+    # rather than a value names nothing.
+    value = find_first(tree, key)
+    return value if isinstance(value, str) else None
 
 
 def connect_data_follows(body: bytes) -> bool:
@@ -264,7 +265,8 @@ def parse_connect(body: bytes) -> ConnectRequest:
     ``body`` is what :meth:`PacketStream.read_packet` returns for a
     ``TNS_CONNECT`` — the packet with its 8-byte TNS header already removed.
     Raises :class:`InterfaceError` if the packet is too short or the connect
-    descriptor is out of bounds.
+    descriptor is out of bounds, and :class:`DescriptorError` if the descriptor
+    does not parse as Oracle Net's name-value syntax (#2916).
     """
     try:
         head = decode_connect_head(body)
@@ -277,6 +279,10 @@ def parse_connect(body: bytes) -> ConnectRequest:
     if start < 0 or start > len(body):
         raise InterfaceError(f'CONNECT descriptor offset out of range: {cdata_offset}')
     descriptor = body[start : start + cdata_len] if cdata_len else body[start:]
+    try:
+        (_name, tree) = parse_descriptor_text(descriptor.decode('ascii', 'replace'))
+    except NVPairError as exc:
+        raise DescriptorError(f'CONNECT descriptor does not parse: {exc}') from exc
 
     return ConnectRequest(
         protocol_version=head['version'],
@@ -284,11 +290,11 @@ def parse_connect(body: bytes) -> ConnectRequest:
         global_service_options=head['options'],
         sdu=head['sdu16'],
         tdu=head['tdu16'],
-        service_name=_match(_SERVICE_RE, descriptor) or _match(_SID_RE, descriptor),
-        program=_match(_PROGRAM_RE, descriptor),
-        user=_match(_USER_RE, descriptor),
+        service_name=_leaf(tree, 'service_name') or _leaf(tree, 'sid') or None,
+        program=_leaf(tree, 'program'),
+        user=_leaf(tree, 'user'),
         descriptor=descriptor,
-        instance_name=_match(_INSTANCE_RE, descriptor),
+        instance_name=_leaf(tree, 'instance_name') or None,
     )
 
 
@@ -307,13 +313,41 @@ def encode_refuse(code: int, version_no: int) -> bytes:
     ``version_no`` is the release the Mirror presents, packed as
     ``AUTH_VERSION_NO``.
     """
-    major = version_no >> 24
-    vsnnum = 0 if major >= 23 else major << 24 if major >= 18 else version_no
     text = (
-        f'(DESCRIPTION=(TMP=)(VSNNUM={vsnnum})(ERR={code})'
+        f'(DESCRIPTION=(TMP=)(VSNNUM={_vsnnum(version_no)})(ERR={code})'
         f'(ERROR_STACK=(ERROR=(CODE={code})(EMFI=4))))'
-    ).encode('ascii')
-    body = encode_refuse_body(_REFUSE_USER_REASON, 0, text)
+    )
+    return _refuse_packet(text)
+
+
+# The 11g XE and 23ai Free listeners refuse a descriptor they can't parse with
+# TNS-01153 over TNS-00303 (#2916). They quote the descriptor in the first
+# error's ARGS, and send a refusal that then runs past 230 bytes in a DATA
+# packet after the REFUSE; the Mirror leaves the quote out, which no client
+# reads, so its refusal is always the one packet.
+_UNPARSED_CODE = 1153
+_UNPARSED_CAUSE = 303
+
+
+def encode_refuse_unparsed(version_no: int) -> bytes:
+    """The TNS_REFUSE a listener answers a CONNECT whose descriptor does not
+    parse with (:class:`DescriptorError`). ``version_no`` is as for
+    :func:`encode_refuse`."""
+    text = (
+        f'(DESCRIPTION=(ERR={_UNPARSED_CODE})(VSNNUM={_vsnnum(version_no)})'
+        f'(ERROR_STACK=(ERROR=(CODE={_UNPARSED_CODE})(EMFI=4))'
+        f'(ERROR=(CODE={_UNPARSED_CAUSE})(EMFI=1))))'
+    )
+    return _refuse_packet(text)
+
+
+def _vsnnum(version_no: int) -> int:
+    major = version_no >> 24
+    return 0 if major >= 23 else major << 24 if major >= 18 else version_no
+
+
+def _refuse_packet(text: str) -> bytes:
+    body = encode_refuse_body(_REFUSE_USER_REASON, 0, text.encode('ascii'))
     packet, _ = encode_packet(TNS_REFUSE, body, DEFAULT_SDU)
     return packet
 
