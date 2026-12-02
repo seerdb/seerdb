@@ -111,11 +111,33 @@ def _clamp_count(value: int | None, minimum: int) -> int:
     return value
 
 
+# The O5LOGON key widths, in bits: the 10g DES verifier's AES-128, the 11g SHA-1
+# verifier's AES-192, the 12c SHA-2 verifier's AES-256.
+KEY_BITS_10G = 128
+KEY_BITS_11G = 192
+KEY_BITS_12C = 256
+
+
 def key_sess_11g(Password: bytes, Salt: bytes) -> bytes:
     # The 11g SHA-1 (192-bit) session-key material: SHA1(password + salt) (20
     # bytes) + 4 zero bytes = a 24-byte AES-192 key. Shared by o5logon's SHA-1
     # branches and the Mirror's challenge builder (seerdb/server/auth.py).
     return sha1(Password + Salt).digest() + bytes(4)
+
+
+def key_sess_12c(
+    Password: bytes, Salt: bytes, VgenCount: int = 4096
+) -> tuple[bytes, bytes]:
+    """The 12c SHA-2 (256-bit) key material, ``(speedy_key, key_sess)``: the
+    PBKDF2-SHA512 "speedy key" of the password, salted with the verifier salt
+    and ``AUTH_PBKDF2_SPEEDY_KEY``, and the AES-256 key that seals the session
+    keys, the first 32 bytes of the SHA-512 of the speedy key and the salt.
+    The client's o5logon and the Mirror's challenge builder each derived it
+    (#2913)."""
+    Speedy = pbkdf2_hmac(
+        'sha512', Password, Salt + b'AUTH_PBKDF2_SPEEDY_KEY', VgenCount
+    )
+    return (Speedy, sha512(Speedy + Salt).digest()[0:32])
 
 
 def o5logon(
@@ -143,13 +165,15 @@ def o5logon(
     # every other path falls through unchanged.
     if VerifierType == VFR_11G_SHA1 and Salt is not None and DerivedSalt is not None:
         KeySess = key_sess_11g(Password, Salt)
-        return o5logon0(Sess, KeySess, DerivedSalt, None, Password, 192, SderCount)
+        return o5logon0(
+            Sess, KeySess, DerivedSalt, None, Password, KEY_BITS_11G, SderCount
+        )
     # 10g (#47): an AES session key but NO verifier salt — the account has only
     # the legacy DES verifier. The AES key is that 8-byte verifier zero-padded to
     # 16; the rest is the salt-less 128-bit path (XOR cat_key + md5 ConnKey).
     if (Salt is None) and (DerivedSalt is None):
         KeySess = des_verifier(User, Password) + bytes(8)
-        return o5logon0(Sess, KeySess, None, None, Password, 128, SderCount)
+        return o5logon0(Sess, KeySess, None, None, Password, KEY_BITS_10G, SderCount)
     # The same legacy DES verifier on a 12.1+ server, which allows legacy logons
     # (SQLNET.ALLOWED_LOGON_VERSION_SERVER of 11 or lower): AUTH_VFR_DATA is
     # empty, flagged 0x0939, and the challenge adds a CSK salt. The AES key is
@@ -159,20 +183,21 @@ def o5logon(
     # raised for every password.
     if (Salt is None) and (DerivedSalt is not None):
         KeySess = des_verifier(User, Password) + bytes(8)
-        return o5logon0(Sess, KeySess, DerivedSalt, None, Password, 128, SderCount)
+        return o5logon0(
+            Sess, KeySess, DerivedSalt, None, Password, KEY_BITS_10G, SderCount
+        )
     # 192 bits
     elif (Salt is not None) and (DerivedSalt is None):
         KeySess = key_sess_11g(Password, Salt)
-        return o5logon0(Sess, KeySess, DerivedSalt, None, Password, 192, SderCount)
+        return o5logon0(
+            Sess, KeySess, DerivedSalt, None, Password, KEY_BITS_11G, SderCount
+        )
     # 256 bits
     elif (Salt is not None) and (DerivedSalt is not None):
-        Data = pbkdf2_hmac(
-            'sha512', Password, Salt + b'AUTH_PBKDF2_SPEEDY_KEY', VgenCount
-        )
-        KeySess = sha512(Data + Salt).digest()[0:32]
+        (Data, KeySess) = key_sess_12c(Password, Salt, VgenCount)
         DerivedKey = token_bytes(16) + Data
         return o5logon0(
-            Sess, KeySess, DerivedSalt, DerivedKey, Password, 256, SderCount
+            Sess, KeySess, DerivedSalt, DerivedKey, Password, KEY_BITS_12C, SderCount
         )
     # something else we don't know anything about it
     else:

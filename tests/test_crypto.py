@@ -687,5 +687,24 @@ class TestO3Logon10g(unittest.TestCase):
         self.assertTrue(AuthPass)
 
 
+class TestKeySess12c(unittest.TestCase):
+    def test_it_is_the_speedy_key_and_its_salted_sha512(self):
+        # The 12c SHA-2 key material the client's o5logon and the Mirror's
+        # challenge share (#2913): PBKDF2-SHA512 of the password, salted with
+        # the verifier salt and AUTH_PBKDF2_SPEEDY_KEY, and the first 32 bytes
+        # of the SHA-512 of that and the salt.
+        from hashlib import pbkdf2_hmac, sha512
+
+        from seerdb.common.crypto import KEY_BITS_12C, key_sess_12c
+
+        password, salt = b'pyo123', bytes(range(16))
+        speedy = pbkdf2_hmac('sha512', password, salt + b'AUTH_PBKDF2_SPEEDY_KEY', 4096)
+        self.assertEqual(
+            key_sess_12c(password, salt, 4096),
+            (speedy, sha512(speedy + salt).digest()[:32]),
+        )
+        self.assertEqual(len(key_sess_12c(password, salt)[1]) * 8, KEY_BITS_12C)
+
+
 if __name__ == '__main__':
     unittest.main()
