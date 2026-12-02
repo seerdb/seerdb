@@ -10,6 +10,7 @@ signal without needing a live server.
 
 from __future__ import annotations
 
+import struct
 from binascii import unhexlify
 from collections.abc import Callable, Iterator
 
@@ -230,6 +231,42 @@ def test_parse_osesskey_recovers_the_username() -> None:
         {'seq': 1, 'field_version': 6, 'env': {'user': 'PYO'}}
     )
     assert parse_osesskey(request) == b'PYO'
+
+
+@pytest.mark.parametrize('user', ['PYO', 'Jürgen', 'ユーザー'])
+def test_a_fast_auth_bundle_is_read_back_whatever_the_user_name(user: str) -> None:
+    # The bundle the client sends a fast-auth server: its PRO, DTY and OSESSKEY
+    # come back whole, and the server reads the user from the last (#2911). A
+    # type table may carry the OSESSKEY's `03 76` lead bytes too -- here an
+    # entry whose type id reads 03 76 -- so the message is the candidate
+    # that ends the bundle. The server used to take the first whose user name
+    # was printable ASCII, and refused Jürgen's login.
+    from seerdb.common.tns import (
+        decode_fast_auth,
+        encode_dictionary_dty,
+        encode_dictionary_pro,
+        encode_fast_auth,
+    )
+    from seerdb.common.tns_consts import FIELD_VERSION_23_1_EXT_1
+    from seerdb.server.auth import find_fast_auth_osesskey
+
+    fv = FIELD_VERSION_23_1_EXT_1
+    pro = encode_dictionary_pro({'type': 0})
+    table = encode_dictionary_dty({'type': 0, 'field_version': fv, 'req': 'AL32UTF8'})
+    # The decoy entry before the table's UB2 zero terminator.
+    dty = table[:-2] + struct.pack('>HHHH', 0x0376, 1, 1, 0) + table[-2:]
+    sess = encode_dictionary_sess(
+        {'seq': 1, 'field_version': fv, 'env': {'user': user}}
+    )
+    bundle = encode_fast_auth(pro, dty, sess)
+    assert bundle.find(b'\x03\x76') < len(bundle) - len(sess)
+    assert decode_fast_auth(bundle, fv) == (pro, dty, sess)
+    at = find_fast_auth_osesskey(bundle, fv)
+    assert at == len(bundle) - len(sess)
+    assert parse_osesskey(bundle[at:], fv) == user.encode('utf-8')
+    # Not a bundle, or one cut before its DTY: nothing to read.
+    assert decode_fast_auth(sess, fv) is None
+    assert decode_fast_auth(bundle[: len(pro) + 4], fv) is None
 
 
 def test_parse_osesskey_oci_recovers_the_username() -> None:

@@ -21716,6 +21716,63 @@ def encode_fast_auth(Pro: bytes, Dty: bytes, Sess: bytes) -> bytes:
     )
 
 
+# What lies between a fast-auth bundle's PRO message and its DTY: the charset,
+# a flag and the ncharset (five zero bytes), then a version byte, 19.1 EXT 1
+# whatever the client speaks.
+_FAST_AUTH_DTY_GAP = 6
+
+
+def fast_auth_dty_offset(Body: bytes) -> int | None:
+    """Where the DTY message starts in a FAST_AUTH bundle
+    (:func:`encode_fast_auth`): past the header, the PRO message -- its version
+    list and its banner, each NUL-terminated -- and the six bytes between.
+    None for a message that isn't one."""
+    if len(Body) < 5 or Body[0] != TNS_MSG_TYPE_FAST_AUTH or Body[4] != TTI_PRO:
+        return None
+    VersionsEnd = Body.find(b'\x00', 5)
+    BannerEnd = Body.find(b'\x00', VersionsEnd + 1) if VersionsEnd >= 0 else -1
+    if BannerEnd < 0:
+        return None
+    return BannerEnd + 1 + _FAST_AUTH_DTY_GAP
+
+
+def decode_fast_auth(
+    Body: bytes, FieldVersion: int
+) -> tuple[bytes, bytes, bytes] | None:
+    """A FAST_AUTH bundle's three messages, ``(pro, dty, osesskey)``: the
+    inverse of :func:`encode_fast_auth`, or None for a bundle that can't be
+    read so.
+
+    The OSESSKEY is the bundle's last message, and the DTY's type table may
+    carry its ``TTI_FUN TTI_SESS`` lead bytes too: it is the candidate that
+    reads as an OSESSKEY, at the session's ``FieldVersion``, ending exactly at
+    the bundle's end. That holds whatever the user name's bytes (#2911) and
+    whatever form the client's type table takes. A bundle cut inside its
+    OSESSKEY reads as the shorter message, as :func:`decode_kv` reads a cut
+    pair; whether a message arrived whole is the framing's to say (#1770)."""
+    DtyAt = fast_auth_dty_offset(Body)
+    if DtyAt is None:
+        return None
+    Marker = bytes([TTI_FUN, TTI_SESS])
+    At = Body.find(Marker, DtyAt)
+    while At >= 0:
+        if _auth_message_end(Body, At, FieldVersion) == len(Body):
+            return (Body[4 : DtyAt - _FAST_AUTH_DTY_GAP], Body[DtyAt:At], Body[At:])
+        At = Body.find(Marker, At + 1)
+    return None
+
+
+def _auth_message_end(Body: bytes, At: int, FieldVersion: int) -> int | None:
+    # Where the thin OSESSKEY or AUTH starting at `At` ends -- its head, then
+    # its pairs -- or None when it doesn't read as one.
+    try:
+        (Head, Rest) = decode_auth_head(Body[At:], FieldVersion)
+        (_Pairs, Rest) = decode_kv(Rest, Head['pair_count'], [])
+    except Exception:  # noqa: BLE001 - not an auth message: the caller goes on
+        return None
+    return len(Body) - len(Rest)
+
+
 def find_fast_auth_rpa(Body: bytes, authenticated: bool = False) -> int:
     """Return the offset of the auth-challenge TTI_RPA inside a bundled fast-auth
     response (PRO response + DTY response + RPA). The DTY datatype table contains
