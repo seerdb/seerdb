@@ -35,7 +35,6 @@ from __future__ import annotations
 import contextvars
 import hmac
 from binascii import unhexlify
-from hashlib import pbkdf2_hmac, sha512
 from secrets import token_bytes
 from typing import cast
 
@@ -43,6 +42,8 @@ from Crypto.Cipher import AES
 
 from seerdb.common import oci
 from seerdb.common.crypto import (
+    KEY_BITS_11G,
+    KEY_BITS_12C,
     O5LOGON_IV,
     PBKDF2_SDER_COUNT,
     PBKDF2_VGEN_COUNT,
@@ -53,6 +54,7 @@ from seerdb.common.crypto import (
     decrypt_password,
     des_verifier,
     key_sess_11g,
+    key_sess_12c,
     o3logon_password,
     o3logon_sesskey,
     pad2,
@@ -91,10 +93,6 @@ from seerdb.common.tns_consts import (
 )
 from seerdb.server.identity import IDENTITY_11_2, ServerIdentity
 
-# 11g accounts carry the SHA1 verifier → the 192-bit AES key schedule; the 12c
-# SHA-2 verifier → the 256-bit one.
-_BITS_11G = 192
-_BITS_12C = 256
 # A server session key is 40 random bytes + an 8-byte pad2 tail, so the client
 # recognises it and mints a matching 48-byte session key (see crypto.o5logon0).
 _SERVER_SESSION_LEN = 40
@@ -140,10 +138,7 @@ def make_challenge(
         salt = salt if salt is not None else token_bytes(16)
         derived_salt = derived_salt or token_bytes(_DERIVED_SALT_LEN)
         server_session = server_session or token_bytes(_MODERN_SESSION_LEN)
-        speedy = pbkdf2_hmac(
-            'sha512', password, salt + b'AUTH_PBKDF2_SPEEDY_KEY', PBKDF2_VGEN_COUNT
-        )
-        key_sess = sha512(speedy + salt).digest()[:32]
+        (_speedy, key_sess) = key_sess_12c(password, salt, PBKDF2_VGEN_COUNT)
         auth_sesskey = AES.new(key_sess, AES.MODE_CBC, O5LOGON_IV).encrypt(
             server_session
         )
@@ -177,7 +172,7 @@ def derive_conn_key(challenge: Challenge, client_auth_sesskey: bytes) -> bytes:
     client_session = AES.new(challenge.key_sess, AES.MODE_CBC, O5LOGON_IV).decrypt(
         client_auth_sesskey
     )
-    bits = _BITS_12C if challenge.verifier_type == VFR_12C_SHA2 else _BITS_11G
+    bits = KEY_BITS_12C if challenge.verifier_type == VFR_12C_SHA2 else KEY_BITS_11G
     combined = cat_key(
         challenge.server_session, client_session, challenge.derived_salt, bits
     )
@@ -187,9 +182,8 @@ def derive_conn_key(challenge: Challenge, client_auth_sesskey: bytes) -> bytes:
 # The OCI dialect's AUTH_SVR_RESPONSE is 48 bytes, not the thin 16: the real 11g
 # listener encrypts a 16-byte nonce, the SERVER_TO_CLIENT marker, and a full
 # PKCS7 pad block (verified byte-exact against a live capture). The client finds
-# the marker substring after decrypting, so the nonce is not checked.
-_PROOF_NONCE_LEN = 16
-_PKCS7_FULL_BLOCK = bytes([16]) * 16
+# the marker substring after decrypting, so the nonce is not checked. The
+# padding is crypto.server_proof_padded's.
 
 
 def server_proof_oci(session_key: bytes, *, nonce: bytes | None = None) -> bytes:
