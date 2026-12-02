@@ -96,7 +96,7 @@ def test_12_1_still_reports_11_2() -> None:
 
 
 def test_auth_result_table_carries_the_identity_release() -> None:
-    from seerdb.server.auth import _result_params
+    from seerdb.common.tns import _result_params
 
     for identity in (IDENTITY_11_2, IDENTITY_12_2):
         params = dict(_result_params(identity))

@@ -816,7 +816,7 @@ connection close and reports ORA-03113. `encode_login_refusal_oci` reproduces
 sends `AES-CBC(nonce16 ‖ "SERVER_TO_CLIENT" ‖ PKCS7-pad, ConnKey)` — a 16-byte
 nonce, the marker, and a full 0x10 pad block. The client finds the marker
 substring after decrypting, so the nonce is an unchecked filler
-(`server_proof_oci`). Reconstructing it byte-for-byte from a decrypted live
+(`crypto.server_proof_padded`). Reconstructing it byte-for-byte from a decrypted live
 capture confirmed the structure.
 
 **From 12.1 the login takes the 12c-band shape (#1282).** Once the ACCEPT says

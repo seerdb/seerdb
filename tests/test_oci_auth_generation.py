@@ -11,8 +11,10 @@ Mirror stays wire-identical to the real server (a wrong byte segfaults sqlplus).
 import struct
 import unittest
 
+from seerdb.common import tns
 from seerdb.common.crypto import VFR_11G_SHA1
 from seerdb.server import auth
+from seerdb.server.identity import IDENTITY_11_2
 
 # --- captured golden packets (live XE 11.2, #265) ---
 CHALLENGE_GOLDEN = bytes.fromhex(
@@ -88,27 +90,25 @@ class TestOciAuthGeneration(unittest.TestCase):
         pairs = [
             (b'AUTH_SESSKEY', _CAP_SESSKEY.encode(), 0),
             (b'AUTH_VFR_DATA', _CAP_SALT.encode(), VFR_11G_SHA1),
-            (b'AUTH_GLOBALLY_UNIQUE_DBID\x00', auth.AUTH_GLOBALLY_UNIQUE_DBID, 0),
+            (b'AUTH_GLOBALLY_UNIQUE_DBID\x00', tns.AUTH_GLOBALLY_UNIQUE_DBID, 0),
         ]
         self.assertEqual(
-            auth._oci_auth_packet(pairs, auth._CHALLENGE_TRAILER), CHALLENGE_GOLDEN
+            tns._oci_auth_packet(pairs, tns._CHALLENGE_TRAILER), CHALLENGE_GOLDEN
         )
 
     def test_result_regenerates_golden(self):
         # The 11.2 identity must still reproduce the captured server's result
         # packet byte for byte — the identity refactor changed no 11.2 bytes.
-        from seerdb.server.identity import IDENTITY_11_2
-
-        pairs = [(k, v, 0) for k, v in auth._result_params(IDENTITY_11_2)]
+        pairs = [(k, v, 0) for k, v in tns._result_params(IDENTITY_11_2)]
         pairs.append((b'AUTH_SVR_RESPONSE', _CAP_SVR_RESPONSE.encode(), 0))
         self.assertEqual(
-            auth._oci_auth_packet(pairs, auth._RESULT_TRAILER), RESULT_GOLDEN
+            tns._oci_auth_packet(pairs, tns._RESULT_TRAILER), RESULT_GOLDEN
         )
 
     def test_encode_kv_oci_empty_value(self):
         # An empty value is the ub4 length 0 with no data byte (then ub4 flags).
         self.assertEqual(
-            auth.encode_kv_oci(b'K', b'', 0),
+            tns.encode_auth_pair_oci(b'K', b'', 0),
             struct.pack('<I', 1)
             + b'\x01K'
             + struct.pack('<I', 0)
@@ -118,13 +118,13 @@ class TestOciAuthGeneration(unittest.TestCase):
     def test_encode_challenge_oci_end_to_end(self):
         # A freshly built challenge is a valid packet the length header matches.
         ch = auth.make_challenge(b'x' * 24, salt=b'y' * 10)
-        pkt = auth.encode_challenge_oci(ch)
+        pkt = tns.encode_challenge_oci(ch)
         self.assertEqual(struct.unpack('>H', pkt[:2])[0], len(pkt))
         self.assertIn(b'AUTH_SESSKEY', pkt)
         self.assertIn(b'AUTH_VFR_DATA', pkt)
 
     def test_encode_result_oci_end_to_end(self):
-        pkt = auth.encode_result_oci(b'k' * 24, nonce=b'n' * 16)
+        pkt = tns.encode_result_oci(b'k' * 24, identity=IDENTITY_11_2, nonce=b'n' * 16)
         self.assertEqual(struct.unpack('>H', pkt[:2])[0], len(pkt))
         self.assertIn(b'AUTH_SVR_RESPONSE', pkt)
         self.assertIn(b'AUTH_NLS_LXCCALENDAR', pkt)

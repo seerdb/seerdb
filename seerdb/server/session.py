@@ -127,6 +127,7 @@ from seerdb.common.tns import (
     decode_ub4,
     encode_batch_errors_status,
     encode_challenge,
+    encode_challenge_oci,
     encode_changepassword_status_oci,
     encode_commit_status_oci,
     encode_create_temp_response,
@@ -165,6 +166,8 @@ from seerdb.common.tns import (
     encode_logoff_status_thin,
     encode_long_fetch_row_oci,
     encode_marker_body,
+    encode_o3logon_result_oci,
+    encode_o3logon_sesskey_oci,
     encode_o3logon_sesskey_reply,
     encode_o7_cell,
     encode_o7_describe_reply,
@@ -198,6 +201,7 @@ from seerdb.common.tns import (
     encode_query_response_oci,
     encode_reexec_row_oci,
     encode_result,
+    encode_result_oci,
     encode_returning_response,
     encode_rowcounts_block,
     encode_scroll_open_response,
@@ -224,6 +228,7 @@ from seerdb.common.tns import (
     max_string_size,
     mint_o7_lob_locator,
     mint_temp_lob_locator,
+    o3logon_session_ids,
     o7_fit_columns,
     o7_lob_locator_serial,
     o9i_fetch_as_oci,
@@ -356,15 +361,10 @@ from seerdb.server import lockout, stats
 from seerdb.server.auth import (
     AuthWalk,
     derive_conn_key,
-    encode_challenge_oci,
-    encode_o3logon_result_oci,
-    encode_o3logon_sesskey_oci,
-    encode_result_oci,
     find_fast_auth_osesskey,
     is_token_auth,
     make_challenge,
     make_o3logon_challenge,
-    o3logon_session_ids,
     parse_auth_alter_session,
     parse_auth_alter_session_oci,
     parse_auth_app_context,
@@ -1667,7 +1667,7 @@ def _handle_oci_o3logon_login(
             alter_session(statement)
         except Exception as exc:  # noqa: BLE001 - never fail a good login
             logger.info('login ALTER SESSION refused: %s', exc)
-    stream.write_packet(TNS_DATA, encode_o3logon_result_oci())
+    stream.write_packet(TNS_DATA, encode_o3logon_result_oci(IDENTITY_11_2))
     logger.info('login OK (O3LOGON, OCI): %s', user)
 
 
