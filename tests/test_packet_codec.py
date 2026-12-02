@@ -90,3 +90,43 @@ def test_the_mirror_s_oci_login_reply_is_what_the_client_reads() -> None:
     (reply, rest) = _AUTH_REPLY_FROM_OCI(packet[10:])
     assert [(p['key'], p['value'], p['flags']) for p in reply['pairs']] == pairs
     assert rest == trailer
+
+
+def test_a_call_s_head_is_its_type_function_and_sequence() -> None:
+    # What the Mirror's thin loop dispatches on (#2918): TTI_FUN, the function,
+    # the sequence; a message too short for all three has None for the rest.
+    from seerdb.common.tns import CallHead, decode_call_head
+    from seerdb.common.tns_consts import TTI_COMMIT, TTI_FUN
+
+    assert decode_call_head(bytes([TTI_FUN, TTI_COMMIT, 7, 0x55])) == CallHead(
+        TTI_FUN, TTI_COMMIT, 7
+    )
+    assert decode_call_head(bytes([TTI_FUN, TTI_COMMIT])) == CallHead(
+        TTI_FUN, TTI_COMMIT, None
+    )
+    assert decode_call_head(b'') == CallHead(None, None, None)
+
+
+def test_a_pipelined_call_s_token_follows_its_head_from_23_1() -> None:
+    # From 23.1 a thin call carries its token number after the head, which the
+    # reply must open with (#1059); below 23.1, and for a bare head, none.
+    from seerdb.common.tns import (
+        _DECODE_FIELD_VERSION,
+        decode_response_token,
+        encode_sb4,
+    )
+    from seerdb.common.tns_consts import (
+        FIELD_VERSION_12_1,
+        FIELD_VERSION_23_1_EXT_1,
+        TTI_COMMIT,
+        TTI_FUN,
+    )
+
+    call = bytes([TTI_FUN, TTI_COMMIT, 7]) + encode_sb4(300)
+    for version, token in ((FIELD_VERSION_23_1_EXT_1, 300), (FIELD_VERSION_12_1, None)):
+        reset = _DECODE_FIELD_VERSION.set(version)
+        try:
+            assert decode_response_token(call) == token
+            assert decode_response_token(call[:3]) is None
+        finally:
+            _DECODE_FIELD_VERSION.reset(reset)
