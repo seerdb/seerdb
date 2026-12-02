@@ -24,8 +24,10 @@ from seerdb.common.tns import (
     decode_auth_oci,
     decode_token_rpa_oci,
     encode_auth_oci11,
+    encode_challenge_oci,
     encode_dty_oci11,
     encode_osesskey_oci11,
+    encode_result_oci,
     encode_session_release_oci,
 )
 from seerdb.common.tns_consts import (
@@ -40,12 +42,11 @@ from seerdb.common.tns_consts import (
 )
 from seerdb.server.auth import (
     derive_conn_key,
-    encode_challenge_oci,
-    encode_result_oci,
     make_challenge,
     parse_auth_response_oci,
     verify_password,
 )
+from seerdb.server.identity import IDENTITY_11_2
 
 
 def _capture(name):
@@ -135,7 +136,9 @@ class Native11AuthTest(unittest.TestCase):
         ServerKey = derive_conn_key(Challenge, SessKey)
         self.assertEqual(ServerKey, ConnKey)
         self.assertTrue(verify_password(ServerKey, Proof, b'pyo123'))
-        Result = decode_token_rpa_oci(encode_result_oci(ServerKey)[10:])
+        Result = decode_token_rpa_oci(
+            encode_result_oci(ServerKey, identity=IDENTITY_11_2)[10:]
+        )
         self.assertTrue(validate(bytes.fromhex(Result[1].decode()), ConnKey))
 
     def test_a_wrong_password_fails_the_mirrors_check(self):

@@ -7,7 +7,7 @@ import platform
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
 if TYPE_CHECKING:
     from seerdb.common.ano_session import AnoChannel
@@ -3412,6 +3412,16 @@ def encode_auth_pair_oci(key: bytes, value: bytes, flags: int = 0) -> bytes:
             'flags': flags,
         }
     )
+
+
+# Where an OCI OSESSKEY's or AUTH's four pointers sit: behind the header, the
+# user length and mode, the pair count.
+_OCI_AUTH_POINTERS = (
+    ('pointer_1', 3),
+    ('pointer_2', 19),
+    ('pointer_3', 35),
+    ('pointer_4', 43),
+)
 
 
 def decode_auth_oci_head(payload: bytes) -> dict[str, Any]:
@@ -7525,8 +7535,8 @@ class Challenge:
 
 # The database identifier a real server puts on the challenge. It is opaque to
 # the client -- nothing is checked against it -- so one captured constant serves
-# every session. Defined here beside the challenge builders; the sqlplus/OCI
-# challenge in seerdb/server/auth.py uses the same value.
+# every session. Defined here beside the challenge builders, the thin ones and
+# the sqlplus/OCI ones (encode_challenge_oci) alike.
 AUTH_GLOBALLY_UNIQUE_DBID = b'2C55FD5F1FE1101DA2455B7A62312B1D'
 
 # The session serial number a 12.1+ client reads out of the auth result. Like the
@@ -7590,10 +7600,10 @@ def encode_challenge(challenge: Challenge) -> bytes:
 # --- Generating the sqlplus / thick-OCI (deadbeef dialect) O5LOGON packets ---
 #
 # The challenge and result are lists of AUTH_* key-value pairs in the OCI dialect
-# (the read side is _oci_auth_value) behind the 10-byte TNS DATA header, followed
+# (the read side is decode_auth_oci) behind the 10-byte TNS DATA header, followed
 # by a fixed capability/status trailer. Everything except the crypto values and
 # the salt is the Mirror's constant pinned-11g identity, captured once from a live
-# XE 11.2 server. encode_kv_oci computes the framing so the packets are generated
+# XE 11.2 server. encode_auth_pair_oci computes the framing so the packets are generated
 # rather than replayed verbatim; the byte-for-byte match to the original captures
 # is pinned by tests/test_oci_auth_generation.py (#265).
 
@@ -7604,6 +7614,184 @@ def encode_challenge(challenge: Challenge) -> bytes:
 # session-identity fields (AUTH_SESSION_ID / _SERIAL_NUM / _SERVER_PID) are kept
 # as captured — the client does not cryptographically check them. AUTH_SVR_RESPONSE
 # is the one per-login value and is appended by encode_result_oci.
+
+
+class Release(Protocol):
+    """The release a server reports in its login reply: the Mirror's
+    ``ServerIdentity`` is one."""
+
+    @property
+    def version_no(self) -> int: ...
+    @property
+    def version_sql(self) -> bytes: ...
+    @property
+    def version_string(self) -> bytes: ...
+
+
+_RESULT_PARAMS_TAIL: tuple[tuple[bytes, bytes], ...] = (
+    (b'AUTH_XACTION_TRAITS', b'3'),
+    (b'AUTH_VERSION_STATUS', b'0'),
+    (b'AUTH_CAPABILITY_TABLE', b''),
+    (b'AUTH_DBNAME', b'XE'),
+    (b'AUTH_DB_MOUNT_ID\x00', b'3121942702'),
+    (b'AUTH_DB_ID\x00', b'3115068141'),
+    (b'AUTH_USER_ID', b'48'),
+    (b'AUTH_SESSION_ID', b'59'),
+    (b'AUTH_SERIAL_NUM', b'2021'),
+    (b'AUTH_INSTANCE_NO', b'1'),
+    (b'AUTH_FAILOVER_ID', b'1'),
+    (b'AUTH_SERVER_PID', b'3327'),
+    (b'AUTH_SC_SERVER_HOST', b'75106c7f39db'),
+    (b'AUTH_SC_DBUNIQUE_NAME', b'XE'),
+    (b'AUTH_SC_INSTANCE_NAME', b'XE'),
+    (b'AUTH_SC_SERVICE_NAME', b'XE'),
+    (b'AUTH_SC_INSTANCE_ID', b'1'),
+    (b'AUTH_SC_INSTANCE_START_TIME', b'2026-08-09 16:48:44.000000000 +00:00'),
+    (b'AUTH_SC_DB_DOMAIN', b''),
+    (b'AUTH_SC_SVC_FLAGS', b'8'),
+    (b'AUTH_INSTANCENAME', b'XE'),
+    (b'AUTH_NLS_LXLAN\x00', b'AMERICAN'),
+    (b'AUTH_NLS_LXCTERRITORY\x00', b'AMERICA'),
+    (b'AUTH_NLS_LXCCURRENCY\x00', b'$'),
+    (b'AUTH_NLS_LXCISOCURR\x00', b'AMERICA'),
+    (b'AUTH_NLS_LXCNUMERICS\x00', b'.,'),
+    (b'AUTH_NLS_LXCDATEFM\x00', b'DD-MON-RR'),
+    (b'AUTH_NLS_LXCDATELANG\x00', b'AMERICAN'),
+    (b'AUTH_NLS_LXCSORT\x00', b'BINARY'),
+    (b'AUTH_NLS_LXCCALENDAR\x00', b'GREGORIAN'),
+    (b'AUTH_NLS_LXCUNIONCUR\x00', b'$'),
+    (b'AUTH_NLS_LXCTIMEFM\x00', b'HH.MI.SSXFF AM'),
+    (b'AUTH_NLS_LXCSTMPFM\x00', b'DD-MON-RR HH.MI.SSXFF AM'),
+    (b'AUTH_NLS_LXCTTZNFM\x00', b'HH.MI.SSXFF AM TZR'),
+    (b'AUTH_NLS_LXCSTZNFM\x00', b'DD-MON-RR HH.MI.SSXFF AM TZR'),
+)
+
+
+def _result_params(release: Release) -> tuple[tuple[bytes, bytes], ...]:
+    # The release fields lead the table, in the order the captured 11g server
+    # sends them, then the fixed remainder.
+    return (
+        (b'AUTH_VERSION_STRING', release.version_string),
+        (b'AUTH_VERSION_SQL', release.version_sql),
+        *_RESULT_PARAMS_TAIL[:1],
+        (b'AUTH_VERSION_NO', str(release.version_no).encode('ascii')),
+        *_RESULT_PARAMS_TAIL[1:],
+    )
+
+
+def _oci_auth_packet(pairs: list[tuple[bytes, bytes, int]], trailer: bytes) -> bytes:
+    """Assemble a full deadbeef-dialect O5LOGON DATA packet from its key-value
+    pairs and trailer: the RPA and its pairs, as the client reads a native login
+    reply (``encode_auth_reply_oci``), then the trailer, in a DATA packet."""
+    return encode_data_packet(encode_auth_reply_oci(pairs) + trailer, 0)
+
+
+def encode_challenge_oci(challenge: Challenge) -> bytes:
+    """Build the sqlplus / thick-OCI (deadbeef dialect) O5LOGON challenge (#265).
+
+    Returns the **full TNS_DATA packet** (header included), ready for
+    ``PacketStream.send_raw``. An 11g-shaped challenge -- a 48-byte encrypted
+    server session (96 hex) and a 10-byte salt (20 hex) -- was validated against
+    live sqlplus 11.2. From 12.1 (a challenge with a derived salt) it carries the
+    PBKDF2 salt and the two iteration counts too, as a 12c-band server sends
+    them (captured from 18c): a modern sqlplus refuses an 11g-shaped challenge
+    from a server whose ACCEPT says 12.1 or later, and hangs up (#1282).
+    """
+    sesskey = _hexval(challenge.auth_sesskey)
+    salt = _hexval(challenge.salt)
+    if challenge.derived_salt is not None:
+        return _oci_auth_packet(
+            [
+                (b'AUTH_SESSKEY', sesskey, 0),
+                (b'AUTH_VFR_DATA', salt, challenge.verifier_type),
+                (b'AUTH_PBKDF2_CSK_SALT', _hexval(challenge.derived_salt), 0),
+                (b'AUTH_PBKDF2_VGEN_COUNT', str(PBKDF2_VGEN_COUNT).encode('ascii'), 0),
+                (b'AUTH_PBKDF2_SDER_COUNT', str(PBKDF2_SDER_COUNT).encode('ascii'), 0),
+                (b'AUTH_GLOBALLY_UNIQUE_DBID\x00', AUTH_GLOBALLY_UNIQUE_DBID, 0),
+            ],
+            _CHALLENGE_TRAILER_12C,
+        )
+    if len(sesskey) != oci.OCI_SESSKEY_HEXLEN or len(salt) != oci.OCI_SALT_HEXLEN:
+        raise InterfaceError(
+            'OCI challenge needs a 48-byte server session and a 10-byte salt, '
+            f'got {len(challenge.auth_sesskey)}/{len(challenge.salt)} bytes'
+        )
+    pairs = [
+        (b'AUTH_SESSKEY', sesskey, 0),
+        (b'AUTH_VFR_DATA', salt, VFR_11G_SHA1),
+        (b'AUTH_GLOBALLY_UNIQUE_DBID\x00', AUTH_GLOBALLY_UNIQUE_DBID, 0),
+    ]
+    return _oci_auth_packet(pairs, _CHALLENGE_TRAILER)
+
+
+def encode_result_oci(
+    session_key: bytes,
+    *,
+    identity: Release,
+    nonce: bytes | None = None,
+    field_version: int = FIELD_VERSION_11_2,
+) -> bytes:
+    """Build the sqlplus / thick-OCI (deadbeef dialect) O5LOGON result (#265).
+
+    Returns the **full TNS_DATA packet** (header included), ready for
+    ``PacketStream.send_raw``. ``AUTH_SVR_RESPONSE`` (the freshly computed
+    48-byte server proof) is the one per-login value; the release fields come
+    from ``identity`` and the rest is the Mirror's fixed identity. ``nonce`` is
+    the proof's, injectable for deterministic tests. From 12.1
+    (``field_version``) the trailer takes its 12c-band length, as the
+    challenge's does (#1282).
+    """
+    # The OCI dialect's AUTH_SVR_RESPONSE is 48 bytes, not the thin 16: the
+    # real 11g listener encrypts a 16-byte nonce, the SERVER_TO_CLIENT marker
+    # and a full PKCS7 pad block (verified byte-exact against a live capture).
+    # The client finds the marker after decrypting, so the nonce is not
+    # checked.
+    try:
+        proof = server_proof_padded(session_key, nonce=nonce)
+    except ValueError as exc:
+        raise InterfaceError(str(exc)) from exc
+    pairs = [(k, v, 0) for k, v in _result_params(identity)]
+    pairs.append((b'AUTH_SVR_RESPONSE', _hexval(proof), 0))
+    trailer = (
+        _RESULT_TRAILER_12C if field_version >= FIELD_VERSION_12_1 else _RESULT_TRAILER
+    )
+    return _oci_auth_packet(pairs, trailer)
+
+
+def encode_o3logon_sesskey_oci(key: bytes) -> bytes:
+    """sqlplus 9.2's 0x76 answered: O3LOGON's ``key`` as AUTH_SESSKEY, the
+    reply's one pair, in OCI's envelope (#2770)."""
+    return encode_o9i_login_reply([(b'AUTH_SESSKEY', key)], 2)
+
+
+def encode_o3logon_result_oci(identity: Release) -> bytes:
+    """sqlplus 9.2's 0x73 answered once its password is proved: the pairs
+    11.2.0.2 sends it, the release fields from ``identity`` and the session's
+    id and serial number the Mirror's 10.2 login reports. O3LOGON has no server
+    proof, so AUTH_SVR_RESPONSE isn't among them (#2770)."""
+    tail = dict(_RESULT_PARAMS_TAIL)
+    return encode_o9i_login_reply(
+        [
+            (b'AUTH_VERSION_STRING', identity.version_string),
+            (b'AUTH_VERSION_SQL', identity.version_sql),
+            (b'AUTH_XACTION_TRAITS', tail[b'AUTH_XACTION_TRAITS']),
+            (b'AUTH_VERSION_NO', str(identity.version_no).encode('ascii')),
+            (b'AUTH_VERSION_STATUS', tail[b'AUTH_VERSION_STATUS']),
+            (b'AUTH_CAPABILITY_TABLE', b''),
+            (b'AUTH_SESSION_ID', tail[b'AUTH_SESSION_ID']),
+            (b'AUTH_SERIAL_NUM', tail[b'AUTH_SERIAL_NUM']),
+            (b'AUTH_INSTANCE_NO', tail[b'AUTH_INSTANCE_NO']),
+            (b'AUTH_FAILOVER_ID', tail[b'AUTH_FAILOVER_ID']),
+        ],
+        3,
+    )
+
+
+def o3logon_session_ids() -> tuple[int, int]:
+    """The session id and serial number a sqlplus 9.2 login reports, which its
+    0x54 calls are answered with (#2770)."""
+    tail = dict(_RESULT_PARAMS_TAIL)
+    return int(tail[b'AUTH_SESSION_ID']), int(tail[b'AUTH_SERIAL_NUM'])
 
 
 # The session's max open cursors, reported to a thin client as

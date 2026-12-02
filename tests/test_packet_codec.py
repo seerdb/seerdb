@@ -12,6 +12,7 @@ import pytest
 from seerdb.common.tns import (
     _AUTH_REPLY_FROM_OCI,
     _RESPONSE_TOKEN_FROM_THIN,
+    _oci_auth_packet,
     decode_data_flags,
     decode_packet_header,
     encode_data_flags,
@@ -26,7 +27,6 @@ from seerdb.common.tns_consts import (
     TNS_DATA_FLAGS_END_OF_RESPONSE,
     TNS_DATA_FLAGS_MORE,
 )
-from seerdb.server import auth
 from seerdb.server.framing import PacketStream, ProtocolLimitError
 
 
@@ -83,7 +83,7 @@ def test_the_mirror_refuses_a_data_packet_without_its_data_flags() -> None:
 def test_the_mirror_s_oci_login_reply_is_what_the_client_reads() -> None:
     pairs = [(b'AUTH_SESSKEY', b'AB' * 48, 1), (b'AUTH_VFR_DATA', b'CD' * 10, 0x4815)]
     trailer = bytes.fromhex('040102030405')
-    packet = auth._oci_auth_packet(pairs, trailer)
+    packet = _oci_auth_packet(pairs, trailer)
     header = decode_packet_header(packet, False)
     assert (header['size'], header['type']) == (len(packet), TNS_DATA)
     assert decode_data_flags(packet) == 0

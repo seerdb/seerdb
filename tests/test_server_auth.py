@@ -320,7 +320,8 @@ def test_encode_challenge_oci_substitutes_the_crypto_values() -> None:
     # and sends AUTH.
     import secrets
 
-    from seerdb.server.auth import encode_challenge_oci, make_challenge
+    from seerdb.common.tns import encode_challenge_oci
+    from seerdb.server.auth import make_challenge
 
     challenge = make_challenge(b'pyo123', salt=secrets.token_bytes(10))
     packet = encode_challenge_oci(challenge)
@@ -333,7 +334,8 @@ def test_encode_challenge_oci_substitutes_the_crypto_values() -> None:
 
 
 def test_encode_challenge_oci_rejects_wrong_sizes() -> None:
-    from seerdb.server.auth import encode_challenge_oci, make_challenge
+    from seerdb.common.tns import encode_challenge_oci
+    from seerdb.server.auth import make_challenge
 
     # A 16-byte salt (the thin default) doesn't fit the OCI template's 20-hex slot.
     with pytest.raises(InterfaceError):
@@ -466,15 +468,17 @@ def test_an_oci_fixed_width_read_past_the_end_raises() -> None:
             read(bytes(width - 1))
 
 
-def test_server_proof_oci_is_the_48_byte_deadbeef_form() -> None:
-    from seerdb.server.auth import server_proof_oci
+def test_the_oci_server_proof_is_the_48_byte_deadbeef_form() -> None:
+    from seerdb.common.crypto import server_proof_padded
+    from seerdb.common.tns import encode_result_oci
+    from seerdb.server.identity import IDENTITY_11_2
 
     conn = bytes(24)  # any 192-bit ConnKey
-    proof = server_proof_oci(conn, nonce=bytes(16))
+    proof = server_proof_padded(conn, nonce=bytes(16))
     assert len(proof) == 48  # nonce(16) + SERVER_TO_CLIENT(16) + PKCS7 pad(16)
     assert validate(proof, conn)  # decrypts to contain the SERVER_TO_CLIENT marker
-    with pytest.raises(InterfaceError):
-        server_proof_oci(conn, nonce=bytes(8))  # wrong nonce size
+    with pytest.raises(InterfaceError):  # wrong nonce size
+        encode_result_oci(conn, identity=IDENTITY_11_2, nonce=bytes(8))
 
 
 def test_encode_result_oci_validates_against_the_client() -> None:
@@ -483,17 +487,15 @@ def test_encode_result_oci_validates_against_the_client() -> None:
     # confirm the substituted AUTH_SVR_RESPONSE validates (#265).
     from binascii import unhexlify
 
-    from seerdb.server.auth import (
-        derive_conn_key,
-        encode_result_oci,
-        parse_auth_response_oci,
-    )
+    from seerdb.common.tns import encode_result_oci
+    from seerdb.server.auth import derive_conn_key, parse_auth_response_oci
+    from seerdb.server.identity import IDENTITY_11_2
 
     challenge = make_challenge(b'pyo123', salt=bytes(10), server_session=bytes(48))
     _user, sesskey, _password = parse_auth_response_oci(_OCI_AUTH_SEEDED)
     conn = derive_conn_key(challenge, sesskey)
 
-    packet = encode_result_oci(conn, nonce=bytes(16))
+    packet = encode_result_oci(conn, identity=IDENTITY_11_2, nonce=bytes(16))
     assert len(packet) == 1762  # fixed-size proof keeps the template length
     i = packet.find(b'AUTH_SVR_RESPONSE') + len(b'AUTH_SVR_RESPONSE') + 5
     proof = unhexlify(packet[i : i + 96])
@@ -1015,8 +1017,7 @@ def test_oci_challenge_at_12_1_offers_the_12c_verifier() -> None:
     # 18c): the PBKDF2 salt and both iteration counts, the 12c SHA-2 verifier
     # flag, and the 144-byte trailer. A modern sqlplus refuses the 11g form from a
     # 12.1+ server (#1282).
-    from seerdb.common.tns import _CHALLENGE_TRAILER_12C
-    from seerdb.server.auth import encode_challenge_oci
+    from seerdb.common.tns import _CHALLENGE_TRAILER_12C, encode_challenge_oci
 
     challenge = make_challenge(
         b'pyo123', field_version=FIELD_VERSION_12_1, verifier_type=VFR_12C_SHA2
@@ -1067,12 +1068,21 @@ def test_oci_12c_verifier_agrees_with_the_client() -> None:
 def test_oci_result_trailer_follows_the_field_version() -> None:
     # The result's trailer grows to the 12c-band 144 bytes from 12.1, as the
     # challenge's does; below that it stays the 136-byte 11.2 form (#1282).
-    from seerdb.common.tns import _RESULT_TRAILER, _RESULT_TRAILER_12C
-    from seerdb.server.auth import encode_result_oci
+    from seerdb.common.tns import (
+        _RESULT_TRAILER,
+        _RESULT_TRAILER_12C,
+        encode_result_oci,
+    )
+    from seerdb.server.identity import IDENTITY_11_2
 
     conn = bytes(32)
-    old = encode_result_oci(conn, nonce=bytes(16))
-    new = encode_result_oci(conn, nonce=bytes(16), field_version=FIELD_VERSION_12_1)
+    old = encode_result_oci(conn, identity=IDENTITY_11_2, nonce=bytes(16))
+    new = encode_result_oci(
+        conn,
+        identity=IDENTITY_11_2,
+        nonce=bytes(16),
+        field_version=FIELD_VERSION_12_1,
+    )
     assert old.endswith(_RESULT_TRAILER) and len(_RESULT_TRAILER) == 136
     assert new.endswith(_RESULT_TRAILER_12C) and len(_RESULT_TRAILER_12C) == 144
     assert new[2:-144] == old[2:-136]  # past the packet length, only the trailer

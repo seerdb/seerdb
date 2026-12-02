@@ -1953,7 +1953,7 @@ def _oci_changepassword_frame(
     (current) + AUTH_NEWPASSWORD (new), each hex(AES-cipher under conn_key)."""
     from seerdb.common import oci
     from seerdb.common.crypto import encrypt_password
-    from seerdb.server.auth import encode_kv_oci
+    from seerdb.common.tns import encode_auth_pair_oci as encode_kv_oci
 
     ind = oci.OCI_INDICATOR
     # The login AUTH's head (tns._AUTH_HEAD): TTI_FUN + AUTH subtype, a pointer,
