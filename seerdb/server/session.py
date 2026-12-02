@@ -46,11 +46,16 @@ from seerdb.common.features import (
     session_features,
 )
 from seerdb.common.oci import (
+    OCI_CMD_ALTER_SESSION,
     OCI_CMD_COMMIT,
-    OCI_CMD_PLSQL,
+    OCI_CMD_DELETE,
+    OCI_CMD_INSERT,
+    OCI_CMD_MERGE,
     OCI_CMD_ROLLBACK,
+    OCI_CMD_UPDATE,
     OCI_E2E_VALUES_OFF,
     OCI_E2E_VALUES_OFF_12C,
+    OCI_SALT_HEXLEN,
     strip_oci_e2e_piggyback,
 )
 from seerdb.common.sqltext import (
@@ -212,6 +217,7 @@ from seerdb.common.tns import (
     is_o9i_startup_call,
     is_reexecute_oci,
     is_version_call_oci,
+    kod_ref_id,
     kod_system_record,
     kod_type_record,
     kod_xmltype_record,
@@ -246,6 +252,7 @@ from seerdb.common.tns import (
     peek_exec_cursor,
     reexecute_cursor_oci,
     scroll_start_row,
+    statement_command_type,
     strip_oci_piggyback,
 )
 from seerdb.common.tns_consts import (
@@ -985,7 +992,9 @@ def handle_login(
                 verifier_type=VFR_12C_SHA2,
             )
             if field_version >= FIELD_VERSION_12_1
-            else make_challenge(secret.encode('utf-8'), salt=token_bytes(10))
+            else make_challenge(
+                secret.encode('utf-8'), salt=token_bytes(OCI_SALT_HEXLEN // 2)
+            )
         )
         stream.send_raw(encode_challenge_oci(challenge))
         auth_body = _expect(stream, TNS_DATA, 'AUTH')
@@ -1881,7 +1890,7 @@ def _answer_kod_oci(
             )
             return
     if request is not None and request.ref is not None:
-        system = kod_system_record(request.ref[5:21])
+        system = kod_system_record(kod_ref_id(request.ref))
         if system is not None:
             stream.write_packet(
                 TNS_DATA, encode_kod_reply([system], sequence=seq.next())
@@ -2092,19 +2101,16 @@ _ORA_PLSQL_COMPILE_ERROR = 6550
 # The LOB column types a pre-10g thin session's rows carry as locators, and
 # the kind of each; a CLOB of the national character set is an NCLOB.
 _PRE10G_LOB_KINDS = {TNS_TYPE_CLOB: 'clob', TNS_TYPE_BLOB: 'blob'}
-# V$SQLCOMMAND's PL/SQL EXECUTE, a block's command type.
-_SQL_TYPE_PLSQL = 47
 # The longest TTI_ALL7 call a pre-10g thin session reads, as a modern session's
 # messages are bounded (GHSA-5827-wqfh-x2v3).
 _PRE10G_CALL_LIMIT = 1 << 20
 _Ran = TypeVar('_Ran')
-# V$SQLCOMMAND's SELECT, which ddl_command_type doesn't give a WITH query.
-_SQL_TYPE_SELECT = 3
-# 11.2.0.2 counts no iteration for an ALTER SESSION, and one for the rest.
-_SQL_TYPE_ALTER_SESSION = 42
 # V$SQLCOMMAND's INSERT, UPDATE, DELETE and MERGE: a DML, whose status counts
-# the rows of binds it ran.
-_SQL_TYPES_DML = frozenset({2, 6, 7, 189})
+# the rows of binds it ran. 11.2.0.2 counts no iteration for an ALTER SESSION
+# (OCI_CMD_ALTER_SESSION), and one for the rest.
+_SQL_TYPES_DML = frozenset(
+    {OCI_CMD_INSERT, OCI_CMD_UPDATE, OCI_CMD_DELETE, OCI_CMD_MERGE}
+)
 # The rowid a status carries after a DML failed with no row applied, in it and
 # in every status after, until a DML touches a row (captured).
 _PRE10G_NO_ROWID = {'rowid_object': 0xFFFFFFFF}
@@ -2129,12 +2135,7 @@ class _Pre10gCursor:
 
     def parse(self, sql: str) -> None:
         self.sql = sql
-        if is_plsql(sql):
-            self.sql_type = _SQL_TYPE_PLSQL
-        elif is_query(sql):
-            self.sql_type = _SQL_TYPE_SELECT
-        else:
-            self.sql_type = ddl_command_type(sql) or 0
+        self.sql_type = statement_command_type(sql)
         self.close()
 
     def close(self) -> None:
@@ -2488,7 +2489,7 @@ class _Pre10gThinSession:
         except _Pre10gRefusal as refusal:
             refusal.statement = True
             raise
-        state.iterations = 0 if state.sql_type == _SQL_TYPE_ALTER_SESSION else 1
+        state.iterations = 0 if state.sql_type == OCI_CMD_ALTER_SESSION else 1
         if result.columns:
             unserved = [
                 c.data_type
@@ -2780,7 +2781,7 @@ class _O9iStartupCursors:  # protocol: oracle
                 (seq, cursor, sql) = decode_o9i_parse(body)
                 self.sql[cursor] = sql
                 ran = cursor in self.executed
-                write(encode_o9i_parsed(seq, cursor, _o9i_command_type(sql), ran))
+                write(encode_o9i_parsed(seq, cursor, statement_command_type(sql), ran))
                 return None
             if function == TTI_EXEC:
                 # sqlplus 8.1.7's run of a parsed statement, its `commit`.
@@ -2815,7 +2816,7 @@ class _O9iStartupCursors:  # protocol: oracle
             return None
         self.scn += 1
         self.executed.add(cursor)
-        write(encode_o9i_executed(seq, cursor, _o9i_command_type(sql), self.scn))
+        write(encode_o9i_executed(seq, cursor, statement_command_type(sql), self.scn))
         rows = list(result.rows)
         return (list(result.columns), rows) if rows else None
 
@@ -2838,18 +2839,7 @@ class _O9iStartupCursors:  # protocol: oracle
             write(encode_o9i_failed(seq, cursor, err.ora_code, message))
             return
         self.executed.add(cursor)
-        write(encode_o8i_exec_reply(seq, cursor, _o9i_command_type(sql)))
-
-
-def _o9i_command_type(sql: str) -> int:
-    # V$SQLCOMMAND's type of `sql`: a query's SELECT, a COMMIT's or a
-    # ROLLBACK's, else its DDL verb's.
-    verb = sql.strip().rstrip(';').strip().upper()
-    if verb in _OCI_TXN_COMMAND_TYPE:
-        return _OCI_TXN_COMMAND_TYPE[verb]
-    if is_plsql(sql):
-        return OCI_CMD_PLSQL
-    return _SQL_TYPE_SELECT if is_query(sql) else ddl_command_type(sql) or 0
+        write(encode_o8i_exec_reply(seq, cursor, statement_command_type(sql)))
 
 
 def _serve_thin_session(
