@@ -11,6 +11,7 @@ from seerdb.common.exceptions import Truncated
 from seerdb.common.tns import (
     _DECODE_FIELD_VERSION,
     _ENCODE_FIELD_VERSION,
+    bare_locator,
     encode_dictionary_lobops,
     parse_lobops_request,
     prefixed_locator,
@@ -186,6 +187,19 @@ class TestTheRequestsReadBack(unittest.TestCase):
             _DECODE_FIELD_VERSION.reset(token)
         # No locator and no amount: the read path's "the whole LOB" (#903).
         self.assertEqual((got.kind, got.locator, got.amount), ('read', b'', 0))
+
+
+class TestTheLocatorsSpellings(unittest.TestCase):
+    def test_the_bare_locator_undoes_the_prefix(self):
+        for locator in (TEMP, COLUMN, b''):
+            with self.subTest(length=len(locator)):
+                self.assertEqual(bare_locator(prefixed_locator(locator)), locator)
+
+    def test_the_bare_locator_drops_two_bytes_whatever_they_say(self):
+        # The Mirror tries both spellings of a locator it holds, so a field that
+        # carries no length gives one that matches nothing, not an error (#826).
+        self.assertEqual(bare_locator(TEMP), TEMP[2:])
+        self.assertEqual(bare_locator(b'\x01'), b'')
 
 
 if __name__ == '__main__':

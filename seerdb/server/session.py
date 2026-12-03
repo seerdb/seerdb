@@ -111,6 +111,7 @@ from seerdb.common.tns import (
     _carried,
     _carried_cell,
     _physical_rowid,
+    bare_locator,
     ddl_command_type,
     decode_auth_oci,
     decode_bfile_locator,
@@ -4936,7 +4937,7 @@ class _TempLobs:
         raw = bytes(locator)
         if raw in self._buffers:
             return raw
-        stripped = raw[2:]
+        stripped = bare_locator(raw)
         return stripped if stripped in self._buffers else None
 
     def is_blob(self, locator: bytes) -> bool:
