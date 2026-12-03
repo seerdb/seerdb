@@ -15,6 +15,8 @@ from seerdb.common.exceptions import DataError, InterfaceError
 from seerdb.common.tns import (
     _DECODE_FIELD_VERSION,
     _ENCODE_OCI_CALL_SEQ,
+    BindMeta,
+    BindType,
     ColumnMeta,
     _decode_describe_body,
     _skip_chunked_bytes,
@@ -5307,8 +5309,7 @@ def test_a_binds_charset_form_reaches_the_backend() -> None:
     req = replace(
         req,
         bind_types=[
-            (t, 2 if i == 0 else 1, m, o)
-            for i, (t, _c, m, o) in enumerate(req.bind_types)
+            bt._replace(csfrm=2 if i == 0 else 1) for i, bt in enumerate(req.bind_types)
         ],
     )
     binds = _bind_vars(req)
@@ -5368,7 +5369,7 @@ def test_an_unopened_ref_cursor_is_reported_with_id_zero() -> None:
     col = ColumnMeta(name=b'N', data_type=TNS_TYPE_NUMBER, data_length=22, max_size=22)
 
     (never_opened,) = _out_bind_entries(
-        [CursorResult(columns=[], rows=[])], [(102, 4)], cursors
+        [CursorResult(columns=[], rows=[])], [BindMeta(102, 4)], cursors
     )
     assert isinstance(never_opened, RefCursorOutBind)
     assert never_opened.cursor_id == 0
@@ -5376,7 +5377,7 @@ def test_an_unopened_ref_cursor_is_reported_with_id_zero() -> None:
 
     # An opened one still gets a real id and is parked for the client to drain.
     (opened,) = _out_bind_entries(
-        [CursorResult(columns=[col], rows=[(1,)])], [(102, 4)], cursors
+        [CursorResult(columns=[col], rows=[(1,)])], [BindMeta(102, 4)], cursors
     )
     assert isinstance(opened, RefCursorOutBind)
     assert opened.cursor_id != 0
@@ -5403,7 +5404,7 @@ def test_a_ref_cursor_out_bind_parks_the_cursors_in_its_rows() -> None:
     deep = CursorResult(columns=[leaf], rows=[('deep',)])
     cursors = _Cursors()
     (entry,) = _out_bind_entries(
-        [CursorResult(columns=[inner], rows=[(deep,)])], [(102, 4)], cursors
+        [CursorResult(columns=[inner], rows=[(deep,)])], [BindMeta(102, 4)], cursors
     )
     assert isinstance(entry, RefCursorOutBind)
     _cols, parked = cursors.take(entry.cursor_id, 10)
@@ -5890,7 +5891,10 @@ def test_parse_exec_reads_oacs_of_an_empty_sql_execute_that_carries_them() -> No
         '0000000002010000011600000000000000000101000001040000000002036901'
         '00000702c10401630702c10501640702c1060165'
     )
-    remembered = [(TNS_TYPE_NUMBER, 1, 22, b''), (TNS_TYPE_VARCHAR, 1, 10, b'')]
+    remembered = [
+        BindType(TNS_TYPE_NUMBER, 1, 22, b''),
+        BindType(TNS_TYPE_VARCHAR, 1, 10, b''),
+    ]
     token = _DECODE_FIELD_VERSION.set(24)
     try:
         # The session hands over the remembered types (it sees an empty query);
@@ -6004,7 +6008,7 @@ def test_run_returning_runs_once_per_iteration_when_no_input_row() -> None:
         bind_count=1,
         fetch=0,
         bind_rows=[],
-        bind_meta=[(TNS_TYPE_NUMBER, 22)],
+        bind_meta=[BindMeta(TNS_TYPE_NUMBER, 22)],
         return_binds=frozenset({0}),
         iterations=3,
     )

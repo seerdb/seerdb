@@ -448,6 +448,26 @@ _UDS_FLAGS_IS_JSON = 0x00000100
 _UDS_FLAGS_IS_OSON = 0x00000800
 
 
+class BindType(NamedTuple):
+    """A bind's format as its OAC declares it: what a cursor remembers so a
+    re-execute, which carries no OACs, can read its values (#80/#486)."""
+
+    tns_type: int
+    # 2 for an NCHAR / NVARCHAR bind (UTF-16BE), 1 for an ordinary char bind.
+    csfrm: int
+    max_size: int
+    # The referenced type's OID for a REF / object bind, empty otherwise (#139).
+    toid: bytes
+
+
+class BindMeta(NamedTuple):
+    """A bind's type and buffer size, which a PL/SQL block's OUT bind is
+    registered with (#483)."""
+
+    tns_type: int
+    max_size: int
+
+
 @dataclass(frozen=True)
 class ExecRequest:
     """A parsed execute: the SQL text, its options, and any bind values."""
@@ -460,17 +480,15 @@ class ExecRequest:
     # One entry per array-DML (executemany) iteration; a plain execute has a
     # single row equal to ``binds`` (empty for a statement with no binds).
     bind_rows: list = field(default_factory=list)
-    # Per-bind (tns_type, max_size) from the OACs, in bind order — the type +
-    # return-buffer size a PL/SQL block's OUT binds need (#483).
-    bind_meta: list = field(default_factory=list)
+    # Per-bind type and buffer size from the OACs, in bind order (#483).
+    bind_meta: list[BindMeta] = field(default_factory=list)
     # Per-bind capacity of a PL/SQL associative-array bind, 0 for a scalar
     # (#743). Such a bind's value is a list of elements, and its OUT value has
     # to come back as one.
     bind_arrays: list = field(default_factory=list)
-    # Per-bind (tns_type, csfrm, max_size) — the bind format the Mirror remembers
-    # for a cursor so a cached re-execute (no OACs on the wire) can decode its RXD
-    # values (#80/#486).
-    bind_types: list = field(default_factory=list)
+    # Per-bind format, which the Mirror remembers for a cursor so a cached
+    # re-execute (no OACs on the wire) can decode its RXD values (#80/#486).
+    bind_types: list[BindType] = field(default_factory=list)
     autocommit: bool = False
     # Array-DML batcherrors mode (#18): apply the good rows and collect per-row
     # failures rather than aborting the whole executemany.
@@ -5305,7 +5323,7 @@ def peek_exec_cursor(payload: bytes) -> tuple[int, bool]:
 
 def parse_exec(
     payload: bytes,
-    bind_types: list | None = None,
+    bind_types: Sequence[BindType] | None = None,
     max_string_size: int = 4000,
     cached_plsql: bool = False,
 ) -> ExecRequest:
@@ -5317,8 +5335,8 @@ def parse_exec(
 
     A cached-cursor re-execute (#80/#486) carries the bind values but **no** OAC
     descriptors — the server is expected to remember the bind format from the
-    first parse. Pass the remembered ``bind_types`` (the ``(data_type, csfrm,
-    max_size)`` list from that first parse, exposed as ``ExecRequest.bind_types``)
+    first parse. Pass the remembered ``bind_types`` (the :class:`BindType` list
+    from that first parse, exposed as ``ExecRequest.bind_types``)
     so the RXD values decode without re-reading OACs.
 
     ``max_string_size`` is the widest bind the server this Mirror presents as
@@ -5413,7 +5431,7 @@ def parse_exec(
 
     binds: list = []
     bind_rows: list = []
-    bind_meta: list = []
+    bind_meta: list[BindMeta] = []
     if bind_count > 0:
         # After the al8 array (already consumed above): one OAC (type descriptor)
         # per bind column, then one RXD row of values per array-DML iteration
@@ -5435,6 +5453,7 @@ def parse_exec(
         # value for every one of them, including the OUT positions.
         capacities: list[int] = []
         omits_oacs = not after or after[0] == TTI_RXD
+        types: list[BindType]
         if bind_types is not None and omits_oacs:
             types = list(bind_types)
             capacities = [0] * len(types)
@@ -5462,7 +5481,7 @@ def parse_exec(
                 # PL/SQL OUT bind needs (#483/#484). toid is the referenced type's
                 # OID for a REF / object bind (empty otherwise, #139). All ride
                 # alongside the type.
-                types.append((data_type, csfrm, maxlen, toid))
+                types.append(BindType(data_type, csfrm, maxlen, toid))
         # Each row is a TTI_RXD token followed by one value per bind column,
         # EXCEPT the binds a `RETURNING ... INTO` clause fills from the affected
         # rows -- the client writes no value for those, in any iteration
@@ -5510,9 +5529,9 @@ def parse_exec(
             # ("unhandled message type 7", #1097). A batch whose rows are ALL
             # empty carries no RXD at all and is not this case.
             raise Truncated(f'array DML: {len(bind_rows)} of {iterations} bind rows')
-        # Per-bind (tns_type, max_size) — what a PL/SQL block's OUT binds need to
-        # be registered on the backend with a correctly-sized buffer (#483).
-        bind_meta = [(data_type, maxlen) for data_type, _csfrm, maxlen, _toid in types]
+        # What a PL/SQL block's OUT binds need to be registered on the backend
+        # with a correctly-sized buffer (#483).
+        bind_meta = [BindMeta(t.tns_type, t.max_size) for t in types]
         bind_type_list = list(types)
     else:
         bind_type_list = []
@@ -6782,7 +6801,7 @@ def parse_fetch(payload: bytes) -> FetchRequest:
 
 def parse_reexecute(
     payload: bytes,
-    bind_types: list | None = None,
+    bind_types: Sequence[BindType] | None = None,
     max_string_size: int = 4000,
     bind_directions: Sequence[int] = (),
     cached_plsql: bool = False,
@@ -6806,7 +6825,7 @@ def parse_reexecute(
 
     The rows carry **no OACs**: the values are typed by the OACs of the
     execute that opened the cursor, which the server is expected to remember.
-    Pass them as ``bind_types`` (the ``(data_type, csfrm, max_size, toid)`` list
+    Pass them as ``bind_types`` (the :class:`BindType` list
     :func:`parse_exec` exposes as ``ExecRequest.bind_types``) and the rows
     decode into ``bind_rows``; without them the rows are left unread. A bind
     declared wider than ``max_string_size`` is LONG-class and rides after the
@@ -13717,8 +13736,8 @@ def parse_exec_oci(payload: bytes) -> ExecRequest:
     sql = raw_sql.rstrip(b'\x00').decode('utf-8')
     bind_count = head['bind_count']
     bind_rows: list = []
-    bind_meta: list[tuple[int, int]] = []
-    bind_types: list[tuple[int, int, int, bytes]] = []
+    bind_meta: list[BindMeta] = []
+    bind_types: list[BindType] = []
     (iterations, offset) = _oci_8i_array(payload[sql_end:], head['al8i4_length'], sql)
     if bind_count:
         # After a long statement too: sqlplus's SHOW ERRORS query is one (#2028).
@@ -13730,10 +13749,12 @@ def parse_exec_oci(payload: bytes) -> ExecRequest:
             head['al8i4_length'],
             rows=max(iterations - offset, 1),
         )
-        bind_meta = [(t, size) for (t, size, _toid, _csfrm) in described]
+        bind_meta = [BindMeta(t, size) for (t, size, _toid, _csfrm) in described]
         # An object / collection bind's type id rides here, as on the thin path,
         # so the backend can register a variable of its type (#1411).
-        bind_types = [(t, csfrm, size, toid) for (t, size, toid, csfrm) in described]
+        bind_types = [
+            BindType(t, csfrm, size, toid) for (t, size, toid, csfrm) in described
+        ]
     if bind_count and not bind_meta:
         # Binds the section could not be read for -- a type this path does not
         # parse, such as a collection. Run without them, the statement did
