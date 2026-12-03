@@ -488,9 +488,15 @@ def _expect_login_message(stream: PacketStream, what: str) -> bytes:
     """
     for _ in range(_LOGIN_MAX_CONTINUATIONS):
         body = _expect(stream, TNS_DATA, what)
-        if body[:1] == bytes([TTI_FUN]):
+        if decode_call_head(body).message_type == TTI_FUN:
             return body
     raise InterfaceError(f'no {what} arrived after the data-type negotiation')
+
+
+def _call_sequence(body: bytes) -> int:
+    # The sequence of the call a login refusal answers, which sqlplus checks
+    # the refusal against; 0 for a message too short to carry one.
+    return decode_call_head(body).sequence or 0
 
 
 def _expect(stream: PacketStream, want: int, what: str) -> bytes:
@@ -972,7 +978,7 @@ def handle_login(
             ora_code=ORA_ACCOUNT_LOCKED,
             message=f'ORA-{ORA_ACCOUNT_LOCKED:05d}: The account is locked.',
             sqlplus=sqlplus,
-            call_sequence=osesskey[2] if sqlplus else 0,
+            call_sequence=_call_sequence(osesskey) if sqlplus else 0,
         )
     secret = backend.authenticate(user)
     # A name that is no account's is challenged as an account's would be, with
@@ -1051,7 +1057,7 @@ def handle_login(
             stream,
             f'wrong password or no such user: {user!r}',
             sqlplus=sqlplus,
-            call_sequence=auth_body[2] if sqlplus else 0,
+            call_sequence=_call_sequence(auth_body) if sqlplus else 0,
         )
     lockout.succeeded(user)
     # The proof checked out, so a new password carried alongside it is a genuine
@@ -1290,7 +1296,7 @@ def _open_backend_session(
     if open_session is None:
         return
     # A sqlplus refusal names the call it refuses: the AUTH, `03 73 <seq>`.
-    refused_call = auth_body[2] if sqlplus and len(auth_body) > 2 else 0
+    refused_call = _call_sequence(auth_body) if sqlplus else 0
     try:
         open_session(connect_attrs)
     except BackendError as err:
@@ -2224,9 +2230,8 @@ class _Pre10gThinSession:
             if packet_type != TNS_DATA:
                 # A marker the client sends unasked has nothing to answer.
                 continue
-            function = (
-                body[1] if body[:1] == bytes([TTI_FUN]) and len(body) > 1 else None
-            )
+            head = decode_call_head(body)
+            function = head.function if head.message_type == TTI_FUN else None
             if function == TTI_LOGOFF:
                 self.stream.write_packet(TNS_DATA, FV2_CALL_END)
                 return user
@@ -2771,7 +2776,8 @@ class _O9iStartupCursors:  # protocol: oracle
     ) -> tuple[list[ColumnMeta], list[tuple]] | None:
         # The call answered; a query's columns and rows, for its fetch.
         write = functools.partial(stream.write_packet, TNS_DATA)
-        function = body[1]
+        head = decode_call_head(body)
+        function = head.function
         try:
             if function == TTI_TXEN:
                 write(encode_o9i_txen_reply())
@@ -2812,7 +2818,7 @@ class _O9iStartupCursors:  # protocol: oracle
                 (seq, cursor) = decode_o9i_all7_cursor(body)
         except (Truncated, ValueError, IndexError) as exc:
             _refuse_unhandled_oci(
-                stream, f'OCI call {body[:2].hex()}: {exc}', _OciSequence()
+                stream, f'OCI call {head.hex()}: {exc}', _OciSequence()
             )
             return None
         sql = self.sql.get(cursor, '')
