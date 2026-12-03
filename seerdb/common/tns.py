@@ -5253,6 +5253,11 @@ class CallHead(NamedTuple):
     function: int | None
     sequence: int | None
 
+    def hex(self) -> str:
+        """The message type and the function in hex, as many as the message
+        has, which is how a refusal names a call it cannot serve."""
+        return bytes(b for b in self[:2] if b is not None).hex()
+
 
 # The head every call opens with, as the call schemas spell it out (_FETCH,
 # _EXEC_BY_CURSOR, _ALL8_HEAD, ...): TTI_FUN, the function and the sequence,
