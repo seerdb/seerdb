@@ -24,7 +24,7 @@ from test_server_handshake import _SPLIT_CONNECT, _SPLIT_CONNECT_DATA
 
 import seerdb
 from seerdb.common.exceptions import InterfaceError, Truncated
-from seerdb.common.tns import ColumnMeta
+from seerdb.common.tns import BindMeta, BindType, ColumnMeta
 from seerdb.common.tns_consts import (
     FIELD_VERSION_12_2,
     FIELD_VERSION_21_1,
@@ -821,10 +821,10 @@ def test_mark_value_binds_leaves_nulls_and_other_types_alone() -> None:
         binds=row,
         bind_rows=[row],
         bind_meta=[
-            (TNS_TYPE_TIMESTAMPLTZ, 11),
-            (TNS_TYPE_TIMESTAMP, 11),
-            (TNS_TYPE_TIMESTAMPLTZ, 11),
-            (TNS_TYPE_TIMESTAMPLTZ, 11),
+            BindMeta(TNS_TYPE_TIMESTAMPLTZ, 11),
+            BindMeta(TNS_TYPE_TIMESTAMP, 11),
+            BindMeta(TNS_TYPE_TIMESTAMPLTZ, 11),
+            BindMeta(TNS_TYPE_TIMESTAMPLTZ, 11),
         ],
     )
     marked = _mark_value_binds(request)
@@ -835,7 +835,7 @@ def test_mark_value_binds_leaves_nulls_and_other_types_alone() -> None:
         BindVar,
     ]
     assert marked.bind_rows == [marked.binds]
-    no_ltz = replace(request, bind_meta=[(TNS_TYPE_TIMESTAMP, 11)] * 4)
+    no_ltz = replace(request, bind_meta=[BindMeta(TNS_TYPE_TIMESTAMP, 11)] * 4)
     assert _mark_value_binds(no_ltz) is no_ltz
     # A float is marked at a BINARY_FLOAT / BINARY_DOUBLE position alone (#2562):
     # at a NUMBER one it stays a float, and a value the decoder gave as
@@ -846,10 +846,10 @@ def test_mark_value_binds_leaves_nulls_and_other_types_alone() -> None:
         binds=floats,
         bind_rows=[floats],
         bind_meta=[
-            (TNS_TYPE_BFLOAT, 4),
-            (TNS_TYPE_BDOUBLE, 8),
-            (TNS_TYPE_NUMBER, 22),
-            (TNS_TYPE_BFLOAT, 4),
+            BindMeta(TNS_TYPE_BFLOAT, 4),
+            BindMeta(TNS_TYPE_BDOUBLE, 8),
+            BindMeta(TNS_TYPE_NUMBER, 22),
+            BindMeta(TNS_TYPE_BFLOAT, 4),
         ],
     )
     marked = _mark_value_binds(request)
@@ -880,7 +880,11 @@ def test_a_date_bind_reaches_the_backend_marked_as_one() -> None:
         0,
         binds=row,
         bind_rows=[row],
-        bind_meta=[(TNS_TYPE_DATE, 7), (TNS_TYPE_TIMESTAMP, 11), (TNS_TYPE_DATE, 7)],
+        bind_meta=[
+            BindMeta(TNS_TYPE_DATE, 7),
+            BindMeta(TNS_TYPE_TIMESTAMP, 11),
+            BindMeta(TNS_TYPE_DATE, 7),
+        ],
     )
     marked = _mark_value_binds(request)
     assert [type(v) for v in marked.binds] == [
@@ -1796,7 +1800,7 @@ def test_bind_vars_wraps_block_binds_with_type_and_size() -> None:
         bind_count=2,
         fetch=0,
         binds=[7, None],
-        bind_meta=[(TNS_TYPE_NUMBER, 22), (TNS_TYPE_VARCHAR, 32767)],
+        bind_meta=[BindMeta(TNS_TYPE_NUMBER, 22), BindMeta(TNS_TYPE_VARCHAR, 32767)],
     )
     wrapped = _bind_vars(block)
     assert all(isinstance(b, BindVar) for b in wrapped)
@@ -1815,7 +1819,7 @@ def test_bind_vars_wraps_block_binds_with_type_and_size() -> None:
         bind_count=1,
         fetch=0,
         binds=[7],
-        bind_meta=[(TNS_TYPE_NUMBER, 22)],
+        bind_meta=[BindMeta(TNS_TYPE_NUMBER, 22)],
     )
     assert _bind_vars(dml) == [7]
 
@@ -1827,7 +1831,7 @@ def test_bind_vars_wraps_block_binds_with_type_and_size() -> None:
         bind_count=1,
         fetch=0,
         binds=[None],
-        bind_meta=[(TNS_TYPE_REFCURSOR, 1)],
+        bind_meta=[BindMeta(TNS_TYPE_REFCURSOR, 1)],
     )
     wrapped_rc = _bind_vars(refc)
     assert len(wrapped_rc) == 1
@@ -1846,7 +1850,7 @@ def test_bind_vars_carries_an_array_binds_capacity() -> None:
         bind_count=2,
         fetch=0,
         binds=[[1, 2], []],
-        bind_meta=[(TNS_TYPE_NUMBER, 22), (TNS_TYPE_NUMBER, 22)],
+        bind_meta=[BindMeta(TNS_TYPE_NUMBER, 22), BindMeta(TNS_TYPE_NUMBER, 22)],
         bind_arrays=[10, 4],
     )
     wrapped = _bind_vars(block)
@@ -1867,7 +1871,7 @@ def test_bind_vars_wraps_only_a_null_of_an_ordinary_statement() -> None:
         bind_count=2,
         fetch=0,
         binds=[None, 'x'],
-        bind_meta=[(TNS_TYPE_NUMBER, 22), (TNS_TYPE_VARCHAR, 32)],
+        bind_meta=[BindMeta(TNS_TYPE_NUMBER, 22), BindMeta(TNS_TYPE_VARCHAR, 32)],
     )
     wrapped = _bind_vars(select)
     assert wrapped[1] == 'x'
@@ -1880,7 +1884,7 @@ def test_bind_vars_wraps_only_a_null_of_an_ordinary_statement() -> None:
         bind_count=2,
         fetch=0,
         binds=[None, 'x'],
-        bind_meta=[(TNS_TYPE_NUMBER, 22)],
+        bind_meta=[BindMeta(TNS_TYPE_NUMBER, 22)],
     )
     assert _bind_vars(mismatched) == [None, 'x']
 
@@ -1906,10 +1910,10 @@ def test_bind_vars_marks_a_character_value_with_its_declared_size() -> None:
         fetch=0,
         binds=['abc', 'd', clob, 5],
         bind_meta=[
-            (TNS_TYPE_VARCHAR, 1012),
-            (TNS_TYPE_CHAR, 4),
-            (TNS_TYPE_VARCHAR, 4),
-            (TNS_TYPE_NUMBER, 22),
+            BindMeta(TNS_TYPE_VARCHAR, 1012),
+            BindMeta(TNS_TYPE_CHAR, 4),
+            BindMeta(TNS_TYPE_VARCHAR, 4),
+            BindMeta(TNS_TYPE_NUMBER, 22),
         ],
     )
     wrapped = _bind_vars(select)
@@ -4809,8 +4813,8 @@ def test_parse_reexecute_decodes_fresh_bind_rows_by_the_cached_types() -> None:
     from seerdb.common.tns import _DECODE_FIELD_VERSION, parse_reexecute
     from seerdb.common.tns_consts import TNS_TYPE_NUMBER, TNS_TYPE_VARCHAR
 
-    number = (TNS_TYPE_NUMBER, 1, 22, b'')
-    text = (TNS_TYPE_VARCHAR, 1, 20, b'')
+    number = BindType(TNS_TYPE_NUMBER, 1, 22, b'')
+    text = BindType(TNS_TYPE_VARCHAR, 1, 20, b'')
     insert = bytes.fromhex('03 04 08 00 01 03 01 01 00 00 07 02 c1 03 04 72 6f 77 32')
     update = bytes.fromhex('03 04 0b 00 01 05 01 01 00 00 07 01 79 02 c1 06')
     select = bytes.fromhex('03 04 0d 00 01 04 01 01 00 00 07 02 c1 04')
@@ -5382,9 +5386,9 @@ def test_parse_reexecute_of_a_block_skips_out_binds_and_keeps_wide_ones_in_place
 
     raw = bytes.fromhex('030407000103010100000702686902c106')
     types = [
-        (TNS_TYPE_VARCHAR, 1, 16000, b''),
-        (TNS_TYPE_NUMBER, 0, 22, b''),
-        (TNS_TYPE_BOOLEAN, 0, 4, b''),
+        BindType(TNS_TYPE_VARCHAR, 1, 16000, b''),
+        BindType(TNS_TYPE_NUMBER, 0, 22, b''),
+        BindType(TNS_TYPE_BOOLEAN, 0, 4, b''),
     ]
     directions = (
         TNS_BIND_DIR_INPUT,
@@ -5425,9 +5429,9 @@ def test_parse_reexecute_of_a_block_reads_every_iteration() -> None:
         '0702c12c0754657374203433'  # RXD 43, 'Test 43'
     )
     types = [
-        (TNS_TYPE_NUMBER, 0, 22, b''),
-        (TNS_TYPE_VARCHAR, 1, 100, b''),
-        (TNS_TYPE_NUMBER, 0, 22, b''),
+        BindType(TNS_TYPE_NUMBER, 0, 22, b''),
+        BindType(TNS_TYPE_VARCHAR, 1, 100, b''),
+        BindType(TNS_TYPE_NUMBER, 0, 22, b''),
     ]
     directions = (TNS_BIND_DIR_INPUT, TNS_BIND_DIR_INPUT, TNS_BIND_DIR_OUTPUT)
     token = _DECODE_FIELD_VERSION.set(24)

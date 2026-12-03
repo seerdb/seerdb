@@ -95,6 +95,8 @@ from seerdb.common.tns import (
     ArrayOutBind,
     AuthWalk,
     BfileRef,
+    BindMeta,
+    BindType,
     ColumnMeta,
     ExecRequest,
     FetchRequest,
@@ -5378,9 +5380,9 @@ def _mark_value_binds(request: ExecRequest) -> ExecRequest:
     # was declared. A NULL stays None: an ordinary NULL arrives as a BindVar
     # with its type already.
     marks = {
-        i: _MARKED_BINDS[meta[0]]
+        i: _MARKED_BINDS[meta.tns_type]
         for i, meta in enumerate(request.bind_meta)
-        if meta and meta[0] in _MARKED_BINDS
+        if meta.tns_type in _MARKED_BINDS
     }
     if not marks:
         return request
@@ -5500,27 +5502,27 @@ def _run_returning(
     source_rows = request.bind_rows or [
         [None] * request.bind_count for _ in range(request.iterations)
     ]
-    # The per-bind type OID rides on bind_types as the 4th field, the same place
-    # _bind_vars takes it from (#888). A RETURNING receiver for an object or
+    # The per-bind type OID rides on bind_types, the same place _bind_vars takes
+    # it from (#888). A RETURNING receiver for an object or
     # collection column needs it: without one the backend can only build an
     # untyped Var, and the server rejects the statement with ORA-00932 "expression
     # is of data type <SCHEMA>.<TYPE>, which is incompatible with expected data
     # type CHAR". The client does send it -- measured -- it was simply dropped
     # here (#826).
-    toids = [(bt[3] if len(bt) > 3 else b'') for bt in (request.bind_types or [])]
-    forms = [(bt[1] if len(bt) > 1 else _CSFRM_DB) for bt in (request.bind_types or [])]
+    toids = [bt.toid for bt in request.bind_types]
+    forms = [bt.csfrm for bt in request.bind_types]
     rows = [
         [
             BindVar(
                 value=None,
-                tns_type=meta[i][0],
-                max_size=meta[i][1],
+                tns_type=meta[i].tns_type,
+                max_size=meta[i].max_size,
                 csfrm=forms[i] if i < len(forms) else _CSFRM_DB,
                 toid=toids[i] if i < len(toids) else b'',
             )
             if i in request.return_binds
             else _resolve_refcursor_in_value(
-                backend, cursors, meta[i][0] if i < len(meta) else 0, value
+                backend, cursors, meta[i].tns_type if i < len(meta) else 0, value
             )
             for i, value in enumerate(row)
         ]
@@ -5631,15 +5633,13 @@ def _bind_vars(request: ExecRequest) -> list:
             if direction == 'OUT' and not arrays[at]:
                 values[at] = None
     # The per-bind type OID (an object / REF bind carries it in the OAC) rides on
-    # bind_types as the 4th field; thread it so an object OUT / typed-NULL bind
-    # keeps its type identity even when its value is None (#888).
-    toids = [(bt[3] if len(bt) > 3 else b'') for bt in (request.bind_types or [])] or [
-        b''
-    ] * len(request.binds)
-    # The charset form rides on bind_types as the 2nd field. A national bind is
-    # the ordinary type plus csfrm 2, so a backend given tns_type alone binds
-    # NVARCHAR2 as VARCHAR2 and a PL/SQL table of the former rejects it (#990).
-    forms = [(bt[1] if len(bt) > 1 else _CSFRM_DB) for bt in (request.bind_types or [])]
+    # bind_types; thread it so an object OUT / typed-NULL bind keeps its type
+    # identity even when its value is None (#888).
+    toids = [bt.toid for bt in request.bind_types] or [b''] * len(request.binds)
+    # The charset form rides on bind_types too. A national bind is the ordinary
+    # type plus csfrm 2, so a backend given tns_type alone binds NVARCHAR2 as
+    # VARCHAR2 and a PL/SQL table of the former rejects it (#990).
+    forms = [bt.csfrm for bt in request.bind_types]
     forms = forms or [_CSFRM_DB] * len(request.binds)
     return [
         BindVar(
@@ -5692,10 +5692,10 @@ def _park_nested_cursors(
 
 def _out_bind_entries(
     out_binds: list,
-    bind_meta: list,
+    bind_meta: Sequence[BindMeta],
     cursors: _Cursors,
     bind_arrays: Sequence = (),
-    bind_types: Sequence = (),
+    bind_types: Sequence[BindType] = (),
 ) -> list[ScalarOutBind | ArrayOutBind | RefCursorOutBind]:
     # Turn the backend's OUT bind values into IOV reply entries (#483). A scalar
     # rides with its declared type; an associative array as its element list
@@ -5706,7 +5706,7 @@ def _out_bind_entries(
     # The charset form per bind, from the OACs the client sent. A national
     # (NCHAR / NVARCHAR2) bind's text goes back as UTF-16BE, as it does in a row
     # -- sent as UTF-8 the client reads two bytes per character (#826).
-    forms = [entry[1] for entry in bind_types] or [_CSFRM_DB] * len(bind_meta)
+    forms = [bt.csfrm for bt in bind_types] or [_CSFRM_DB] * len(bind_meta)
     for value, (tns_type, _size), capacity, csfrm in zip(
         out_binds, bind_meta, arrays, forms
     ):
@@ -5909,13 +5909,17 @@ def _answer_query(
                 encode_returning_response(
                     result.rowcount,
                     result.returned_rows,
-                    [request.bind_meta[i][0] for i in sorted(request.return_binds)],
+                    [
+                        request.bind_meta[i].tns_type
+                        for i in sorted(request.return_binds)
+                    ],
                     # What the client declared for each receiving variable. A
                     # value longer than its buffer is cut to it and its real
                     # length written after it, which is the only way a client
                     # learns its variable was too small (#1023).
                     max_sizes=[
-                        request.bind_meta[i][1] for i in sorted(request.return_binds)
+                        request.bind_meta[i].max_size
+                        for i in sorted(request.return_binds)
                     ],
                 ),
             )
@@ -6523,7 +6527,7 @@ def _answer_reexecute_binds(
             fetch=0,
             binds=rows[0] if rows else [],
             bind_rows=rows,
-            bind_meta=[(data_type, maxlen) for data_type, _c, maxlen, _o in types],
+            bind_meta=[BindMeta(t.tns_type, t.max_size) for t in types],
             bind_types=list(types),
             autocommit=request.autocommit,
             iterations=max(request.fetch, 1),
