@@ -862,7 +862,7 @@ def handle_login(
     # three-message handshake (the server rejects it with ORA-03146), so after the
     # bare PRO it sends one FAST_AUTH packet bundling DTY + OSESSKEY. The DTY and
     # OSESSKEY replies then ride back together (below), not as separate rounds.
-    fast_auth = after_pro[:1] == bytes([TNS_MSG_TYPE_FAST_AUTH])
+    fast_auth = decode_call_head(after_pro).message_type == TNS_MSG_TYPE_FAST_AUTH
     if fast_auth:
         offset = find_fast_auth_osesskey(after_pro, field_version)
         if offset < 0:
@@ -1768,11 +1768,12 @@ def _unreachable_call(body: bytes) -> str:
     ``TNS_FUNC_SET_SCHEMA`` and a missing handler, where a generic "bad message"
     would send a reader looking at the framing instead.
     """
-    if len(body) >= 2 and body[0] == TTI_MSG_TYPE_PIGGYBACK:
-        return f'piggyback {body[1]}'
-    if not body:
+    head = decode_call_head(body)
+    if head.message_type == TTI_MSG_TYPE_PIGGYBACK and head.function is not None:
+        return f'piggyback {head.function}'
+    if head.message_type is None:
         return 'an empty message'
-    return f'message type {body[0]}'
+    return f'message type {head.message_type}'
 
 
 def _backend_fault_error(exc: Exception) -> bytes:
@@ -1840,9 +1841,10 @@ _ORA_BFILE_MISSING_TEXT = (
 
 
 # The OCI end-to-end tracing piggyback (func 135) modern sqlplus sends after
-# login. Its own message prefix, unlike the OCCA / TTI_80SES wrappers that
-# strip_oci_piggyback already unwraps (#825).
-_OCI_PIGGYBACK_E2E = bytes([TTI_MSG_TYPE_PIGGYBACK, TNS_FUNC_SET_END_TO_END_ATTR])
+# login, by its head's message type and function. Its own message prefix,
+# unlike the OCCA / TTI_80SES wrappers that strip_oci_piggyback already unwraps
+# (#825).
+_OCI_PIGGYBACK_E2E = (TTI_MSG_TYPE_PIGGYBACK, TNS_FUNC_SET_END_TO_END_ATTR)
 
 
 def _answer_kod_oci(
@@ -1910,7 +1912,7 @@ def _answer_kod_oci(
                 TNS_DATA, encode_kod_reply([system], sequence=seq.next())
             )
             return
-    _refuse_unhandled_oci(stream, f'OCI call {body[:2].hex()}', seq)
+    _refuse_unhandled_oci(stream, f'OCI call {decode_call_head(body).hex()}', seq)
 
 
 def _refuse_unhandled_oci(stream: PacketStream, what: str, seq: _OciSequence) -> None:
@@ -2465,7 +2467,7 @@ class _Pre10gThinSession:
             if received is None or received[0] != TNS_DATA:
                 raise InterfaceError('the client ended a block part-way')
             body += received[1]
-            if body[:1] != bytes([TTI_RXD]):
+            if decode_call_head(body).message_type != TTI_RXD:
                 raise _pre10g_refusal('a block without its values')
             try:
                 return decode_o7_bind_rows(body, binds, 1)[0]
@@ -3270,7 +3272,8 @@ def _serve_oci_session(
         # Every statement past the first arrives wrapped in an OCCA close-cursors
         # piggyback; unwrap it to reach the execute.
         body = strip_oci_piggyback(body)
-        if body[:2] == _OCI_PIGGYBACK_E2E:
+        head = decode_call_head(body)
+        if (head.message_type, head.function) == _OCI_PIGGYBACK_E2E:
             # Modern sqlplus sends its end-to-end tracing attributes as a
             # piggyback right after login, and it is a PREFIX: a real call
             # follows in the same message. The thin loop walks its piggybacks;
@@ -4293,7 +4296,9 @@ def _skip_piggybacks(
     # so the caller ignores the message rather than mis-parsing it. An error the
     # backend raises applying an application context (#1778) goes in `refused`,
     # for the caller to fail the call with.
-    while len(body) >= 3 and body[0] == TTI_MSG_TYPE_PIGGYBACK:
+    while (
+        len(body) >= 3 and decode_call_head(body).message_type == TTI_MSG_TYPE_PIGGYBACK
+    ):
         # Each one's bytes are read in common (decode_client_piggyback), by the
         # session's field version; what is done with them is here.
         piggyback = decode_client_piggyback(body)
