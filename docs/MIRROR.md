@@ -692,11 +692,12 @@ builds PostgreSQL 19 with all three, as CI uses it.
 
 The Mirror runs on PostgreSQL 16 and later. It uses what the newest PostgreSQL
 and extensions offer, rather than keeping to what every supported version has.
-CI tests the newest version (#2652). What an older one lacks is listed here and
-not worked around. A non-blocking CI leg on the oldest supported setup reports
-what it lacks (#2668). That setup is PostgreSQL 16.14 with orafce 4.17.1,
-pgvector 0.8.0 and plpgsql_check 2.10.11. Another non-blocking leg runs
-PostgreSQL 19 with the newest extensions, before CI's image moves to it.
+CI tests the newest version, PostgreSQL 19 (#2652). What an older one lacks is
+listed here and not worked around. A non-blocking CI leg on the oldest supported
+setup reports what it lacks (#2668). That setup is PostgreSQL 16.14 with orafce
+4.17.1, pgvector 0.8.0 and plpgsql_check 2.10.11. Another non-blocking leg runs
+PostgreSQL 18.7 with the newest extensions, so what works on the previous major
+stays known.
 
 | feature | needs | before that |
 |---|---|---|
