@@ -1488,11 +1488,10 @@ class AsyncOracleConnect(_ConnectionLogic):
             (_, SessKey, Salt, DerivedSalt, VgenCount, SderCount, VerifierType) = Result
             self.conn_state = CONN_STATE_AUTH_NEGOTIATE
             Auth = {
-                'sess': bytes.fromhex(SessKey.decode('utf-8')) if SessKey else None,
-                'salt': bytes.fromhex(Salt.decode('utf-8')) if Salt else None,
-                'derived_salt': bytes.fromhex(DerivedSalt.decode('utf-8'))
-                if DerivedSalt
-                else None,
+                # The codec reads the challenge's hex text as the bytes.
+                'sess': SessKey,
+                'salt': Salt,
+                'derived_salt': DerivedSalt,
                 # Server PBKDF2 iteration counts (256-bit scheme), so the key
                 # derivation matches a server with non-default counts (#309).
                 'vgen_count': VgenCount,
@@ -1525,7 +1524,7 @@ class AsyncOracleConnect(_ConnectionLogic):
                 self.conn_state = CONN_STATE_AUTHENTICATED
                 return 0
             assert self.conn_key is not None
-            if validate(bytes.fromhex(Resp.decode('utf-8')), self.conn_key):
+            if validate(Resp, self.conn_key):
                 self.server_version = Ver
                 self.session_id = SessId
                 self.serial_num = SerialNum

@@ -68,8 +68,8 @@ def _auth_from(challenge_payload):
         challenge_payload
     )
     return {
-        'sess': bytes.fromhex(SessKey.decode()),
-        'salt': bytes.fromhex(Salt.decode()),
+        'sess': SessKey,
+        'salt': Salt,
         'derived_salt': DerivedSalt,
         'vgen_count': Vgen,
         'sder_count': Sder,
@@ -106,8 +106,8 @@ class Native11ReplyTest(unittest.TestCase):
         Result = decode_token_rpa_oci(_capture('oci11_login_challenge.hexdump'))
         (Kind, SessKey, Salt, DerivedSalt, Vgen, Sder, Vfr) = Result
         self.assertEqual(Kind, TTI_SESS)
-        self.assertEqual(len(SessKey), 96)  # a 48-byte session, in hex
-        self.assertEqual(Salt, b'7E84FAFF31AD21221995')  # 11g's 10-byte salt
+        self.assertEqual(len(SessKey), 48)  # the 48-byte session key
+        self.assertEqual(Salt, bytes.fromhex('7E84FAFF31AD21221995'))  # 11g's salt
         self.assertEqual((DerivedSalt, Vgen, Sder), (None, None, None))
         self.assertEqual(Vfr, VFR_11G_SHA1)
 
@@ -115,7 +115,7 @@ class Native11ReplyTest(unittest.TestCase):
         Result = decode_token_rpa_oci(_capture('oci11_login_result.hexdump'))
         (Kind, Resp, Ver, SessId, Serial, Unique, Identity) = Result
         self.assertEqual(Kind, TTI_AUTH)
-        self.assertEqual(len(Resp), 96)  # the 48-byte OCI proof, in hex
+        self.assertEqual(len(Resp), 48)  # the 48-byte OCI proof
         self.assertEqual(Ver, 186647040)  # 11.2.0.2.0
         self.assertEqual((SessId, Serial, Unique), (67, 3775, 'XE'))
         self.assertEqual(Identity['instance_name'], 'XE')
@@ -139,7 +139,7 @@ class Native11AuthTest(unittest.TestCase):
         Result = decode_token_rpa_oci(
             encode_result_oci(ServerKey, identity=IDENTITY_11_2)[10:]
         )
-        self.assertTrue(validate(bytes.fromhex(Result[1].decode()), ConnKey))
+        self.assertTrue(validate(Result[1], ConnKey))
 
     def test_a_wrong_password_fails_the_mirrors_check(self):
         Challenge = make_challenge(b'pyo123', salt=token_bytes(10))

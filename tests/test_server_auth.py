@@ -109,8 +109,8 @@ def test_encode_challenge_decodes_as_a_sess_challenge() -> None:
     payload = encode_challenge(challenge)
     kind, sesskey, salt, derived, _vgen, _sder, _vfr = decode_token_rpa(payload[1:], ())
     assert kind == TTI_SESS
-    assert unhexlify(sesskey) == challenge.auth_sesskey
-    assert unhexlify(salt) == challenge.salt
+    assert sesskey == challenge.auth_sesskey
+    assert salt == challenge.salt
 
 
 def test_encode_result_decodes_as_an_auth_result() -> None:
@@ -485,7 +485,6 @@ def test_encode_result_oci_validates_against_the_client() -> None:
     # The result the Mirror sends after verifying the OCI AUTH: reconstruct the
     # ConnKey from the seeded challenge + the live AUTH, encode the result, and
     # confirm the substituted AUTH_SVR_RESPONSE validates (#265).
-    from binascii import unhexlify
 
     from seerdb.common.tns import encode_result_oci
     from seerdb.server.auth import derive_conn_key, parse_auth_response_oci
@@ -550,7 +549,7 @@ def test_full_auth_roundtrip_through_seerdb_client_encoders() -> None:
 
     # The result the server sends back, validated by the client's own check.
     _, resp, _, _, _, _, _ = decode_token_rpa(encode_result(server_conn)[1:], ())
-    assert validate(unhexlify(resp), client_conn)
+    assert validate(resp, client_conn)
 
 
 def test_parse_changepassword_and_decrypt_roundtrip() -> None:

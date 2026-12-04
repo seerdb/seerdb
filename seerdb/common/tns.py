@@ -8601,6 +8601,16 @@ def _auth_int(Value: bytes | None) -> int | None:
         return None
 
 
+def _auth_bytes(Value: bytes | None) -> bytes | None:
+    # A binary login-reply value, which the server sends as its hex text
+    # (AUTH_SESSKEY, AUTH_VFR_DATA, AUTH_PBKDF2_CSK_SALT, AUTH_SVR_RESPONSE),
+    # as the bytes it stands for; None when the reply does not carry it or
+    # carries it empty. Text that isn't hex raises ValueError.
+    if not Value:
+        return None
+    return bytes.fromhex(bytes(Value).decode('ascii'))
+
+
 # A release number as AUTH_VERSION_NO packs it (#2097). Before 18c: major (8
 # bits), minor (4), update (8), patch (4), port-specific update (8), so
 # 11.2.0.2.0 is 0x0b200200 (verified against product_component_version on XE).
@@ -8645,6 +8655,11 @@ def pack_release(Text: str) -> int:
 
 
 def decode_token_rpa(Data: bytes, Acc: tuple) -> tuple:
+    """A thin login reply, after its RPA token: the challenge as (TTI_SESS,
+    session key, salt, derived salt, PBKDF2 counts, verifier type) or the
+    result as (TTI_AUTH, server proof, release, SID, SERIAL#, unique name,
+    identity). The session key, salts and proof are the bytes the server's hex
+    text stands for (#2917)."""
     (Num, Rest0) = decode_ub4(Data)
     Flags: dict = {}
     (KVs, Rest1) = decode_kv(Rest0, Num, [], Flags)
@@ -8697,7 +8712,15 @@ def _login_reply(KVs: list, Flags: dict, Rest1: bytes) -> tuple:
             'max_identifier_length': _auth_int(dict(KVs).get(b'AUTH_MAX_IDEN_LENGTH')),
             'instance_name': bytes(Instance).decode('utf-8') if Instance else None,
         }
-        return (TTI_AUTH, Resp, Ver, SessId, SerialNum, DbUniqueName, Identity)
+        return (
+            TTI_AUTH,
+            _auth_bytes(Resp),
+            Ver,
+            SessId,
+            SerialNum,
+            DbUniqueName,
+            Identity,
+        )
     else:
         # The 256-bit scheme carries the server's PBKDF2 iteration counts; the
         # client must derive the key with these, not hardcoded defaults (#309).
@@ -8712,9 +8735,9 @@ def _login_reply(KVs: list, Flags: dict, Rest1: bytes) -> tuple:
         VerifierType = Flags.get(b'AUTH_VFR_DATA')
         return (
             TTI_SESS,
-            SessKey,
-            Salt,
-            DerivedSalt,
+            _auth_bytes(SessKey),
+            _auth_bytes(Salt),
+            _auth_bytes(DerivedSalt),
             VgenCount,
             SderCount,
             VerifierType,
