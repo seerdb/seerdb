@@ -38,9 +38,11 @@ from seerdb.client.dialect import (
 from seerdb.client.enums import TransactionPriority
 from seerdb.common.end_user_sec import EndUserSecurityContext
 from seerdb.common.exceptions import InterfaceError, NotSupportedError, ProgrammingError
+from seerdb.common.sqltext import is_query, statement_head
 from seerdb.common.tns import (
     SESSION_KEYWORD_LTXID,
     SESSION_KEYWORD_POOLED_SERVER,
+    decode_packet,
     encode_alter_session_piggyback,
     encode_ano_fragment,
     encode_app_context_piggyback,
@@ -48,9 +50,13 @@ from seerdb.common.tns import (
     encode_dictionary,
     encode_end_to_end_piggyback,
     encode_end_user_sec_piggyback,
+    encode_pipeline_begin,
+    encode_pipeline_end,
     encode_session_state_piggyback,
     format_release,
     max_string_size,
+    set_decode_dml_rowcounts,
+    set_decode_return_binds,
 )
 from seerdb.common.tns_consts import (
     AL32UTF8_CHARSET,
@@ -74,6 +80,7 @@ from seerdb.common.tns_consts import (
     RCAP_TTC_SESSION_STATE_OPS,
     TNS_EOCS_FLAGS_TXN_IN_PROGRESS,
     TNS_KEYWORD_NUM_TXN_PRIORITY,
+    TNS_PIPELINE_MODE_CONTINUE_ON_ERROR,
     TNS_SESSION_STATE_REQUEST_BEGIN,
     TNS_VERSION_10_2,
     TNS_VERSION_11_2,
@@ -126,6 +133,11 @@ SESSION_SHUTDOWN_MESSAGE = (
 if TYPE_CHECKING:
     from seerdb.client.connection import Xid
     from seerdb.common.ano_session import AnoChannel
+
+# A pipelined fetchall (#158) can't interleave follow-up TTI_FETCH calls inside
+# the burst, so its execute asks for a large prefetch to pull the whole result
+# set inline; any overflow is drained serially once the burst is read.
+_PIPELINE_FETCH_ALL_PREFETCH = 32760
 
 
 def certificate_names_host(PeerCert: dict | None, Host: str) -> bool:
@@ -1236,6 +1248,83 @@ class _ConnectionLogic:
             'fetch_only': True,
         }
         return encode_dictionary(self._make_dict(DictionaryType.exec, query=Query))
+
+    # --- Pipelining (#158) ---------------------------------------------------
+
+    def _encode_pipeline_op(self, Op, TokenNum: int) -> tuple[bytes, list]:
+        # Build one pipelined op's exec request (token-tagged, no cursor cache)
+        # and return (Data, Bind). FETCH ops set a prefetch large enough to pull
+        # their rows inline in the execute response (the pipelined burst can't
+        # interleave follow-up TTI_FETCH calls); any overflow is drained
+        # serially after the burst.
+        from seerdb.client.cursor import _resolve_parameters
+        from seerdb.client.pipeline import PipelineOpType as T
+
+        Bind = _resolve_parameters(Op.statement, Op.parameters)
+        Batch = []
+        if Op.op_type == T.EXECUTE_MANY:
+            Rows = [_resolve_parameters(Op.statement, P) for P in (Op.parameters or [])]
+            Bind = Rows[0] if Rows else []
+            Batch = Rows[1:]
+        Head = statement_head(Op.statement)
+        if is_query(Head):
+            Type = 'select'
+        elif Head.startswith('BEGIN') or Head.startswith('DECLARE'):
+            Type = 'block'
+        else:
+            Type = 'change'
+        if Op.op_type == T.FETCH_ONE:
+            Fetch = 1
+        elif Op.op_type == T.FETCH_MANY:
+            Fetch = Op.num_rows or self.fetch
+        elif Op.op_type == T.FETCH_ALL:
+            Fetch = _PIPELINE_FETCH_ALL_PREFETCH
+        else:
+            Fetch = self.fetch
+        QueryDict = {
+            'type': Type,
+            'auto': 1 if self.autocommit else 0,
+            'fetch': Fetch,
+            'server_version': self.server_version,
+            'cursor': 0,
+            'query': Op.statement,
+            'bind': Bind,
+            'batch': Batch,
+            'def': [],
+            'batcherrors': False,
+            'arraydmlrowcounts': False,
+            'return_binds': None,
+        }
+        Data = encode_dictionary(
+            self._make_dict(DictionaryType.exec, query=QueryDict, token_num=TokenNum)
+        )
+        return (Data, Bind)
+
+    def _pipeline_burst(self, Ops) -> tuple[bytes, list[tuple[bytes, list]], bytes]:
+        # A pipeline's burst (#158): the begin-pipeline piggyback, each op's
+        # (Data, Bind) with tokens 1..N, and the end-pipeline message. The
+        # begin piggyback takes the first seq and shares op 1's token; each op
+        # then claims its own seq via _make_dict. The wire always runs in
+        # CONTINUE_ON_ERROR mode so the server returns a response for every op
+        # (no partial-burst desync); the caller enforces its abort semantics.
+        BeginSeq = self._next_seq()
+        Built = [self._encode_pipeline_op(Op, K) for K, Op in enumerate(Ops, start=1)]
+        EndSeq = self._next_seq()
+        Begin = encode_pipeline_begin(
+            BeginSeq, self.field_version, 1, TNS_PIPELINE_MODE_CONTINUE_ON_ERROR
+        )
+        return (Begin, Built, encode_pipeline_end(EndSeq, self.field_version))
+
+    def _decode_pipeline_reply(self, Body: bytes, Bind: list) -> object:
+        # One op's response, read whole by _pipeline_recv_response.
+        set_decode_dml_rowcounts(False)
+        set_decode_return_binds(None)
+        return decode_packet(
+            Body,
+            (None, None, [], Bind),
+            self.field_version,
+            self._server_field_version(),
+        )
 
     # --- Request-dictionary builder ----------------------------------------
 

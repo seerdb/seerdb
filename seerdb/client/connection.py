@@ -79,7 +79,6 @@ from seerdb.common.tns import (
     decode_accept_body,
     decode_error_reply,
     decode_lobops_locator,
-    decode_packet,
     decode_refuse_code,
     decode_token_pro,
     decode_token_rpa,
@@ -94,8 +93,6 @@ from seerdb.common.tns import (
     encode_flush_echo,
     encode_marker_body,
     encode_packet,
-    encode_pipeline_begin,
-    encode_pipeline_end,
     encode_tpc_change_state,
     encode_tpc_switch,
     ends_response,
@@ -147,7 +144,6 @@ from seerdb.common.tns_consts import (
     TNS_MARKER_TYPE_INTERRUPT,
     TNS_MARKER_TYPE_RESET,
     TNS_PACKET_FLAG_TLS_RENEGOTIATE,
-    TNS_PIPELINE_MODE_CONTINUE_ON_ERROR,
     TNS_REDIRECT,
     TNS_REFUSE,
     TNS_RESEND,
@@ -204,11 +200,6 @@ _Decoded = TypeVar('_Decoded')
 # flight; one that does not come within this is a decode fault, raised rather
 # than waited on for ever -- the hang #1846's first cut caused must not return.
 _CONTINUATION_SECONDS = 10.0
-
-# A pipelined fetchall (#158) can't interleave follow-up TTI_FETCH calls inside
-# the burst, so its execute asks for a large prefetch to pull the whole result
-# set inline; any overflow is drained serially once the burst is read.
-_PIPELINE_FETCH_ALL_PREFETCH = 32760
 
 
 def _split_type_name(name: str) -> list[str]:
@@ -4167,55 +4158,6 @@ class OracleConnect(_ConnectionLogic):
                 raise Result.error
         return results
 
-    def _encode_pipeline_op(self, Op, TokenNum: int):
-        # Build one pipelined op's exec request (token-tagged, no cursor cache)
-        # and return (Data, Bind). FETCH ops set a prefetch large enough to pull
-        # their rows inline in the execute response (the pipelined burst can't
-        # interleave follow-up TTI_FETCH calls); any overflow is drained
-        # serially after the burst.
-        from seerdb.client.cursor import _resolve_parameters
-        from seerdb.client.pipeline import PipelineOpType as T
-
-        Bind = _resolve_parameters(Op.statement, Op.parameters)
-        Batch = []
-        if Op.op_type == T.EXECUTE_MANY:
-            Rows = [_resolve_parameters(Op.statement, P) for P in (Op.parameters or [])]
-            Bind = Rows[0] if Rows else []
-            Batch = Rows[1:]
-        Head = statement_head(Op.statement)
-        if is_query(Head):
-            Type = 'select'
-        elif Head.startswith('BEGIN') or Head.startswith('DECLARE'):
-            Type = 'block'
-        else:
-            Type = 'change'
-        if Op.op_type == T.FETCH_ONE:
-            Fetch = 1
-        elif Op.op_type == T.FETCH_MANY:
-            Fetch = Op.num_rows or self.fetch
-        elif Op.op_type == T.FETCH_ALL:
-            Fetch = _PIPELINE_FETCH_ALL_PREFETCH
-        else:
-            Fetch = self.fetch
-        QueryDict = {
-            'type': Type,
-            'auto': 1 if self.autocommit else 0,
-            'fetch': Fetch,
-            'server_version': self.server_version,
-            'cursor': 0,
-            'query': Op.statement,
-            'bind': Bind,
-            'batch': Batch,
-            'def': [],
-            'batcherrors': False,
-            'arraydmlrowcounts': False,
-            'return_binds': None,
-        }
-        Data = encode_dictionary(
-            self._make_dict(DictionaryType.exec, query=QueryDict, token_num=TokenNum)
-        )
-        return (Data, Bind)
-
     def _pipeline_send_op(
         self, Data: bytes, FinalFlags: int, FirstFlags: int = 0
     ) -> None:
@@ -4278,21 +4220,14 @@ class OracleConnect(_ConnectionLogic):
         # The single-round-trip wire path (#158). Send a begin-pipeline
         # piggyback + every op (token 1..N, END_OF_REQUEST per op) + an
         # end-pipeline message as one burst, then read the N token-tagged
-        # responses back-to-back. The wire always runs in CONTINUE_ON_ERROR
-        # mode so the server returns a response for every op (no partial-burst
-        # desync); the caller's abort semantics are enforced client-side.
+        # responses back-to-back; the caller's abort semantics are enforced
+        # client-side (_pipeline_burst).
         from seerdb.client.pipeline import PipelineOpResult
         from seerdb.client.pipeline import PipelineOpType as T
 
         Ops = pipeline.operations
-        # Phase 1 — build the burst. The begin piggyback takes the first seq and
-        # shares op 1's token; each op then claims its own seq via _make_dict.
-        BeginSeq = self._next_seq()
-        Built = [self._encode_pipeline_op(Op, K) for K, Op in enumerate(Ops, start=1)]
-        EndSeq = self._next_seq()
-        Begin = encode_pipeline_begin(
-            BeginSeq, self.field_version, 1, TNS_PIPELINE_MODE_CONTINUE_ON_ERROR
-        )
+        # Phase 1 — build the burst.
+        (Begin, Built, End) = self._pipeline_burst(Ops)
         # Phase 2 — send. First packet: begin + op 1 (BEGIN_PIPELINE |
         # END_OF_REQUEST); each later op: END_OF_REQUEST; then the ordinary
         # end-pipeline message (data flags 0).
@@ -4303,22 +4238,13 @@ class OracleConnect(_ConnectionLogic):
         )
         for Data, _Bind in Built[1:]:
             self._pipeline_send_op(Data, TNS_DATA_FLAGS_END_OF_REQUEST)
-        self.send(TNS_DATA, encode_pipeline_end(EndSeq, self.field_version))
+        self.send(TNS_DATA, End)
         # Phase 3 — read every op's response before any draining, so no
         # follow-up TTI_FETCH is interleaved with the queued responses.
         Raw = []
         for _Data, Bind in Built:
             Body = self._pipeline_recv_response()
-            set_decode_dml_rowcounts(False)
-            set_decode_return_binds(None)
-            Raw.append(
-                decode_packet(
-                    Body,
-                    (None, None, [], Bind),
-                    self.field_version,
-                    self._server_field_version(),
-                )
-            )
+            Raw.append(self._decode_pipeline_reply(Body, Bind))
         # The end-pipeline message (func 200) draws its own terminating
         # response after the N op responses; read and discard it so the next
         # call on this connection is not left reading a stale packet.

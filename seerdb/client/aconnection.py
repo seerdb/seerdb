@@ -122,8 +122,6 @@ from seerdb.common.tns import (
     encode_flush_echo,
     encode_marker_body,
     encode_packet,
-    encode_pipeline_begin,
-    encode_pipeline_end,
     encode_tpc_change_state,
     encode_tpc_switch,
     ends_response,
@@ -170,7 +168,6 @@ from seerdb.common.tns_consts import (
     TNS_MARKER_TYPE_INTERRUPT,
     TNS_MARKER_TYPE_RESET,
     TNS_PACKET_FLAG_TLS_RENEGOTIATE,
-    TNS_PIPELINE_MODE_CONTINUE_ON_ERROR,
     TNS_REDIRECT,
     TNS_REFUSE,
     TNS_RESEND,
@@ -3194,52 +3191,6 @@ class AsyncOracleConnect(_ConnectionLogic):
 
     # --- Request pipelining (#132), async port ---
 
-    def _encode_pipeline_op(self, Op, TokenNum: int):
-        # Async copy of OracleConnect._encode_pipeline_op (#158).
-        from seerdb.client.connection import _PIPELINE_FETCH_ALL_PREFETCH
-        from seerdb.client.cursor import _resolve_parameters
-        from seerdb.client.pipeline import PipelineOpType as T
-
-        Bind = _resolve_parameters(Op.statement, Op.parameters)
-        Batch = []
-        if Op.op_type == T.EXECUTE_MANY:
-            Rows = [_resolve_parameters(Op.statement, P) for P in (Op.parameters or [])]
-            Bind = Rows[0] if Rows else []
-            Batch = Rows[1:]
-        Head = statement_head(Op.statement)
-        if is_query(Head):
-            Type = 'select'
-        elif Head.startswith('BEGIN') or Head.startswith('DECLARE'):
-            Type = 'block'
-        else:
-            Type = 'change'
-        if Op.op_type == T.FETCH_ONE:
-            Fetch = 1
-        elif Op.op_type == T.FETCH_MANY:
-            Fetch = Op.num_rows or self.fetch
-        elif Op.op_type == T.FETCH_ALL:
-            Fetch = _PIPELINE_FETCH_ALL_PREFETCH
-        else:
-            Fetch = self.fetch
-        QueryDict = {
-            'type': Type,
-            'auto': 1 if self.autocommit else 0,
-            'fetch': Fetch,
-            'server_version': self.server_version,
-            'cursor': 0,
-            'query': Op.statement,
-            'bind': Bind,
-            'batch': Batch,
-            'def': [],
-            'batcherrors': False,
-            'arraydmlrowcounts': False,
-            'return_binds': None,
-        }
-        Data = encode_dictionary(
-            self._make_dict(DictionaryType.exec, query=QueryDict, token_num=TokenNum)
-        )
-        return (Data, Bind)
-
     async def _pipeline_send_op(
         self, Data: bytes, FinalFlags: int, FirstFlags: int = 0
     ) -> None:
@@ -3293,12 +3244,7 @@ class AsyncOracleConnect(_ConnectionLogic):
         from seerdb.client.pipeline import PipelineOpType as T
 
         Ops = pipeline.operations
-        BeginSeq = self._next_seq()
-        Built = [self._encode_pipeline_op(Op, K) for K, Op in enumerate(Ops, start=1)]
-        EndSeq = self._next_seq()
-        Begin = encode_pipeline_begin(
-            BeginSeq, self.field_version, 1, TNS_PIPELINE_MODE_CONTINUE_ON_ERROR
-        )
+        (Begin, Built, End) = self._pipeline_burst(Ops)
         await self._pipeline_send_op(
             Begin + Built[0][0],
             TNS_DATA_FLAGS_END_OF_REQUEST,
@@ -3306,21 +3252,12 @@ class AsyncOracleConnect(_ConnectionLogic):
         )
         for Data, _Bind in Built[1:]:
             await self._pipeline_send_op(Data, TNS_DATA_FLAGS_END_OF_REQUEST)
-        await self.send(TNS_DATA, encode_pipeline_end(EndSeq, self.field_version))
+        await self.send(TNS_DATA, End)
         await self._wr.drain()
         Raw = []
         for _Data, Bind in Built:
             Body = await self._pipeline_recv_response()
-            set_decode_dml_rowcounts(False)
-            set_decode_return_binds(None)
-            Raw.append(
-                decode_packet(
-                    Body,
-                    (None, None, [], Bind),
-                    self.field_version,
-                    self._server_field_version(),
-                )
-            )
+            Raw.append(self._decode_pipeline_reply(Body, Bind))
         # Discard the trailing end-pipeline (func 200) response.
         await self._pipeline_recv_response()
         Results = []
