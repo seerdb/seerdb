@@ -43,6 +43,7 @@ from seerdb.common.exceptions import (
     InterfaceError,
     InternalError,
     NotSupportedError,
+    OperationalError,
     ProgrammingError,
     Truncated,
     connection_closed,
@@ -51,11 +52,13 @@ from seerdb.common.sqltext import is_query, statement_head
 from seerdb.common.tns import (
     SESSION_KEYWORD_LTXID,
     SESSION_KEYWORD_POOLED_SERVER,
+    assemble_packet,
     decode_packet,
     encode_alter_session_piggyback,
     encode_ano_fragment,
     encode_app_context_piggyback,
     encode_close_cursors_piggyback,
+    encode_data_packet,
     encode_dictionary,
     encode_end_to_end_piggyback,
     encode_end_user_sec_piggyback,
@@ -91,8 +94,10 @@ from seerdb.common.tns_consts import (
     RCAP_TTC,
     RCAP_TTC_SESSION_STATE_OPS,
     TNS_DATA,
+    TNS_DATA_FLAGS_MORE,
     TNS_EOCS_FLAGS_TXN_IN_PROGRESS,
     TNS_KEYWORD_NUM_TXN_PRIORITY,
+    TNS_MARKER,
     TNS_PIPELINE_MODE_CONTINUE_ON_ERROR,
     TNS_SESSION_STATE_REQUEST_BEGIN,
     TNS_VERSION_10_2,
@@ -155,9 +160,12 @@ _PIPELINE_FETCH_ALL_PREFETCH = 32760
 # The intents a reply generator (_reply) yields, which each connection's
 # _run_io answers with its own I/O (#2919): READ with the next data packet,
 # `(type, packet)` or False; ReadOn with the bytes a short reply runs on in;
-# and the dialects' Send, by writing its data as a TNS_DATA packet. Kept apart
-# from the dialects' RECV, so neither driver runs the other's generators.
+# the dialects' Send, by writing its data as a TNS_DATA packet; and RECV_RAW
+# with the next bytes off the transport, for a reader that assembles packets
+# itself (a pipeline's), empty once the peer closed. Kept apart from the
+# dialects' RECV, so neither driver runs the other's generators.
 _READ = object()
+_RECV_RAW = object()
 
 
 class _ReadOn:
@@ -330,6 +338,7 @@ class _ConnectionLogic:
     _wallet_server_dn: str | None
     _large_packets: bool
     _ano: AnoChannel | None
+    _pending: bytes
     _call_timeout: int
     _cursor_cache: dict[tuple[str, bytes], int]
     _cursor_cache_max: int
@@ -1497,6 +1506,81 @@ class _ConnectionLogic:
             self.field_version,
             self._server_field_version(),
         )
+
+    def _pipeline_op_packets(
+        self, Data: bytes, FinalFlags: int, FirstFlags: int = 0
+    ) -> list[bytes]:
+        # One pipelined op's request as DATA packet(s): an oversized op
+        # fragments at the SDU with the 0x0020 "more" flag, the final fragment
+        # carries FinalFlags (END_OF_REQUEST), and the very first packet of the
+        # whole burst additionally carries FirstFlags (BEGIN_PIPELINE).
+        # Under native encryption each fragment is encrypted + MAC'd, so it takes
+        # the plaintext the cipher's padding and MAC leave room for (#1849).
+        Ano = self._ano if self._ano is not None and self._ano.active else None
+        BodyMax = self.sdu - 64 if Ano is not None else self.sdu - 10
+        Packets = []
+        First = True
+        while len(Data) > BodyMax:
+            Flags = TNS_DATA_FLAGS_MORE | (FirstFlags if First else 0)
+            Chunk = Data[:BodyMax] if Ano is None else Ano.wrap(Data[:BodyMax])
+            Packets.append(encode_data_packet(Chunk, Flags, self._large_packets))
+            Data = Data[BodyMax:]
+            First = False
+        Flags = FinalFlags | (FirstFlags if First else 0)
+        Chunk = Data if Ano is None else Ano.wrap(Data)
+        Packets.append(encode_data_packet(Chunk, Flags, self._large_packets))
+        return Packets
+
+    def _pipeline_reply(self) -> Generator[object, Any, bytes]:
+        # Read exactly one op's response (TOKEN + body + EOR) as a single
+        # response unit, buffering any following op responses in self._pending.
+        # The connection's normal recv() coalesces consecutive complete packets
+        # into one blob -- fatal here, since each op response must be decoded on
+        # its own -- so the pipelined read assembles packets directly and stops
+        # at the first response-final packet.
+        Body = b''
+        while True:
+            if len(self._pending) >= 8:
+                (Flag, Type, Chunk, Rest) = assemble_packet(
+                    self._pending, self.sdu, self._large_packets
+                )
+                if Chunk is not None:
+                    self._pending = Rest if Rest is not None else b''
+                    if Type == TNS_MARKER:
+                        # A pipelined op that errors makes the server interject a
+                        # bare break marker (01 00 01) between op responses -- but
+                        # it does NOT wait for a reset and keeps streaming the
+                        # remaining responses, so (unlike #45) skip the marker
+                        # silently and read on to the erroring op's real response.
+                        continue
+                    if self._ano is not None and self._ano.active:
+                        # Each DATA packet is its own encrypt + MAC unit (#437);
+                        # this reader assembles packets itself, so it decrypts
+                        # them itself (#1849).
+                        Chunk = self._ano.unwrap(Chunk)
+                    Body += Chunk
+                    if Flag:
+                        return Body
+                    continue
+            More = yield _RECV_RAW
+            if not More:
+                raise OperationalError('connection closed during pipeline read')
+            self._pending = self._pending + More
+
+    def _pipeline_replies(
+        self, Built: list[tuple[bytes, list]]
+    ) -> Generator[object, Any, list]:
+        # Read every op's response before any draining, so no follow-up
+        # TTI_FETCH is interleaved with the queued responses. The end-pipeline
+        # message (func 200) draws its own terminating response after the N op
+        # responses; read and discard it so the next call on this connection is
+        # not left reading a stale packet.
+        Raw = []
+        for _Data, Bind in Built:
+            Body = yield from self._pipeline_reply()
+            Raw.append(self._decode_pipeline_reply(Body, Bind))
+        yield from self._pipeline_reply()
+        return Raw
 
     # --- Request-dictionary builder ----------------------------------------
 
