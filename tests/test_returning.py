@@ -568,8 +568,11 @@ class TestFlushOutBindsAcknowledged(unittest.TestCase):
     """The connection answers the request and reads on, rather than giving up."""
 
     class _Wire:
-        """A connection stripped to what _handle_response touches."""
+        """A connection stripped to what _handle_response touches: the reply
+        generator, the sync driver that runs it, and the I/O they reach."""
 
+        _reply = OracleConnect._reply
+        _run_io = OracleConnect._run_io
         field_version = FIELD_VERSION_11_2
 
         def __init__(self, packets):
@@ -611,6 +614,26 @@ class TestFlushOutBindsAcknowledged(unittest.TestCase):
         # Without it a broken server would spin here forever.
         with self.assertRaises(InterfaceError):
             self._read([bytes([TTI_FOB])] * (MAX_FLUSH_OUT_BINDS + 1))
+
+    def test_the_async_connection_echoes_the_token_too(self):
+        # The same reply generator, run by the async connection's driver (#2919).
+        import asyncio
+
+        from seerdb.client.aconnection import AsyncOracleConnect
+
+        class _AsyncWire(self._Wire):
+            _run_io = AsyncOracleConnect._run_io
+
+            async def _next_data_packet(self, _a, _b):
+                return super()._next_data_packet(_a, _b)
+
+            async def send(self, _type, data):
+                self.sent.append(data)
+
+        wire = _AsyncWire([bytes([TTI_FOB]), bytes([TTI_STA])])
+        result = asyncio.run(AsyncOracleConnect._handle_response(wire))
+        self.assertEqual(wire.sent, [bytes([TTI_FOB])])
+        self.assertIsNot(result, FLUSH_OUT_BINDS)
 
 
 if __name__ == '__main__':

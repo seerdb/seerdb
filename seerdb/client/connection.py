@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2019 Peter Lemenkov <lemenkov@gmail.com>
 # SPDX-License-Identifier: MIT
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeVar, cast
 
 if TYPE_CHECKING:
@@ -17,9 +17,11 @@ import time
 import uuid
 
 from seerdb.client._conn_logic import (
+    _READ,
     SESSION_SHUTDOWN_MESSAGE,
     _ConnectionLogic,
     _pre10_tier_name_for,
+    _ReadOn,
     _transaction_priority,
     dialect_lob_objects,
     dialect_parses,
@@ -41,6 +43,7 @@ from seerdb.client.dialect import (
     Dialect,
     Fv2Dialect,
     O8iDialect,
+    Send,
 )
 from seerdb.client.dsn import ConnectArguments, resolve_dsn_arguments
 from seerdb.client.enums import TransactionPriority
@@ -90,7 +93,6 @@ from seerdb.common.tns import (
     encode_dictionary,
     encode_dictionary_auth,
     encode_fast_auth,
-    encode_flush_echo,
     encode_marker_body,
     encode_packet,
     encode_tpc_change_state,
@@ -3590,62 +3592,28 @@ class OracleConnect(_ConnectionLogic):
             self.disconnect()
 
     def _handle_response(self, Acc: tuple | None = None) -> object:
-        # Acc seeds the decoder context (Cursor, RowFormat, Rows). The
-        # default `(None, None, [])` is right for any response that starts
-        # with a DCB (which sets RowFormat for the subsequent RXDs). FETCH
-        # responses skip the DCB and need the prior RowFormat passed in.
-        from seerdb.common.tns import (
-            FLUSH_OUT_BINDS,
-            MAX_FLUSH_OUT_BINDS,
-            decode_packet,
-        )
+        # A call's reply (_reply), read off the socket.
+        return self._run_io(self._reply(Acc))
 
-        if Acc is None:
-            Acc = (None, None, [])
-        for _ in range(MAX_FLUSH_OUT_BINDS + 1):
-            # Receive the next DATA packet, transparently completing any server
-            # break/reset handshake (#45). _next_data_packet sends a single reset
-            # per break episode and drains the rest, so a cancelled/errored call
-            # no longer storms the line or discards the trailing error/result.
-            Received = self._next_data_packet(b'', b'')
-            if Received is False:
-                raise connection_closed('the call')
-            (Type, Packet) = Received
-            if Type != TNS_DATA:
-                raise InternalError(f'unexpected response type: {Type!r}')
-            # Rows decode into the caller's list in place; a decode retried on
-            # more bytes starts from the rows it began with.
-            Rows = Acc[2] if len(Acc) > 2 and isinstance(Acc[2], list) else None
-            Kept = len(Rows) if Rows is not None else 0
+    def _run_io(self, gen: Generator[object, Any, object]) -> object:
+        # Drive a reply generator (#2919): answer each intent it yields with
+        # this connection's blocking I/O, and return what it returns. Unlike
+        # _drive, it arms no timer and touches no session state: it runs inside
+        # a call that does both. The async connection has the awaited twin.
+        Answer: object = None
+        try:
             while True:
-                try:
-                    with recording_session_keywords(
-                        self._session_keywords, self._call_status
-                    ):
-                        Result = decode_packet(
-                            Packet,
-                            Acc,
-                            self.field_version,
-                            self._server_field_version(),
-                        )
-                    break
-                except (Truncated, IndexError) as Short:
-                    # IndexError too: a token decoder that indexes past the end
-                    # rather than saying Truncated; the wait is bounded, so a
-                    # real decode fault still surfaces.
-                    # The reply runs on in a packet not read yet: recv() cannot
-                    # tell where a reply ends on a server that does not flag it,
-                    # and an encrypting one writes packet by packet (#1845).
-                    if Rows is not None:
-                        del Rows[Kept:]
-                    Packet += self._read_continuation(Short)
-            self._absorb_session_keywords()
-            if Result != FLUSH_OUT_BINDS:
-                return Result
-            # A flush-out-binds request, not a result: echo the token back and
-            # read on for the response it is standing in front of (§6.9, #697).
-            self.send(TNS_DATA, encode_flush_echo())
-        raise InterfaceError('server kept asking to flush out binds')
+                Intent = gen.send(Answer)
+                if Intent is _READ:
+                    Answer = self._next_data_packet(b'', b'')
+                elif isinstance(Intent, _ReadOn):
+                    Answer = self._read_continuation(Intent.short)
+                else:
+                    assert isinstance(Intent, Send)
+                    self.send(TNS_DATA, Intent.data)
+                    Answer = None
+        except StopIteration as Done:
+            return Done.value
 
     def send(self, Type: int, Data: bytes | None) -> bool | None:
         # Iterative split-and-send. Was previously recursive, which blew

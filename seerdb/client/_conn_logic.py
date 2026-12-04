@@ -25,7 +25,8 @@ import datetime
 import re
 import socket
 import zoneinfo
-from typing import TYPE_CHECKING, TypeGuard
+from collections.abc import Generator
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from seerdb.client.dialect import (
     Dialect,
@@ -34,10 +35,18 @@ from seerdb.client.dialect import (
     O8iDialect,
     Oall8Dialect,
     Oci11Dialect,
+    Send,
 )
 from seerdb.client.enums import TransactionPriority
 from seerdb.common.end_user_sec import EndUserSecurityContext
-from seerdb.common.exceptions import InterfaceError, NotSupportedError, ProgrammingError
+from seerdb.common.exceptions import (
+    InterfaceError,
+    InternalError,
+    NotSupportedError,
+    ProgrammingError,
+    Truncated,
+    connection_closed,
+)
 from seerdb.common.sqltext import is_query, statement_head
 from seerdb.common.tns import (
     SESSION_KEYWORD_LTXID,
@@ -50,11 +59,13 @@ from seerdb.common.tns import (
     encode_dictionary,
     encode_end_to_end_piggyback,
     encode_end_user_sec_piggyback,
+    encode_flush_echo,
     encode_pipeline_begin,
     encode_pipeline_end,
     encode_session_state_piggyback,
     format_release,
     max_string_size,
+    recording_session_keywords,
     set_decode_dml_rowcounts,
     set_decode_return_binds,
 )
@@ -78,6 +89,7 @@ from seerdb.common.tns_consts import (
     ORA_TOO_MANY_ROWS,
     RCAP_TTC,
     RCAP_TTC_SESSION_STATE_OPS,
+    TNS_DATA,
     TNS_EOCS_FLAGS_TXN_IN_PROGRESS,
     TNS_KEYWORD_NUM_TXN_PRIORITY,
     TNS_PIPELINE_MODE_CONTINUE_ON_ERROR,
@@ -138,6 +150,20 @@ if TYPE_CHECKING:
 # the burst, so its execute asks for a large prefetch to pull the whole result
 # set inline; any overflow is drained serially once the burst is read.
 _PIPELINE_FETCH_ALL_PREFETCH = 32760
+
+# The intents a reply generator (_reply) yields, which each connection's
+# _run_io answers with its own I/O (#2919): READ with the next data packet,
+# `(type, packet)` or False; ReadOn with the bytes a short reply runs on in;
+# and the dialects' Send, by writing its data as a TNS_DATA packet. Kept apart
+# from the dialects' RECV, so neither driver runs the other's generators.
+_READ = object()
+
+
+class _ReadOn:
+    __slots__ = ('short',)
+
+    def __init__(self, short: Exception) -> None:
+        self.short = short
 
 
 def certificate_names_host(PeerCert: dict | None, Host: str) -> bool:
@@ -1248,6 +1274,67 @@ class _ConnectionLogic:
             'fetch_only': True,
         }
         return encode_dictionary(self._make_dict(DictionaryType.exec, query=Query))
+
+    # --- Reading a reply -----------------------------------------------------
+
+    def _reply(self, Acc: tuple | None = None) -> Generator[object, Any, object]:
+        # A call's reply, as a generator each connection's _run_io drives
+        # (#2919). Acc seeds the decoder context (Cursor, RowFormat, Rows). The
+        # default `(None, None, [])` is right for any response that starts
+        # with a DCB (which sets RowFormat for the subsequent RXDs). FETCH
+        # responses skip the DCB and need the prior RowFormat passed in.
+        from seerdb.common.tns import (
+            FLUSH_OUT_BINDS,
+            MAX_FLUSH_OUT_BINDS,
+            decode_packet,
+        )
+
+        if Acc is None:
+            Acc = (None, None, [])
+        for _ in range(MAX_FLUSH_OUT_BINDS + 1):
+            # Receive the next DATA packet, transparently completing any server
+            # break/reset handshake (#45). _next_data_packet sends a single reset
+            # per break episode and drains the rest, so a cancelled/errored call
+            # no longer storms the line or discards the trailing error/result.
+            Received = yield _READ
+            if Received is False:
+                raise connection_closed('the call')
+            (Type, Packet) = Received
+            if Type != TNS_DATA:
+                raise InternalError(f'unexpected response type: {Type!r}')
+            # Rows decode into the caller's list in place; a decode retried on
+            # more bytes starts from the rows it began with.
+            Rows = Acc[2] if len(Acc) > 2 and isinstance(Acc[2], list) else None
+            Kept = len(Rows) if Rows is not None else 0
+            while True:
+                try:
+                    with recording_session_keywords(
+                        self._session_keywords, self._call_status
+                    ):
+                        Result = decode_packet(
+                            Packet,
+                            Acc,
+                            self.field_version,
+                            self._server_field_version(),
+                        )
+                    break
+                except (Truncated, IndexError) as Short:
+                    # IndexError too: a token decoder that indexes past the end
+                    # rather than saying Truncated; the wait is bounded, so a
+                    # real decode fault still surfaces.
+                    # The reply runs on in a packet not read yet: recv() cannot
+                    # tell where a reply ends on a server that does not flag it,
+                    # and an encrypting one writes packet by packet (#1845).
+                    if Rows is not None:
+                        del Rows[Kept:]
+                    Packet += yield _ReadOn(Short)
+            self._absorb_session_keywords()
+            if Result != FLUSH_OUT_BINDS:
+                return Result
+            # A flush-out-binds request, not a result: echo the token back and
+            # read on for the response it is standing in front of (§6.9, #697).
+            yield Send(encode_flush_echo())
+        raise InterfaceError('server kept asking to flush out binds')
 
     # --- Pipelining (#158) ---------------------------------------------------
 
