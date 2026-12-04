@@ -4333,8 +4333,9 @@ def test_encode_dml_status_oci_carries_the_verb_and_rowcount() -> None:
     }
     assert codes['INSERT'] != codes['UPDATE'] != codes['DELETE']
 
-    # An unknown verb (e.g. MERGE) falls back to the INSERT template.
-    assert encode_dml_status_oci('MERGE', 3, sequence=19) == encode_dml_status_oci(
+    # An unknown verb falls back to the INSERT template (a MERGE has its own,
+    # #2936).
+    assert encode_dml_status_oci('LOCK', 3, sequence=19) == encode_dml_status_oci(
         'INSERT', 3, sequence=19
     )
 

@@ -15299,6 +15299,7 @@ _OCI_DML_CMD = {
     'INSERT': oci.OCI_CMD_INSERT,
     'UPDATE': oci.OCI_CMD_UPDATE,
     'DELETE': oci.OCI_CMD_DELETE,
+    'MERGE': oci.OCI_CMD_MERGE,  # "N rows merged." (#2936)
 }
 
 
@@ -15401,8 +15402,9 @@ def encode_dml_status_oci(
     keyword: str, rowcount: int, *, sequence: int, iterations: int = 1
 ) -> bytes:
     """OCI reply for a DML — success carrying the affected-row count so sqlplus
-    prints ``N rows created/updated/deleted``. ``keyword`` (INSERT/UPDATE/DELETE)
-    selects the V$SQL command type; MERGE and anything else fall back to INSERT.
+    prints ``N rows created/updated/deleted/merged``. ``keyword`` (INSERT/UPDATE/
+    DELETE/MERGE) selects the V$SQL command type; anything else falls back to
+    INSERT.
     ``sequence`` is the live per-session OER counter. ``iterations`` is how far
     an OCI 8.1.7 array DML got, counted from the array's start, which 9.2's and
     8i's statuses carry (#2770)."""

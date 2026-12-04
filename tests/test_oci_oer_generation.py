@@ -184,17 +184,19 @@ class TestExecuteStatusGeneration(unittest.TestCase):
     their OER. Validated live against sqlplus (see PROTOCOL.md §36)."""
 
     def test_dml_verbs_share_frame_and_carry_command_type(self):
-        codes = {'INSERT': 2, 'UPDATE': 6, 'DELETE': 7}
-        # sequence=19 is the captured DML value; a fixed sequence keeps the three
+        # A MERGE is V$SQLCOMMAND's UPSERT, so sqlplus prints "N rows merged."
+        # (#2936).
+        codes = {'INSERT': 2, 'UPDATE': 6, 'DELETE': 7, 'MERGE': 189}
+        # sequence=19 is the captured DML value; a fixed sequence keeps the
         # verbs' frames identical bar the command type.
         bodies = {kw: encode_dml_status_oci(kw, 5, sequence=19) for kw in codes}
         for kw, code in codes.items():
             self.assertEqual(_status_oer(bodies[kw])['command_type'], code)
             # The row count rides where other OERs put the row kind.
             self.assertEqual(_status_oer(bodies[kw])['row_kind'], 5)
-        # all three differ only at the command-type and rowcount offsets
+        # all differ only at the command-type offset
         ins = bodies['INSERT']
-        for kw in ('UPDATE', 'DELETE'):
+        for kw in ('UPDATE', 'DELETE', 'MERGE'):
             self.assertEqual(_differing(ins, bodies[kw]), ['command_type'])
 
     def test_dml_rowcount(self):
@@ -203,7 +205,7 @@ class TestExecuteStatusGeneration(unittest.TestCase):
 
     def test_dml_unknown_verb_falls_back_to_insert(self):
         self.assertEqual(
-            encode_dml_status_oci('MERGE', 3, sequence=19),
+            encode_dml_status_oci('LOCK', 3, sequence=19),
             encode_dml_status_oci('INSERT', 3, sequence=19),
         )
 
