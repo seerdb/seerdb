@@ -8345,6 +8345,13 @@ def prefixed_locator(Locator: bytes) -> bytes:
     return len(Locator).to_bytes(2, 'big') + bytes(Locator)
 
 
+def bare_locator(Locator: bytes) -> bytes:
+    """The locator behind the ub2 a row's carries in front (prefixed_locator's
+    inverse): its first two bytes dropped, whether or not they spell its
+    length, so a caller trying both spellings needs no check of its own."""
+    return bytes(Locator)[2:]
+
+
 def is_prefixed_locator(Locator: bytes) -> bool:
     """Whether ``Locator`` is a row's (prefixed_locator), not a reply's."""
     return len(Locator) >= 2 and int.from_bytes(Locator[:2], 'big') == len(Locator) - 2
@@ -25442,7 +25449,7 @@ class LobEmitLog:
         leading ub2, as a client binds a fetched LOB to a real server (#2791):
         each spelling names the same LOB."""
         raw = bytes(locator)
-        for spelling in (raw, raw[2:], prefixed_locator(raw)):
+        for spelling in (raw, bare_locator(raw), prefixed_locator(raw)):
             if spelling in self.contents:
                 return spelling
         return None
