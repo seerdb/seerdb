@@ -17,7 +17,6 @@ import time
 import uuid
 
 from seerdb.client._conn_logic import (
-    _O7_XA_NAMES,
     SESSION_SHUTDOWN_MESSAGE,
     _ConnectionLogic,
     _pre10_tier_name_for,
@@ -128,7 +127,6 @@ from seerdb.common.tns_consts import (
     FIELD_VERSION_12_1,
     FIELD_VERSION_23_1_EXT_1,
     FIELD_VERSION_23_4,
-    MAX_SEQ_NUM,
     ORA_ARRAY_DML_ERRORS,
     ORA_DEQUEUE_TIMEOUT,
     ORA_LISTEN_TIMEOUT,
@@ -1191,12 +1189,6 @@ class OracleConnect(_ConnectionLogic):
         # (owner, name) currently being described, to break nested-type cycles.
         self._object_type_describing: set[tuple[str, ...]] = set()
 
-    def _next_seq(self) -> int:
-        self._drcp_released = False  # a call brings a pooled server back
-        seq = self.seq
-        self.seq = self.seq % MAX_SEQ_NUM + 1
-        return seq
-
     def state_to_dict(self, Type: DictionaryType) -> dict:
         return self._make_dict(Type)
 
@@ -1682,7 +1674,7 @@ class OracleConnect(_ConnectionLogic):
                             elif isinstance(self._dialect, O8iDialect):
                                 # Oracle 8i: O3LOGON via the OSESSKEY envelope.
                                 self._o3_phase = 1
-                                self._send_8i_osesskey()
+                                self.send(TNS_DATA, self._o8i_osesskey())
                             elif self.field_version < FIELD_VERSION_10_2:
                                 self._o3_phase = 1
                                 if self._oall8:
@@ -1728,7 +1720,7 @@ class OracleConnect(_ConnectionLogic):
                                 # STRING) means authenticated (no server proof to
                                 # validate on the pre-10g path).
                                 if self._o3_phase == 1:
-                                    self._send_8i_oauth_phase2(Packet)
+                                    self.send(TNS_DATA, self._o8i_oauth(Packet))
                                     continue
                                 if self._o3_wants_proxy():
                                     # A proxy login (#2818): the target's
@@ -1745,7 +1737,7 @@ class OracleConnect(_ConnectionLogic):
                                 if getattr(self, '_o3_oall8', False):
                                     self.send(TNS_DATA, self._oall8_oauth(Packet))
                                 else:
-                                    self._send_o3logon_phase2(Packet)
+                                    self.send(TNS_DATA, self._o9i_oauth(Packet))
                                 continue
                             if getattr(self, '_o3_phase', 0) and self._o3_wants_proxy():
                                 # A proxy login (#126): the target's session
@@ -2144,112 +2136,6 @@ class OracleConnect(_ConnectionLogic):
         else:
             logger.error('handle_login: unexpected RPA result %s', Result[0])
             return 1
-
-    def _send_o3logon_phase2(self, Packet: bytes) -> None:
-        # 9i's O3LOGON phase two (#90, #2342): the OSESSKEY reply's AUTH_SESSKEY
-        # is the session key's ASCII hex. Decrypt it with the account's DES
-        # verifier to recover the plaintext session key, DES-encrypt the
-        # zero-padded password under it, and send the thin-coded OAUTH with
-        # AUTH_PASSWORD = upper-hex(cipher) + decimal(pad count).
-        from binascii import hexlify
-
-        from seerdb.common.crypto import des_verifier, o3logon
-        from seerdb.common.tns import encode_o7_oauth, parse_8i_auth_sesskey
-
-        SessKey = parse_8i_auth_sesskey(Packet, O8i=False)
-        # Kept for a password change on this session, which wraps both
-        # passwords under it (#2808).
-        self._o3_sesskey = SessKey
-        self._o3_verifier = des_verifier(
-            self.user.encode('utf-8'), self.password.encode('utf-8')
-        )
-        UserB = self.user.encode('utf-8')
-        PassB = self.password.encode('utf-8')
-        Verifier = des_verifier(UserB, PassB)
-        (AuthPass, _, _) = o3logon(SessKey, Verifier, PassB)
-        PadCount = (8 - len(PassB) % 8) % 8
-        PwdField = (hexlify(AuthPass).decode('ascii').upper() + str(PadCount)).encode(
-            'ascii'
-        )
-        self._o3_phase = 2
-        self.send(
-            TNS_DATA,
-            encode_o7_oauth(
-                self._next_seq(),
-                UserB,
-                self._o7_logon_mode() | 0x100,
-                PwdField,
-                self._o7_session_pairs()
-                + (_O7_XA_NAMES if self.xa else [])
-                + [(b'AUTH_ACL', b'8000')],
-            ),
-        )
-
-    def _auth_info_pairs(self) -> list:
-        # Informational AUTH_ pairs the OSESSKEY/OAUTH calls carry — session
-        # metadata (program/machine/pid) the server stores in v$session but does
-        # not authenticate on.
-        import os
-
-        return [
-            # The caller's program and machine, as a 9i and later login sends
-            # them; 8.1.7 reports these, not phase two's (#2642).
-            (b'AUTH_PROGRAM_NM', (self.program or self.app_name or 'seerdb').encode()),
-            (b'AUTH_MACHINE', (self.machine or socket.gethostname()).encode()),
-            (b'AUTH_PID', str(os.getpid()).encode('utf-8')),
-        ]
-
-    def _send_8i_osesskey(self) -> None:
-        # Oracle 8i O3LOGON phase one: OSESSKEY (0x76) with the username and the
-        # informational pairs; the server replies with an AUTH_SESSKEY RPA.
-        from seerdb.common.tns import encode_o3logon_osesskey_phase1
-
-        self.send(
-            TNS_DATA,
-            encode_o3logon_osesskey_phase1(
-                self._next_seq(), self.user.encode('utf-8'), self._auth_info_pairs()
-            ),
-        )
-
-    def _send_8i_oauth_phase2(self, Packet: bytes) -> None:
-        # Oracle 8i O3LOGON phase two: recover the session key from AUTH_SESSKEY,
-        # DES-encrypt the password under it (the same crypto as the 9i path), and
-        # send it as AUTH_PASSWORD in the OAUTH (0x73) call.
-        from binascii import hexlify
-
-        from seerdb.common.crypto import des_verifier, o3logon
-        from seerdb.common.tns import (
-            encode_o3logon_oauth_phase2,
-            parse_8i_auth_sesskey,
-        )
-
-        SessKey = parse_8i_auth_sesskey(Packet)
-        # Kept for a password change on this session, which wraps both
-        # passwords under it (#2808).
-        self._o3_sesskey = SessKey
-        self._o3_verifier = des_verifier(
-            self.user.encode('utf-8'), self.password.encode('utf-8')
-        )
-        UserB = self.user.encode('utf-8')
-        PassB = self.password.encode('utf-8')
-        Verifier = des_verifier(UserB, PassB)
-        (AuthPass, _, _) = o3logon(SessKey, Verifier, PassB)
-        PadCount = (8 - len(PassB) % 8) % 8
-        PwdField = (hexlify(AuthPass).decode('ascii').upper() + str(PadCount)).encode(
-            'ascii'
-        )
-        self._o3_phase = 2
-        self.send(
-            TNS_DATA,
-            encode_o3logon_oauth_phase2(
-                self._next_seq(),
-                UserB,
-                PwdField,
-                self._auth_info_pairs()
-                + (_O7_XA_NAMES if self.xa else [])
-                + [(b'AUTH_ACL', b'8000')],
-            ),
-        )
 
     def execute(
         self,

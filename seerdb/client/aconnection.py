@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from seerdb.common.dbobject import DbObjectType
 
 from seerdb.client._conn_logic import (
-    _O7_XA_NAMES,
     SESSION_SHUTDOWN_MESSAGE,
     _ConnectionLogic,
     _pre10_tier_name_for,
@@ -539,14 +538,6 @@ class AsyncOracleConnect(_ConnectionLogic):
     # These are copy-pasted from connection.py rather than imported via a
     # mixin because the sync class also has them and any future divergence
     # (timeouts, async-only fields) should stay local to each side.
-
-    def _next_seq(self) -> int:
-        from seerdb.common.tns_consts import MAX_SEQ_NUM
-
-        self._drcp_released = False  # a call brings a pooled server back
-        seq = self.seq
-        self.seq = self.seq % MAX_SEQ_NUM + 1
-        return seq
 
     async def _send_external_auth(self) -> None:
         # Async port of OracleConnect._send_external_auth (#2378).
@@ -1103,7 +1094,7 @@ class AsyncOracleConnect(_ConnectionLogic):
                             elif isinstance(self._dialect, O8iDialect):
                                 # Oracle 8i: O3LOGON via the OSESSKEY envelope.
                                 self._o3_phase = 1
-                                await self._send_8i_osesskey()
+                                await self.send(TNS_DATA, self._o8i_osesskey())
                             elif (
                                 self.field_version < FIELD_VERSION_10_2 and self._oall8
                             ):
@@ -1146,7 +1137,7 @@ class AsyncOracleConnect(_ConnectionLogic):
                                 # 8i O3LOGON: phase-1 RPA (AUTH_SESSKEY) -> send the
                                 # proof; the phase-2 RPA means authenticated.
                                 if self._o3_phase == 1:
-                                    await self._send_8i_oauth_phase2(Packet)
+                                    await self.send(TNS_DATA, self._o8i_oauth(Packet))
                                     continue
                                 if self._o3_wants_proxy():
                                     # A proxy login (#2818): the target's
@@ -1162,7 +1153,7 @@ class AsyncOracleConnect(_ConnectionLogic):
                                 if self._o3_oall8:
                                     await self.send(TNS_DATA, self._oall8_oauth(Packet))
                                 else:
-                                    await self._send_o3logon_phase2(Packet)
+                                    await self.send(TNS_DATA, self._o9i_oauth(Packet))
                                 continue
                             if getattr(self, '_o3_phase', 0) and self._o3_wants_proxy():
                                 # A proxy login (#126): the target's session
@@ -1898,107 +1889,6 @@ class AsyncOracleConnect(_ConnectionLogic):
         ):
             self._cursors_to_close.append(Drained[2])
         return Drained
-
-    async def _send_o3logon_phase2(self, Packet: bytes) -> None:
-        # Async port of OracleConnect._send_o3logon_phase2 (#90, #2342): decrypt
-        # the session key from the OSESSKEY reply's AUTH_SESSKEY with the account
-        # DES verifier, DES-encrypt the zero-padded password, send the OAUTH.
-        from binascii import hexlify
-
-        from seerdb.common.crypto import des_verifier, o3logon
-        from seerdb.common.tns import encode_o7_oauth, parse_8i_auth_sesskey
-
-        SessKey = parse_8i_auth_sesskey(Packet, O8i=False)
-        # Kept for a password change on this session, which wraps both
-        # passwords under it (#2808).
-        self._o3_sesskey = SessKey
-        self._o3_verifier = des_verifier(
-            self.user.encode('utf-8'), self.password.encode('utf-8')
-        )
-        UserB = self.user.encode('utf-8')
-        PassB = self.password.encode('utf-8')
-        Verifier = des_verifier(UserB, PassB)
-        (AuthPass, _, _) = o3logon(SessKey, Verifier, PassB)
-        PadCount = (8 - len(PassB) % 8) % 8
-        PwdField = (hexlify(AuthPass).decode('ascii').upper() + str(PadCount)).encode(
-            'ascii'
-        )
-        self._o3_phase = 2
-        await self.send(
-            TNS_DATA,
-            encode_o7_oauth(
-                self._next_seq(),
-                UserB,
-                self._o7_logon_mode() | 0x100,
-                PwdField,
-                self._o7_session_pairs()
-                + (_O7_XA_NAMES if self.xa else [])
-                + [(b'AUTH_ACL', b'8000')],
-            ),
-        )
-
-    def _auth_info_pairs(self) -> list:
-        # Async port of OracleConnect._auth_info_pairs (#244): informational
-        # AUTH_ pairs the OSESSKEY / OAUTH calls carry (no I/O).
-        import os
-        import socket
-
-        return [
-            # The caller's program and machine, as a 9i and later login sends
-            # them; 8.1.7 reports these, not phase two's (#2642).
-            (b'AUTH_PROGRAM_NM', (self.program or self.app_name or 'seerdb').encode()),
-            (b'AUTH_MACHINE', (self.machine or socket.gethostname()).encode()),
-            (b'AUTH_PID', str(os.getpid()).encode('utf-8')),
-        ]
-
-    async def _send_8i_osesskey(self) -> None:
-        # Async port of OracleConnect._send_8i_osesskey: O3LOGON phase one, the
-        # OSESSKEY (0x76) call carrying the username + informational pairs.
-        from seerdb.common.tns import encode_o3logon_osesskey_phase1
-
-        await self.send(
-            TNS_DATA,
-            encode_o3logon_osesskey_phase1(
-                self._next_seq(), self.user.encode('utf-8'), self._auth_info_pairs()
-            ),
-        )
-
-    async def _send_8i_oauth_phase2(self, Packet: bytes) -> None:
-        # Async port of OracleConnect._send_8i_oauth_phase2: recover AUTH_SESSKEY,
-        # DES-encrypt the password (same crypto as 9i), send it as AUTH_PASSWORD
-        # in the OAUTH (0x73) call.
-        from binascii import hexlify
-
-        from seerdb.common.crypto import des_verifier, o3logon
-        from seerdb.common.tns import encode_o3logon_oauth_phase2, parse_8i_auth_sesskey
-
-        SessKey = parse_8i_auth_sesskey(Packet)
-        # Kept for a password change on this session, which wraps both
-        # passwords under it (#2808).
-        self._o3_sesskey = SessKey
-        self._o3_verifier = des_verifier(
-            self.user.encode('utf-8'), self.password.encode('utf-8')
-        )
-        UserB = self.user.encode('utf-8')
-        PassB = self.password.encode('utf-8')
-        Verifier = des_verifier(UserB, PassB)
-        (AuthPass, _, _) = o3logon(SessKey, Verifier, PassB)
-        PadCount = (8 - len(PassB) % 8) % 8
-        PwdField = (hexlify(AuthPass).decode('ascii').upper() + str(PadCount)).encode(
-            'ascii'
-        )
-        self._o3_phase = 2
-        await self.send(
-            TNS_DATA,
-            encode_o3logon_oauth_phase2(
-                self._next_seq(),
-                UserB,
-                PwdField,
-                self._auth_info_pairs()
-                + (_O7_XA_NAMES if self.xa else [])
-                + [(b'AUTH_ACL', b'8000')],
-            ),
-        )
 
     async def _drain_cursor(self, Result: object) -> object:
         """Mirror of the sync drain loop: pulls follow-up FETCH packets
