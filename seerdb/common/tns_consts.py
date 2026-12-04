@@ -55,6 +55,12 @@ TNS_VERSION_23_1 = 319
 TNS_VERSION_MIN_LARGE_SDU = TNS_VERSION_12_1  # 4-byte packet length from here up
 TNS_VERSION_MIN_OOB_CHECK = TNS_VERSION_21_1  # accept carries the extended flags2
 TNS_ACCEPT_FLAG_HAS_END_OF_RESPONSE = 0x02000000
+# The ACCEPT's two connect-flag bytes, as far as native network encryption goes
+# (PROTOCOL.md §33.1): flags 0 bit 0 says the server takes the negotiation, and
+# flags 0 bit 2 or flags 1 bit 3 says a client skips it all the same.
+TNS_ACCEPT_FLAG0_ANO = 0x01
+TNS_ACCEPT_FLAG0_NO_ANO = 0x04
+TNS_ACCEPT_FLAG1_NO_ANO = 0x08
 TNS_CCAP_END_OF_RESPONSE = 0x20  # CCAP_TTC4 opt-in bit (#155/#132)
 TTI_END_OF_RESPONSE = 29  # per-response terminator marker
 # Request pipelining (#132). Several calls are sent back-to-back, each numbered

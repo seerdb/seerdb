@@ -21,7 +21,7 @@ from test_handshake_generation import (
 )
 
 from seerdb.common.exceptions import InterfaceError
-from seerdb.common.tns import decode_token_pro
+from seerdb.common.tns import accept_wants_ano, decode_accept_body, decode_token_pro
 from seerdb.common.tns_consts import (
     CCAP_FIELD_VERSION,
     FIELD_VERSION_11_2,
@@ -140,6 +140,22 @@ def test_accept_never_offers_out_of_band_breaks() -> None:
         accept = encode_accept(req, tns_version=version)
         (options,) = struct.unpack_from('>H', accept, 10)
         assert options == 0x0C41 & ~TNS_GSO_CAN_RECV_ATTENTION
+
+
+def test_every_accept_asks_for_the_native_encryption_negotiation() -> None:
+    # The Mirror's connect flags take the negotiation (§33.5) at every version
+    # it answers, read by the gate a client applies (#2917).
+    for version in (TNS_VERSION_11_2, TNS_VERSION_12_1, TNS_VERSION_23_1):
+        req = replace(parse_connect(fx.CONNECT[8:]), protocol_version=319)
+        accept = decode_accept_body(encode_accept(req, tns_version=version)[8:])
+        assert accept_wants_ano(accept['flags0'], accept['flags1'])
+
+
+def test_the_native_encryption_gate_reads_each_bit() -> None:
+    assert accept_wants_ano(0x01, 0x00)
+    assert not accept_wants_ano(0x00, 0x00)
+    assert not accept_wants_ano(0x05, 0x00)
+    assert not accept_wants_ano(0x01, 0x08)
 
 
 def test_accept_caps_version_for_a_newer_client() -> None:
