@@ -47,6 +47,11 @@ These bite repeatedly:
   `seerdb/server/backends/postgres.py` and the big test modules, a new constant
   or helper with an existing name silently rebinds it, and neither ruff nor
   mypy flags a reassigned constant.
+- **A change to a sync client method goes into its async twin too**, and the
+  other way round (`connection.py` / `aconnection.py`, `cursor.py` /
+  `acursor.py`). `tests/test_sync_async_pairs.py` fails on a change made to
+  one side only. If the difference is meant, record it by running the module
+  (#2919).
 
 ### Tests
 
