@@ -1791,6 +1791,13 @@ If successful, the server returns TTI_RPA with:
 | `AUTH_SC_DB_DOMAIN`     | Database domain                    |
 | `AUTH_SC_SERVICE_NAME`  | Service name                       |
 
+`AUTH_VERSION_NO` is the release packed into one integer (#2097). Before 18c
+its fields are major (8 bits), minor (4), update (8), patch (4) and
+port-specific update (8), so 11.2.0.2.0 is `0x0B200200`. From 18c they are the
+release update's: major (8), update (8), revision (4), increment (8) and
+extension (4), so 23ai's `0x171A2000` is 23.26.2.0.0. `common/tns.py` reads it
+with `format_release` and `release_major`, and packs it with `pack_release`.
+
 **The session's identity is reported here and NOWHERE else (#826).** A client
 exposes `session_id`, `serial_num`, `instance_name`, `db_name`, `db_domain` and
 `service_name` straight from this reply and never queries for them, so a server

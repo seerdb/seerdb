@@ -40,7 +40,12 @@ from seerdb.common.dbobject import (
     served_lob_content,
 )
 from seerdb.common.sqltext import is_plsql
-from seerdb.common.tns import AL16UTF16_CHARSET, ColumnMeta, encode_bfile_locator
+from seerdb.common.tns import (
+    AL16UTF16_CHARSET,
+    ColumnMeta,
+    encode_bfile_locator,
+    pack_release,
+)
 from seerdb.common.tns_consts import (
     FIELD_VERSION_11_2,
     FIELD_VERSION_12_1,
@@ -123,16 +128,6 @@ _BANNER_QUERIES = (
 # The build suffix a banner ends with, what AUTH_VERSION_STRING carries:
 # "- 64bit Production", "- Develop, Learn, and Run for Free".
 _BANNER_SUFFIX = re.compile(r'Release \S+ (- [^\n]+)')
-
-
-def _packed_release(text: str) -> int:
-    """A dotted release as Oracle packs it: the 18c layout from 18 on (major,
-    update, revision, increment, extension), the older one before (#2097)."""
-    parts = [int(part) for part in text.split('.')[:5]]
-    major, a, b, c, d = parts + [0] * (5 - len(parts))
-    if major >= 18:
-        return major << 24 | a << 16 | b << 12 | c << 4 | d
-    return major << 24 | a << 20 | b << 12 | c << 8 | d
 
 
 # A type's id and descriptor for an OCI client's type describe (#2016): the
@@ -584,8 +579,8 @@ class OraclePassthroughBackend:
                 suffix.group(1).encode() if suffix else tier.version_string
             ),
             banner=banner.encode(),
-            release=_packed_release(base),
-            release_full=_packed_release(full),
+            release=pack_release(base),
+            release_full=pack_release(full),
             banner_full=banner_full.encode(),
         )
         return self._release
