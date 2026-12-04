@@ -18,6 +18,7 @@ import uuid
 
 from seerdb.client._conn_logic import (
     _READ,
+    _RECV_RAW,
     SESSION_SHUTDOWN_MESSAGE,
     _ConnectionLogic,
     _pre10_tier_name_for,
@@ -139,7 +140,6 @@ from seerdb.common.tns_consts import (
     TNS_DATA_FLAGS_BEGIN_PIPELINE,
     TNS_DATA_FLAGS_END_OF_REQUEST,
     TNS_DATA_FLAGS_EOF,
-    TNS_DATA_FLAGS_MORE,
     TNS_FETCH_ORIENTATION_CURRENT,
     TNS_GSO_CAN_RECV_ATTENTION,
     TNS_MARKER,
@@ -3538,6 +3538,8 @@ class OracleConnect(_ConnectionLogic):
                         Answer: object = self._next_data_packet(b'', b'')
                     elif isinstance(Intent, _ReadOn):
                         Answer = self._read_continuation(Intent.short)
+                    elif Intent is _RECV_RAW:
+                        Answer = self._sock.recv(self.sdu)
                     else:
                         assert isinstance(Intent, Send)
                         self.send(TNS_DATA, Intent.data)
@@ -4063,60 +4065,14 @@ class OracleConnect(_ConnectionLogic):
     def _pipeline_send_op(
         self, Data: bytes, FinalFlags: int, FirstFlags: int = 0
     ) -> None:
-        # Send one pipelined op's request as DATA packet(s): an oversized op
-        # fragments at the SDU with the 0x0020 "more" flag, the final fragment
-        # carries FinalFlags (END_OF_REQUEST), and the very first packet of the
-        # whole burst additionally carries FirstFlags (BEGIN_PIPELINE).
-        # Under native encryption each fragment is encrypted + MAC'd, so it takes
-        # the plaintext the cipher's padding and MAC leave room for (#1849).
-        Ano = self._ano if self._ano is not None and self._ano.active else None
-        BodyMax = self.sdu - 64 if Ano is not None else self.sdu - 10
-        First = True
-        while len(Data) > BodyMax:
-            Flags = TNS_DATA_FLAGS_MORE | (FirstFlags if First else 0)
-            Chunk = Data[:BodyMax] if Ano is None else Ano.wrap(Data[:BodyMax])
-            self._write(encode_data_packet(Chunk, Flags, self._large_packets))
-            Data = Data[BodyMax:]
-            First = False
-        Flags = FinalFlags | (FirstFlags if First else 0)
-        Chunk = Data if Ano is None else Ano.wrap(Data)
-        self._write(encode_data_packet(Chunk, Flags, self._large_packets))
+        # Send one pipelined op's request as the DATA packet(s) the shared
+        # logic builds (#2919).
+        for Packet in self._pipeline_op_packets(Data, FinalFlags, FirstFlags):
+            self._write(Packet)
 
     def _pipeline_recv_response(self) -> bytes:
-        # Read exactly one op's response (TOKEN + body + EOR) as a single
-        # response unit, buffering any following op responses in self._pending.
-        # The connection's normal recv() coalesces consecutive complete packets
-        # into one blob — fatal here, since each op response must be decoded on
-        # its own — so the pipelined read assembles packets directly and stops
-        # at the first response-final packet.
-        Body = b''
-        while True:
-            if len(self._pending) >= 8:
-                (Flag, Type, Chunk, Rest) = assemble_packet(
-                    self._pending, self.sdu, self._large_packets
-                )
-                if Chunk is not None:
-                    self._pending = Rest if Rest is not None else b''
-                    if Type == TNS_MARKER:
-                        # A pipelined op that errors makes the server interject a
-                        # bare break marker (01 00 01) between op responses — but
-                        # it does NOT wait for a reset and keeps streaming the
-                        # remaining responses, so (unlike #45) skip the marker
-                        # silently and read on to the erroring op's real response.
-                        continue
-                    if self._ano is not None and self._ano.active:
-                        # Each DATA packet is its own encrypt + MAC unit (#437);
-                        # this reader assembles packets itself, so it decrypts
-                        # them itself (#1849).
-                        Chunk = self._ano.unwrap(Chunk)
-                    Body += Chunk
-                    if Flag:
-                        return Body
-                    continue
-            More = self._sock.recv(self.sdu)
-            if not More:
-                raise OperationalError('connection closed during pipeline read')
-            self._pending = self._pending + More
+        # Read exactly one op's response as a single response unit (#2919).
+        return cast(bytes, self._run_io(self._pipeline_reply()))
 
     def _run_pipeline_pipelined(self, pipeline, continue_on_error: bool) -> list:
         # The single-round-trip wire path (#158). Send a begin-pipeline
@@ -4141,16 +4097,8 @@ class OracleConnect(_ConnectionLogic):
         for Data, _Bind in Built[1:]:
             self._pipeline_send_op(Data, TNS_DATA_FLAGS_END_OF_REQUEST)
         self.send(TNS_DATA, End)
-        # Phase 3 — read every op's response before any draining, so no
-        # follow-up TTI_FETCH is interleaved with the queued responses.
-        Raw = []
-        for _Data, Bind in Built:
-            Body = self._pipeline_recv_response()
-            Raw.append(self._decode_pipeline_reply(Body, Bind))
-        # The end-pipeline message (func 200) draws its own terminating
-        # response after the N op responses; read and discard it so the next
-        # call on this connection is not left reading a stale packet.
-        self._pipeline_recv_response()
+        # Phase 3 — read every op's response, and the end-pipeline message's.
+        Raw = cast(list, self._run_io(self._pipeline_replies(Built)))
         # Phase 4 — the line is clean now; drain any query that signalled "more
         # rows" with serial TTI_FETCH calls, then interpret each result.
         Results = []

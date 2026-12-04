@@ -262,3 +262,90 @@ class TestEncryptedPipelineBurst(unittest.TestCase):
         wire, reply = asyncio.run(run())
         self.assertEqual(self._server_reads(wire, server), [(0x1800, b'op one')])
         self.assertEqual(reply, b'reply')
+
+
+class TestThePipelineReader(unittest.TestCase):
+    # Both connections read a burst's replies with the shared reader, each
+    # answering its raw reads with its own transport (#2919): one reply per op,
+    # however the packets arrive, skipping the break marker an erroring op
+    # draws, and then the end-pipeline message's own reply.
+    SDU = 8192
+    FIRST_PART = b'a' * (SDU - 47)  # a full packet: the reply runs on
+
+    def _wire(self) -> bytes:
+        from seerdb.common.tns import (
+            encode_data_packet,
+            encode_marker_body,
+            encode_packet,
+        )
+        from seerdb.common.tns_consts import TNS_MARKER
+
+        return b''.join(
+            [
+                encode_data_packet(self.FIRST_PART, 0),
+                encode_data_packet(b' op one', 0x2000),
+                encode_packet(TNS_MARKER, encode_marker_body(1), self.SDU)[0],
+                encode_data_packet(b'op two', 0x2000),
+                encode_data_packet(b'end of pipeline', 0x2000),
+            ]
+        )
+
+    def _built(self):
+        return [(b'', ['bind one']), (b'', ['bind two'])]
+
+    def _sync(self, wire: bytes):
+        from seerdb.client.connection import OracleConnect
+
+        class _Sock:
+            def __init__(self, data):
+                self.data = data
+
+            def recv(self, n):
+                (piece, self.data) = (self.data[:7], self.data[7:])
+                return piece
+
+        con = OracleConnect()
+        con.sdu = self.SDU
+        con.sock = _Sock(wire)  # type: ignore[assignment]
+        con._decode_pipeline_reply = lambda Body, Bind: (Body, Bind)  # type: ignore[method-assign]
+        return con
+
+    def _async_run(self, wire: bytes):
+        import asyncio
+
+        from seerdb.client.aconnection import AsyncOracleConnect
+
+        async def run():
+            con = AsyncOracleConnect(host='x', port=1, user='u', password='p')
+            con.sdu = self.SDU
+            con._decode_pipeline_reply = lambda Body, Bind: (Body, Bind)  # type: ignore[method-assign]
+            reader = asyncio.StreamReader()
+            con._reader = reader
+            reader.feed_data(wire)
+            reader.feed_eof()
+            return await con._run_io(con._pipeline_replies(self._built()))
+
+        return asyncio.run(run())
+
+    def _expected(self):
+        return [(self.FIRST_PART + b' op one', ['bind one']), (b'op two', ['bind two'])]
+
+    def test_the_sync_connection_reads_each_reply(self):
+        con = self._sync(self._wire())
+        self.assertEqual(
+            con._run_io(con._pipeline_replies(self._built())), self._expected()
+        )
+        self.assertEqual(con._pending, b'')
+
+    def test_the_async_connection_reads_each_reply(self):
+        self.assertEqual(self._async_run(self._wire()), self._expected())
+
+    def test_a_closed_line_mid_reply_is_an_error(self):
+        from seerdb.common.exceptions import OperationalError
+
+        cut = self._wire()[:-5]
+        con = self._sync(cut)
+        with self.assertRaisesRegex(OperationalError, 'closed during pipeline read'):
+            con._run_io(con._pipeline_replies(self._built()))
+        with self.assertRaisesRegex(OperationalError, 'closed during pipeline read'):
+            self._async_run(cut)

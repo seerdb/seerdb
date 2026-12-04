@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 from seerdb.client._conn_logic import (
     _READ,
+    _RECV_RAW,
     SESSION_SHUTDOWN_MESSAGE,
     _ConnectionLogic,
     _pre10_tier_name_for,
@@ -160,7 +161,6 @@ from seerdb.common.tns_consts import (
     TNS_DATA_FLAGS_BEGIN_PIPELINE,
     TNS_DATA_FLAGS_END_OF_REQUEST,
     TNS_DATA_FLAGS_EOF,
-    TNS_DATA_FLAGS_MORE,
     TNS_FETCH_ORIENTATION_CURRENT,
     TNS_GSO_CAN_RECV_ATTENTION,
     TNS_MARKER,
@@ -1563,6 +1563,8 @@ class AsyncOracleConnect(_ConnectionLogic):
                         Answer: object = await self._next_data_packet(b'', b'')
                     elif isinstance(Intent, _ReadOn):
                         Answer = await self._read_continuation(Intent.short)
+                    elif Intent is _RECV_RAW:
+                        Answer = await self._rd.read(self.sdu)
                     else:
                         assert isinstance(Intent, Send)
                         await self.send(TNS_DATA, Intent.data)
@@ -3133,48 +3135,14 @@ class AsyncOracleConnect(_ConnectionLogic):
     async def _pipeline_send_op(
         self, Data: bytes, FinalFlags: int, FirstFlags: int = 0
     ) -> None:
-        # Async copy of OracleConnect._pipeline_send_op (#158), encryption
-        # included (#1849).
-        Ano = self._ano if self._ano is not None and self._ano.active else None
-        BodyMax = self.sdu - 64 if Ano is not None else self.sdu - 10
-        First = True
-        while len(Data) > BodyMax:
-            Flags = TNS_DATA_FLAGS_MORE | (FirstFlags if First else 0)
-            Chunk = Data[:BodyMax] if Ano is None else Ano.wrap(Data[:BodyMax])
-            self._wr.write(encode_data_packet(Chunk, Flags, self._large_packets))
-            Data = Data[BodyMax:]
-            First = False
-        Flags = FinalFlags | (FirstFlags if First else 0)
-        Chunk = Data if Ano is None else Ano.wrap(Data)
-        self._wr.write(encode_data_packet(Chunk, Flags, self._large_packets))
+        # Send one pipelined op's request as the DATA packet(s) the shared
+        # logic builds (#2919).
+        for Packet in self._pipeline_op_packets(Data, FinalFlags, FirstFlags):
+            self._wr.write(Packet)
 
     async def _pipeline_recv_response(self) -> bytes:
-        # Async copy of OracleConnect._pipeline_recv_response (#158): read one
-        # op's response (TOKEN + body + EOR) as a single response unit without
-        # the coalescing recv() does, skipping any interjected break marker.
-        Body = b''
-        while True:
-            if len(self._pending) >= 8:
-                (Flag, Type, Chunk, Rest) = assemble_packet(
-                    self._pending, self.sdu, self._large_packets
-                )
-                if Chunk is not None:
-                    self._pending = Rest if Rest is not None else b''
-                    if Type == TNS_MARKER:
-                        continue
-                    if self._ano is not None and self._ano.active:
-                        # Decrypt per packet, as the sync reader does (#1849).
-                        Chunk = self._ano.unwrap(Chunk)
-                    Body += Chunk
-                    if Flag:
-                        return Body
-                    continue
-            More = await self._rd.read(self.sdu)
-            if not More:
-                from seerdb.common.exceptions import OperationalError
-
-                raise OperationalError('connection closed during pipeline read')
-            self._pending = self._pending + More
+        # Read exactly one op's response as a single response unit (#2919).
+        return cast(bytes, await self._run_io(self._pipeline_reply()))
 
     async def _run_pipeline_pipelined(self, pipeline, continue_on_error: bool) -> list:
         # Async copy of OracleConnect._run_pipeline_pipelined (#158).
@@ -3193,12 +3161,7 @@ class AsyncOracleConnect(_ConnectionLogic):
             await self._pipeline_send_op(Data, TNS_DATA_FLAGS_END_OF_REQUEST)
         await self.send(TNS_DATA, End)
         await self._wr.drain()
-        Raw = []
-        for _Data, Bind in Built:
-            Body = await self._pipeline_recv_response()
-            Raw.append(self._decode_pipeline_reply(Body, Bind))
-        # Discard the trailing end-pipeline (func 200) response.
-        await self._pipeline_recv_response()
+        Raw = cast(list, await self._run_io(self._pipeline_replies(Built)))
         Results = []
         FirstError = None
         Cur = self.cursor()
