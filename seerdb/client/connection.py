@@ -325,44 +325,15 @@ def _decode_aq_enq(Packet: bytes, Form: str = '') -> bytes:
 import re as _re
 
 
-def _aq_error_info(Packet: bytes, Form: str = '') -> tuple[int, str | None]:
-    # The ORA code and message of an AQ error (TTI_OER) reply, read by the codec
-    # as every other error is, its whole message included (#2474); a native
-    # session's in its form's status (#2805).
-    if Form == 'oci':
-        from seerdb.common.exceptions import DataError
-        from seerdb.common.tns import decode_oci11_status
-
-        try:
-            Status = decode_oci11_status(Packet, Executed=False)
-        except DataError:
-            # Not a native status: the caller says the response was unexpected.
-            return (0, None)
-        return (Status['error_code'], Status['message'])
-    if Form == 'o9i':
-        from seerdb.common.tns import _o9i_oall8_status_fields
-
-        Fields = _o9i_oall8_status_fields(Packet)
-        return (Fields['code'], Fields['message_text']) if Fields else (0, None)
-    if Form == 'o8i':
-        from seerdb.common.tns import _o8i_status_strict
-
-        Fields = _o8i_status_strict(Packet)
-        if not Fields:
-            return (0, None)
-        Text = bytes(Fields.get('message') or b'').rstrip(b'\x00\n')
-        return (Fields['code'], Text.decode('latin-1', 'replace') or None)
-    return decode_error_reply(Packet)
-
-
 def _aq_oer_code(Packet: bytes, Form: str = '') -> int:
-    return _aq_error_info(Packet, Form)[0]
+    # The ORA code of an AQ error reply, read in the session's form (#2805).
+    return decode_error_reply(Packet, Form)[0]
 
 
 def _aq_raise(Packet: bytes, Form: str = '') -> None:
     from seerdb.common.exceptions import from_ora_code
 
-    (Code, Msg) = _aq_error_info(Packet, Form)
+    (Code, Msg) = decode_error_reply(Packet, Form)
     if Code:
         raise from_ora_code(Code)(Msg or f'ORA-{Code:05d}', code=Code)
     raise DatabaseError(f'unexpected AQ response 0x{Packet[:1].hex()}')
