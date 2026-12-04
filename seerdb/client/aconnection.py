@@ -112,6 +112,7 @@ from seerdb.common.tns import (
     decode_8i_server_version,
     decode_lobops_locator,
     decode_packet,
+    decode_refuse_code,
     decode_token_pro,
     decode_token_rpa,
     decode_token_rpa_oci,
@@ -1265,9 +1266,7 @@ class AsyncOracleConnect(_ConnectionLogic):
                     # Mirror OracleConnect: a refusal is terminal, so raise the
                     # listener's ORA error rather than return a half-open
                     # connection. See connection.py for the full note.
-                    from seerdb.client.connection import _parse_refuse_code
-
-                    Code = _parse_refuse_code(Packet)
+                    Code = decode_refuse_code(Packet)
                     self._listener_refused = True
                     await self.disconnect()
                     if Code:

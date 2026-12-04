@@ -21899,6 +21899,46 @@ def encode_refuse_body(UserReason: int, SystemReason: int, Data: bytes) -> bytes
     )
 
 
+def encode_refuse_descriptor(
+    Code: int, Vsnnum: int, *, Cause: int | None = None
+) -> bytes:
+    """The descriptor a listener's TNS_REFUSE carries, refusing with ORA-``Code``.
+
+    ``Vsnnum`` is the listener's release as it writes it. A refusal for a service
+    or an instance it doesn't serve (10g to 23ai Free, #2471) names the error
+    twice. One for a descriptor it can't parse (11g XE and 23ai Free, #2916)
+    leads with ERR=, has no TMP=, and stacks ``Cause`` under it; the listeners
+    also quote the descriptor in that error's ARGS, which this leaves out, as no
+    client reads it."""
+    if Cause is None:
+        text = (
+            f'(DESCRIPTION=(TMP=)(VSNNUM={Vsnnum})(ERR={Code})'
+            f'(ERROR_STACK=(ERROR=(CODE={Code})(EMFI=4))))'
+        )
+    else:
+        text = (
+            f'(DESCRIPTION=(ERR={Code})(VSNNUM={Vsnnum})'
+            f'(ERROR_STACK=(ERROR=(CODE={Code})(EMFI=4))'
+            f'(ERROR=(CODE={Cause})(EMFI=1))))'
+        )
+    return text.encode('ascii')
+
+
+# Both ERR= and CODE= carry the listener's refusal reason (12514: the service
+# isn't registered).
+_REFUSE_CODE_RE = re.compile(rb'(?:ERR|CODE)=(\d+)')
+
+
+def decode_refuse_code(Packet: bytes) -> int | None:
+    """The ORA code a TNS_REFUSE's descriptor carries, or None if it has none
+    (:func:`encode_refuse_descriptor`'s inverse). The first non-zero one wins:
+    some listeners write ``ERR=0`` and the real code in a later ``CODE=``."""
+    for Digits in _REFUSE_CODE_RE.findall(Packet):
+        if int(Digits):
+            return int(Digits)
+    return None
+
+
 def split_connect(Data: bytes) -> tuple[bytes, bytes | None]:
     # A CONNECT body, split for the wire. A server reads at most
     # TNS_MAX_CONNECT_DATA bytes of connect data from the CONNECT packet; given
