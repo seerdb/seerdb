@@ -224,9 +224,9 @@ def fv2_raise_for_error(
     (err_code, message) = decode_fv2_oer_error(packet)
     benign = (0, ORA_NO_DATA_FOUND) if end_of_fetch_ok else (0,)
     if err_code and err_code not in benign:
-        from seerdb.common.exceptions import from_ora_code
+        from seerdb.common.exceptions import ora_error
 
-        exc = from_ora_code(err_code)(message or f'ORA-{err_code:05d}', code=err_code)
+        exc = ora_error(err_code, message)
         # 9i's status says where in the statement the error is, as 10g+ does;
         # 8i's does not (#719), so only the 9i dialect asks (#2263).
         exc.offset = decode_fv2_error_position(packet) if with_offset else 0
@@ -854,9 +854,9 @@ class Fv2Dialect:
 def _raise_terminal(err_code: int) -> None:
     # Raise the ORA error carried by a terminal status (not success / no-data).
     if err_code and err_code not in (0, ORA_NO_DATA_FOUND):
-        from seerdb.common.exceptions import from_ora_code
+        from seerdb.common.exceptions import ora_error
 
-        raise from_ora_code(err_code)(f'ORA-{err_code:05d}', code=err_code)
+        raise ora_error(err_code)
 
 
 def _8i_fetch_ended(terminal: bytes) -> bool:
@@ -883,9 +883,9 @@ def _9i_oall8_fetch_ended(terminal: bytes) -> bool:
 def _raise_ora(err_code: int, message: str | None) -> None:
     # Raise a mapped ORA error from a decoded (code, message) pair.
     if err_code:
-        from seerdb.common.exceptions import from_ora_code
+        from seerdb.common.exceptions import ora_error
 
-        raise from_ora_code(err_code)(message or f'ORA-{err_code:05d}', code=err_code)
+        raise ora_error(err_code, message)
 
 
 class Oall8Dialect:
@@ -1052,11 +1052,9 @@ class Oall8Dialect:
             self._finished(self._cursor_id(packet))
             (err_code, message) = self._terminal_error(packet)
             if err_code:
-                from seerdb.common.exceptions import from_ora_code
+                from seerdb.common.exceptions import ora_error
 
-                exc = from_ora_code(err_code)(
-                    message or f'ORA-{err_code:05d}', code=err_code
-                )
+                exc = ora_error(err_code, message)
                 exc.offset = self._error_offset(packet)  # #2263
                 raise exc
             from seerdb.common.exceptions import DatabaseError
@@ -2514,13 +2512,11 @@ class Oci11Dialect(Oall8Dialect):
         if reply[:1] == bytes([TTI_OER]):
             self._finished(self._cursor_id(reply))
             (err_code, message) = self._terminal_error(reply)
-            from seerdb.common.exceptions import DatabaseError, from_ora_code
+            from seerdb.common.exceptions import DatabaseError, ora_error
 
             if not err_code:
                 raise DatabaseError('Oracle 11g rejected the query (no ORA code)')
-            exc = from_ora_code(err_code)(
-                message or f'ORA-{err_code:05d}', code=err_code
-            )
+            exc = ora_error(err_code, message)
             exc.offset = self._error_offset(reply)
             raise exc
         return decode_oci11_describe(reply)
@@ -3045,12 +3041,9 @@ class Oci11Dialect(Oall8Dialect):
         status = self._status(packet, executed=False)
         self._finished(status.get('cursor', 0))
         if status.get('error_code'):
-            from seerdb.common.exceptions import from_ora_code
+            from seerdb.common.exceptions import ora_error
 
-            exc = from_ora_code(status['error_code'])(
-                status.get('message') or f'ORA-{status["error_code"]:05d}',
-                code=status['error_code'],
-            )
+            exc = ora_error(status['error_code'], status.get('message'))
             exc.offset = status.get('error_pos', 0)
             raise exc
         if columns is None:

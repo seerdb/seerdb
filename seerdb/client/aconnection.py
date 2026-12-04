@@ -1193,7 +1193,7 @@ class AsyncOracleConnect(_ConnectionLogic):
                         case p if p == TTI_OER:
                             from seerdb.common.exceptions import (
                                 DatabaseError,
-                                from_ora_code,
+                                ora_error,
                             )
                             from seerdb.common.tns import decode_packet
 
@@ -1211,9 +1211,7 @@ class AsyncOracleConnect(_ConnectionLogic):
                                 ErrCode = Result[1]
                                 Message = Result[5] if len(Result) > 5 else None
                             if ErrCode and ErrCode not in (0, ORA_NO_DATA_FOUND):
-                                raise from_ora_code(ErrCode)(
-                                    Message or f'ORA-{ErrCode:05d}', code=ErrCode
-                                )
+                                raise ora_error(ErrCode, Message)
                             if getattr(self, '_o3_phase', 0) in (2, 3) and isinstance(
                                 self._dialect, Fv2Dialect
                             ):
@@ -1270,11 +1268,10 @@ class AsyncOracleConnect(_ConnectionLogic):
                     self._listener_refused = True
                     await self.disconnect()
                     if Code:
-                        from seerdb.common.exceptions import from_ora_code
+                        from seerdb.common.exceptions import ora_error
 
-                        raise from_ora_code(Code)(
-                            f'ORA-{Code:05d}: connection refused by the listener',
-                            code=Code,
+                        raise ora_error(
+                            Code, f'ORA-{Code:05d}: connection refused by the listener'
                         )
                     raise OperationalError(
                         'connection refused by the listener during login'
@@ -2923,7 +2920,7 @@ class AsyncOracleConnect(_ConnectionLogic):
         """Change the connected user's password (#21). Async mirror of
         `OracleConnect.changepassword` — same single TTI_AUTH password-change
         call reusing the login session key, same error behaviour."""
-        from seerdb.common.exceptions import from_ora_code
+        from seerdb.common.exceptions import ora_error
 
         if self._native11:
             # The server refuses a password change on a DRCP session (#2466).
@@ -2980,7 +2977,7 @@ class AsyncOracleConnect(_ConnectionLogic):
         ErrCode = Result[1] if isinstance(Result, tuple) and len(Result) > 1 else 0
         if ErrCode and ErrCode not in (0, ORA_NO_DATA_FOUND):
             Message = Result[5] if len(Result) > 5 else None
-            raise from_ora_code(ErrCode)(Message or f'ORA-{ErrCode:05d}', code=ErrCode)
+            raise ora_error(ErrCode, Message)
         self.password = new_password
 
     # ----- teardown -----

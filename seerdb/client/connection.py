@@ -272,11 +272,11 @@ def _tpc_error_info(Packet: bytes) -> tuple[int, str | None]:
 
 def _raise_tpc_error(Packet: bytes) -> NoReturn:
     # A TPC op that failed: raise the matching exception.
-    from seerdb.common.exceptions import from_ora_code
+    from seerdb.common.exceptions import ora_error
 
     (Code, Msg) = _tpc_error_info(Packet)
     if Code:
-        raise from_ora_code(Code)(Msg or f'ORA-{Code:05d}', code=Code)
+        raise ora_error(Code, Msg)
     raise DatabaseError(f'unexpected TPC response 0x{Packet[:1].hex()}')
 
 
@@ -331,11 +331,11 @@ def _aq_oer_code(Packet: bytes, Form: str = '') -> int:
 
 
 def _aq_raise(Packet: bytes, Form: str = '') -> None:
-    from seerdb.common.exceptions import from_ora_code
+    from seerdb.common.exceptions import ora_error
 
     (Code, Msg) = decode_error_reply(Packet, Form)
     if Code:
-        raise from_ora_code(Code)(Msg or f'ORA-{Code:05d}', code=Code)
+        raise ora_error(Code, Msg)
     raise DatabaseError(f'unexpected AQ response 0x{Packet[:1].hex()}')
 
 
@@ -1794,7 +1794,7 @@ class OracleConnect(_ConnectionLogic):
                             logger.debug('handle_login: recv OER')
                             from seerdb.common.exceptions import (
                                 DatabaseError,
-                                from_ora_code,
+                                ora_error,
                             )
                             from seerdb.common.tns import decode_packet
 
@@ -1816,9 +1816,7 @@ class OracleConnect(_ConnectionLogic):
                                 ErrCode = Result[1]
                                 Message = Result[5] if len(Result) > 5 else None
                             if ErrCode and ErrCode not in (0, ORA_NO_DATA_FOUND):
-                                raise from_ora_code(ErrCode)(
-                                    Message or f'ORA-{ErrCode:05d}', code=ErrCode
-                                )
+                                raise ora_error(ErrCode, Message)
                             if getattr(self, '_o3_phase', 0) in (2, 3) and isinstance(
                                 self._dialect, Fv2Dialect
                             ):
@@ -1884,11 +1882,10 @@ class OracleConnect(_ConnectionLogic):
                     # on the next call. The listener's ORA code (e.g. 12514, the
                     # service is not registered) is in the refuse body.
                     if Code:
-                        from seerdb.common.exceptions import from_ora_code
+                        from seerdb.common.exceptions import ora_error
 
-                        raise from_ora_code(Code)(
-                            f'ORA-{Code:05d}: connection refused by the listener',
-                            code=Code,
+                        raise ora_error(
+                            Code, f'ORA-{Code:05d}: connection refused by the listener'
                         )
                     raise OperationalError(
                         'connection refused by the listener during login'
@@ -3596,7 +3593,7 @@ class OracleConnect(_ConnectionLogic):
         from seerdb.common.exceptions import (
             InterfaceError,
             NotSupportedError,
-            from_ora_code,
+            ora_error,
         )
 
         if self._native11:
@@ -3655,7 +3652,7 @@ class OracleConnect(_ConnectionLogic):
         ErrCode = Result[1] if isinstance(Result, tuple) and len(Result) > 1 else 0
         if ErrCode and ErrCode not in (0, ORA_NO_DATA_FOUND):
             Message = Result[5] if len(Result) > 5 else None
-            raise from_ora_code(ErrCode)(Message or f'ORA-{ErrCode:05d}', code=ErrCode)
+            raise ora_error(ErrCode, Message)
         self.password = new_password
 
     def close(self) -> None:
@@ -4023,7 +4020,7 @@ class OracleConnect(_ConnectionLogic):
     def _function_reply(self, Packet: bytes, Decode) -> tuple:
         # A call's reply: TTI_RPA and the return parameters ``Decode`` reads,
         # the status last, or the status alone, the server's error raised.
-        from seerdb.common.exceptions import from_ora_code
+        from seerdb.common.exceptions import ora_error
 
         if Packet[:1] == bytes([TTI_RPA]):
             Result = Decode(Packet[1:])
@@ -4032,7 +4029,7 @@ class OracleConnect(_ConnectionLogic):
             (Result, Status) = ((), Packet)
         (Code, Message) = decode_error_reply(Status)
         if Code:
-            raise from_ora_code(Code)(Message or f'ORA-{Code:05d}', code=Code)
+            raise ora_error(Code, Message)
         if not Result:
             raise DatabaseError(f'unexpected reply 0x{Packet[:1].hex()}')
         return Result

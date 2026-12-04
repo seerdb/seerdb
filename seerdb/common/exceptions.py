@@ -177,6 +177,13 @@ def from_ora_code(code: int) -> type[DatabaseError]:
     return _ORA_CODE_TO_CLASS.get(code, DatabaseError)
 
 
+def ora_error(code: int, message: str | None = None) -> DatabaseError:
+    """The exception a server's ORA-``code`` raises: its PEP 249 class
+    (:func:`from_ora_code`), with the server's message, or ``ORA-NNNNN`` when
+    it sent none."""
+    return from_ora_code(code)(message or f'ORA-{code:05d}', code=code)
+
+
 def connection_closed(during: str) -> OperationalError:
     """The error a call raises when a receive finds the connection closed mid-call
     (#2656), worded as python-oracledb's DPY-4011. ``during`` names the call."""
