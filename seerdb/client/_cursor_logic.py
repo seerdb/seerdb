@@ -23,7 +23,7 @@ from seerdb.common.datatypes import Var
 from seerdb.common.exceptions import (
     NotSupportedError,
     ProgrammingError,
-    from_ora_code,
+    ora_error,
 )
 from seerdb.common.exceptions import (
     Warning as DbWarning,
@@ -334,7 +334,7 @@ class _CursorLogic:
         Out = []
         for E in getattr(self, '_batcherrors', []):
             Code = E.get('code')
-            Exc = from_ora_code(Code)(E.get('message') or f'ORA-{Code:05d}', code=Code)
+            Exc = ora_error(Code, E.get('message'))
             Exc.offset = E.get('offset')
             Out.append(Exc)
         return Out

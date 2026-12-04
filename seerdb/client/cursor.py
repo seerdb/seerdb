@@ -30,7 +30,7 @@ from seerdb.common.exceptions import (
     NotSupportedError,
     ProgrammingError,
     compilation_warning,
-    from_ora_code,
+    ora_error,
 )
 from seerdb.common.sqltext import (
     bind_placeholders,
@@ -386,8 +386,7 @@ class Cursor(_CursorLogic):
             # statement, neither of which says anything (#998).
             if isinstance(RetFormat, tuple) and isinstance(RetFormat[0], int):
                 self._rowcount = RetFormat[0]
-            Detail = Message or f'ORA-{OraCode:05d}'
-            Exc = from_ora_code(OraCode)(Detail, code=OraCode)
+            Exc = ora_error(OraCode, Message)
             # oracledb parity: the 0-based character offset of the error in the
             # statement text, for a parse/bind error (0 when the server reports none).
             Exc.offset = ErrorOffset

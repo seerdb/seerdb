@@ -320,7 +320,7 @@ class _ConnectionLogic:
         "session has been terminated" IN the reply; ping used to read the reply
         and drop it, so a killed session pinged healthy and a pool handed it out
         (python-oracledb raises there). Shared by the sync and async ping."""
-        from seerdb.common.exceptions import from_ora_code
+        from seerdb.common.exceptions import ora_error
 
         # Only a decoded status carries an int code in slot 1. A clean reply can
         # come back in the (done, accumulator) shape instead, whose slot 1 is the
@@ -328,7 +328,7 @@ class _ConnectionLogic:
         Code = Result[1] if isinstance(Result, tuple) and len(Result) > 1 else 0
         if isinstance(Code, int) and Code:
             Msg = Result[5] if isinstance(Result, tuple) and len(Result) > 5 else None
-            raise from_ora_code(Code)(Msg or f'ORA-{Code:05d}', code=Code)
+            raise ora_error(Code, Msg)
 
     def _pre10_login_error(self, Packet: bytes) -> tuple[int, str | None]:
         """The ORA code and message of the status refusing an 8i or 9i login,
@@ -395,7 +395,7 @@ class _ConnectionLogic:
         # generator, driven as a dialect's calls are; its refusal is raised as
         # the login's would be.
         from seerdb.client.dialect import RECV, Send
-        from seerdb.common.exceptions import InterfaceError, from_ora_code
+        from seerdb.common.exceptions import InterfaceError, ora_error
         from seerdb.common.tns import (
             PRE10_PASSWORD_MAX,
             encode_pre10_chgpwd,
@@ -408,9 +408,7 @@ class _ConnectionLogic:
             # OCI 9.2 refuses a longer new password itself, with this code, and
             # sends nothing. Sent, a 1500-character one made 8.1.7 end the
             # session (TNS-12572), where 9.2 refuses it.
-            raise from_ora_code(988)(
-                'ORA-00988: missing or invalid password(s)', code=988
-            )
+            raise ora_error(988, 'ORA-00988: missing or invalid password(s)')
         if isinstance(self._dialect, O8iDialect):
             (Form, Pairs) = ('o8i', self._auth_info_pairs())
         elif getattr(self, '_o3_oall8', False):
@@ -438,7 +436,7 @@ class _ConnectionLogic:
             pre10_chgpwd_status(received[1], Thin=Form == 'thin')
         )
         if Code:
-            raise from_ora_code(Code)(Message or f'ORA-{Code:05d}', code=Code)
+            raise ora_error(Code, Message)
 
     def _oall8_oauth(self, Packet: bytes) -> bytes:
         # Native 9i OALL8 O3LOGON phase two: recover the session key, DES-encrypt
@@ -885,7 +883,7 @@ class _ConnectionLogic:
         # A direct path call's reply: its return parameters, then the status.
         # A failure the server reports comes as the status alone, its ORA code
         # raised here. A PREPARE's reply gives the columns and the load's cursor.
-        from seerdb.common.exceptions import DatabaseError, from_ora_code
+        from seerdb.common.exceptions import DatabaseError, ora_error
         from seerdb.common.tns import (
             decode_direct_path_prepare_reply,
             decode_direct_path_reply,
@@ -902,7 +900,7 @@ class _ConnectionLogic:
             Rest = decode_direct_path_reply(Packet[1:])
         (Code, Message) = decode_error_reply(Rest)
         if Code:
-            raise from_ora_code(Code)(Message or f'ORA-{Code:05d}', code=Code)
+            raise ora_error(Code, Message)
         if Prepare and not Returned:
             raise DatabaseError(
                 f'unexpected direct path PREPARE reply 0x{Packet[:1].hex()}'
@@ -1759,12 +1757,12 @@ class _ConnectionLogic:
         # immediately after a PL/SQL execute — the case that desynced the temp
         # LOB write following a temp-LOB-bind exec). `Amount`: the request sent
         # one, which the reply echoes after the locator (#2803).
-        from seerdb.common.exceptions import from_ora_code
+        from seerdb.common.exceptions import ora_error
         from seerdb.common.tns import decode_lobops_oer
 
         (ErrCode, Message) = decode_lobops_oer(Packet, self.field_version, Amount)
         if ErrCode and ErrCode not in (0, ORA_NO_DATA_FOUND):
-            raise from_ora_code(ErrCode)(Message or f'ORA-{ErrCode:05d}', code=ErrCode)
+            raise ora_error(ErrCode, Message)
 
 
 def _pre10_tier_name_for(Dialect) -> str:
