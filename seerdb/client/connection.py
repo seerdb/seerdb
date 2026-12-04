@@ -74,6 +74,7 @@ from seerdb.common.sqltext import (
 from seerdb.common.tns import (
     _DECODE_RPA_PARAMS,
     _DTY_8I,
+    accept_wants_ano,
     assemble_packet,
     decode_8i_server_version,
     decode_accept_body,
@@ -531,8 +532,7 @@ def _parse_accept(packet: bytes) -> dict[str, Any]:
     # server's flags2 HAS_END_OF_RESPONSE bit; an accept without flags2 never
     # has it, so the connection behaves exactly as it does without it. `ano`
     # is whether the server expects the native-encryption negotiation before
-    # the PRO (#437): ACFL0 bit 0 set, bit 2 clear, ACFL1 bit 3 clear, as a
-    # real client gates it.
+    # the PRO (#437), as common's accept_wants_ano reads the connect flags.
     try:
         accept = decode_accept_body(packet)
     except IndexError:
@@ -542,8 +542,7 @@ def _parse_accept(packet: bytes) -> dict[str, Any]:
     accept['eor'] = accept['version'] >= TNS_VERSION_MIN_OOB_CHECK and bool(
         accept['flags2'] & TNS_ACCEPT_FLAG_HAS_END_OF_RESPONSE
     )
-    (flags0, flags1) = (accept['flags0'], accept['flags1'])
-    accept['ano'] = bool(flags0 & 0x01) and not flags0 & 0x04 and not flags1 & 0x08
+    accept['ano'] = accept_wants_ano(accept['flags0'], accept['flags1'])
     return accept
 
 

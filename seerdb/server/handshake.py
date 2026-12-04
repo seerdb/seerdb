@@ -70,6 +70,7 @@ from seerdb.common.tns_consts import (
     FIELD_VERSION_23_1,
     RCAP_TZ,
     TNS_ACCEPT,
+    TNS_ACCEPT_FLAG0_ANO,
     TNS_ACCEPT_FLAG_HAS_END_OF_RESPONSE,
     TNS_DATA,
     TNS_GSO_CAN_RECV_ATTENTION,
@@ -150,7 +151,9 @@ def server_tns_version(field_version: int) -> int:
 # real SDU / TDU as ub4s and zeroes the 16-bit pair, and a client reads flags2
 # only at >= 318, so at 316 it stays zero and no end-of-response is advertised.
 _ACCEPT_NT_CHARS = 0x0100
-_ACCEPT_FLAGS0 = 0x41
+# The first connect-flag byte takes the native-encryption negotiation (§33.5),
+# so a client runs it (accept_wants_ano); its 0x40 is as captured.
+_ACCEPT_FLAGS0 = 0x40 | TNS_ACCEPT_FLAG0_ANO
 _ACCEPT_FLAGS1 = 0x41
 _ACCEPT_LARGE_FLAGS1 = 0x01
 _DEFAULT_TDU = 0xFFFF

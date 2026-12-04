@@ -441,7 +441,7 @@ The server responds with TNS_ACCEPT. Its body opens with sixteen bytes every ver
 | 14 | connect flags 0 |
 | 15 | connect flags 1 |
 
-The client negotiates native network encryption (§33) when flags 0 has bit 0 set and bit 2 clear and flags 1 has bit 3 clear. Eight zero bytes follow the sixteen. A ≥315 accept goes on with the ub4 SDU and TDU, a byte, and the ub4 flags2 word (§2.6). The negotiated SDU is used for all subsequent packet fragmentation. `seerdb/common/tns.py` holds the layout as schemas (`encode_accept_body` / `decode_accept_body`); the client and the Mirror both go through them.
+The client negotiates native network encryption (§33) when flags 0 has bit 0 set and bit 2 clear and flags 1 has bit 3 clear (`accept_wants_ano`). Eight zero bytes follow the sixteen. A ≥315 accept goes on with the ub4 SDU and TDU, a byte, and the ub4 flags2 word (§2.6). The negotiated SDU is used for all subsequent packet fragmentation. `seerdb/common/tns.py` holds the layout as schemas (`encode_accept_body` / `decode_accept_body`); the client and the Mirror both go through them.
 
 ### 2.3 TNS_REFUSE (Server -> Client)
 

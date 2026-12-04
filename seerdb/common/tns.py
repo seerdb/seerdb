@@ -202,6 +202,9 @@ from seerdb.common.tns_consts import (
     RCAP_TTC,
     RCAP_TTC_32K,
     RCAP_TTC_ZERO_COPY,
+    TNS_ACCEPT_FLAG0_ANO,
+    TNS_ACCEPT_FLAG0_NO_ANO,
+    TNS_ACCEPT_FLAG1_NO_ANO,
     TNS_AL8I4_ARRAY_DML_ROWCOUNTS,
     TNS_APP_CONTEXT_FLAG_CLEAR,
     TNS_APP_CONTEXT_FLAG_SET,
@@ -22049,6 +22052,17 @@ def decode_accept_body(Body: bytes) -> dict[str, Any]:
             (Flags2, Rest) = _ACCEPT_FLAGS2_FROM_THIN(Rest)
             Values['flags2'] = Flags2['flags2']
     return Values
+
+
+def accept_wants_ano(Flags0: int, Flags1: int) -> bool:
+    """Whether an ACCEPT with these connect flags expects the native network
+    encryption negotiation before the PRO (#437, PROTOCOL.md §33.1), as a real
+    client gates it."""
+    return (
+        bool(Flags0 & TNS_ACCEPT_FLAG0_ANO)
+        and not Flags0 & TNS_ACCEPT_FLAG0_NO_ANO
+        and not Flags1 & TNS_ACCEPT_FLAG1_NO_ANO
+    )
 
 
 def encode_dictionary_pig(Dictionary: dict) -> bytes:
