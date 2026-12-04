@@ -11,7 +11,7 @@ from seerdb.client._conn_logic import (
     refuse_pre10_cursor_in_bind,
     temp_lobs_available,
 )
-from seerdb.client._cursor_logic import _CursorLogic, _touched_rowid
+from seerdb.client._cursor_logic import _CursorLogic, _lob_var_payload, _touched_rowid
 from seerdb.client.cursor import (
     _assign_out_binds,
     _assign_return_binds,
@@ -37,7 +37,6 @@ from seerdb.common.exceptions import (
     DatabaseError,
     InterfaceError,
     NotSupportedError,
-    ProgrammingError,
     compilation_warning,
     ora_error,
 )
@@ -48,8 +47,6 @@ from seerdb.common.tns_consts import (
     ORA_ARRAY_DML_ERRORS,
     ORA_NO_DATA_FOUND,
     TNS_OER_WARN_COMPILATION_ERROR,
-    TNS_TYPE_BLOB,
-    TNS_TYPE_CLOB,
 )
 
 
@@ -170,35 +167,25 @@ class AsyncCursor(_CursorLogic):
         return Promoted
 
     async def _promote_lob_var_binds(self, Bind: list) -> list:
-        # Async equivalent of Cursor._promote_lob_var_binds (#902): a CLOB / BLOB
-        # bound through a Var rides as a temp-LOB locator, so promote each such
-        # Var's non-NULL value to a server temp LOB. A NULL Var keeps its typed
-        # form (a LOB bind OAC + NULL value). 12c+ only.
+        # Async equivalent of Cursor._promote_lob_var_binds (#902): promote
+        # each CLOB / BLOB Var's non-NULL value to a server temp LOB
+        # (_lob_var_payload). 12c+ only.
         Conn = self._connection
         if not temp_lobs_available(Conn) or not Bind:
             return Bind
         Out: list = []
         for V in Bind:
-            if (
-                isinstance(V, Var)
-                and not V.is_array
-                and V.dbtype.tns_type in (TNS_TYPE_CLOB, TNS_TYPE_BLOB)
-                and V._value is not None
-            ):
-                IsBlob = V.dbtype.tns_type == TNS_TYPE_BLOB
-                Locator = await Conn.create_temp_lob(is_blob=IsBlob)
-                Payload = (
-                    bytes(V._value)
-                    if isinstance(V._value, (bytes, bytearray))
-                    else str(V._value)
-                )
-                if Payload:
-                    await Conn.write_temp_lob(Locator, Payload, is_blob=IsBlob)
-                # The Var rides on the marker so an IN OUT LOB bind still has a
-                # type to decode against and a place to land (#978).
-                Out.append(TempLob(Locator, IsBlob, V))
-            else:
+            Promoted = _lob_var_payload(V)
+            if Promoted is None:
                 Out.append(V)
+                continue
+            (IsBlob, Payload) = Promoted
+            Locator = await Conn.create_temp_lob(is_blob=IsBlob)
+            if Payload:
+                await Conn.write_temp_lob(Locator, Payload, is_blob=IsBlob)
+            # The Var rides on the marker so an IN OUT LOB bind still has a
+            # type to decode against and a place to land (#978).
+            Out.append(TempLob(Locator, IsBlob, V))
         return Out
 
     async def _run(
@@ -643,29 +630,25 @@ class AsyncCursor(_CursorLogic):
 
     # --- Server-side scroll window helpers (#181), see seerdb.client.cursor.Cursor ---
 
+    async def _scroll_to(self, Orientation: int, Desired: int) -> None:
+        # Re-execute the open scrollable cursor at a position and take its batch
+        # as the buffer (#181).
+        Rows, Eof, ServerRowCount = await self._connection.scroll_fetch(
+            self._scroll_cursor_id,
+            Orientation,
+            Desired,
+            self._scroll_rowformat,
+            Fetch=max(int(self.arraysize), 1),
+            PrevRow=self._scroll_prev_row(),
+        )
+        self._scroll_landed(await self._resolve_rows(Rows), Eof, ServerRowCount)
+
     async def _scroll_refill(self) -> None:
         # Continue with orient CURRENT at the next absolute row (oracledb fetches
         # every batch as a positioned scroll re-execute, not a TTI_FETCH — #181).
         from seerdb.common.tns_consts import TNS_FETCH_ORIENTATION_CURRENT
 
-        Conn = self._connection
-        Size = max(int(self.arraysize), 1)
-        Prev = self._scroll_prev_row()
-        Rows, Eof, ServerRowCount = await Conn.scroll_fetch(
-            self._scroll_cursor_id,
-            TNS_FETCH_ORIENTATION_CURRENT,
-            self._scroll_consumed + 1,
-            self._scroll_rowformat,
-            Fetch=Size,
-            PrevRow=Prev,
-        )
-        Batch = await self._resolve_rows(Rows)
-        self._scroll_note(Batch)
-        self._rows = Batch
-        # _scroll_set_window resets to empty for an off-the-end batch so a later
-        # scroll() can't buffer-hit a stale window (mirrors sync).
-        self._scroll_set_window(ServerRowCount, len(Batch))
-        self._scroll_eof = Eof or not Batch
+        await self._scroll_to(TNS_FETCH_ORIENTATION_CURRENT, self._scroll_consumed + 1)
 
     async def fetchone(self) -> tuple | None:
         self._check_open()
@@ -756,56 +739,11 @@ class AsyncCursor(_CursorLogic):
         return self._scroll_buffered(value, mode)
 
     async def _scroll_server(self, value: int, mode: str) -> None:
-        from seerdb.common.tns_consts import (
-            TNS_FETCH_ORIENTATION_ABSOLUTE,
-            TNS_FETCH_ORIENTATION_FIRST,
-            TNS_FETCH_ORIENTATION_LAST,
-            TNS_FETCH_ORIENTATION_RELATIVE,
-        )
-
-        if mode == 'relative':
-            Orientation = TNS_FETCH_ORIENTATION_RELATIVE
-            Desired = self._scroll_consumed + value
-        elif mode == 'absolute':
-            Orientation = TNS_FETCH_ORIENTATION_ABSOLUTE
-            Desired = value
-        elif mode == 'first':
-            Orientation = TNS_FETCH_ORIENTATION_FIRST
-            Desired = 1
-        elif mode == 'last':
-            Orientation = TNS_FETCH_ORIENTATION_LAST
-            Desired = 0
-        else:
-            raise ProgrammingError(f'invalid scroll mode: {mode!r}')
-        if mode in ('relative', 'absolute') and Desired < 1:
-            raise IndexError('scroll operation would leave the result set')
-        if mode != 'last' and self._scroll_buf_min <= Desired < self._scroll_buf_max:
-            self._row_index = Desired - self._scroll_buf_min
-            self._scroll_consumed = Desired - 1
-            return
-        Conn = self._connection
-        Size = max(int(self.arraysize), 1)
-        Prev = self._scroll_prev_row()
-        Rows, Eof, ServerRowCount = await Conn.scroll_fetch(
-            self._scroll_cursor_id,
-            Orientation,
-            Desired,
-            self._scroll_rowformat,
-            Fetch=Size,
-            PrevRow=Prev,
-        )
-        Batch = await self._resolve_rows(Rows)
-        self._scroll_note(Batch)
-        if not Batch:
-            self._rows = []
-            self._scroll_buf_min = self._scroll_buf_max = 0
-            self._scroll_consumed = 0
-            self._row_index = 0
-            self._scroll_eof = True
-            return
-        self._rows = Batch
-        self._scroll_set_window(ServerRowCount, len(Batch))
-        self._scroll_eof = Eof
+        # #181 server-side scroll: satisfied from the current buffer when it
+        # holds the target, else a re-execute of the open cursor there.
+        Target = self._scroll_target(value, mode)
+        if Target is not None:
+            await self._scroll_to(*Target)
 
     # ----- async iteration -----
 
