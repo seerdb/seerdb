@@ -2365,8 +2365,10 @@ class TestTnsCommandDecoders(unittest.TestCase):
                 0,
             ]
         )
-        SessKey = b'10A73E6DA30B6CA5ADDD1EEC0B3981E152CB6CDCA6386ED6DA2B547E0EBB2D631D839CE846EC6DEF156EC12F6465161C'
-        Salt = b'B03145C7EF60CA693E1D'
+        SessKey = bytes.fromhex(
+            '10A73E6DA30B6CA5ADDD1EEC0B3981E152CB6CDCA6386ED6DA2B547E0EBB2D631D839CE846EC6DEF156EC12F6465161C'
+        )
+        Salt = bytes.fromhex('B03145C7EF60CA693E1D')
         DerivedSalt = None
         # 11g challenge — no PBKDF2 count fields (both None); the AUTH_VFR_DATA
         # flag is 6949, the SHA-1 verifier type (a real-capture confirmation of
@@ -3759,9 +3761,12 @@ class TestTnsCommandDecoders(unittest.TestCase):
                 0,
             ]
         )
-        Resp = b'660791387066EA55E70C3FDCD901B76DE29BA53FE0BDB744828AB6273824DAC5226C3D2818F4E5051259566AD87C41DE'
+        Resp = bytes.fromhex(
+            '660791387066EA55E70C3FDCD901B76DE29BA53FE0BDB744828AB6273824DAC5226C3D2818F4E5051259566AD87C41DE'
+        )
         # Full packed AUTH_VERSION_NO (0x0b200200 = 11.2.0.2.0); the connection
-        # masks the major release out of this for its protocol gate.
+        # masks the major release out of this for its protocol gate. The binary
+        # values (session key, salt, proof) are read from their hex text.
         Ver = VERSION_11_2_0_2
         # The SID and SERIAL#, as the numbers the captured reply carries (#1218).
         (SessId, SerialNum) = (160, 1725)
