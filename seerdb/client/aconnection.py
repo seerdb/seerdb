@@ -22,17 +22,19 @@ cleaner.
 import asyncio
 import logging
 import socket
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal, cast
+from collections.abc import Callable, Generator
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     from seerdb.common.ano_session import AnoChannel
     from seerdb.common.dbobject import DbObjectType
 
 from seerdb.client._conn_logic import (
+    _READ,
     SESSION_SHUTDOWN_MESSAGE,
     _ConnectionLogic,
     _pre10_tier_name_for,
+    _ReadOn,
     _transaction_priority,
     dialect_lob_objects,
     dialect_parses,
@@ -73,6 +75,7 @@ from seerdb.client.dialect import (
     Dialect,
     Fv2Dialect,
     O8iDialect,
+    Send,
 )
 from seerdb.client.dsn import ConnectArguments, resolve_dsn_arguments
 from seerdb.client.enums import TransactionPriority
@@ -105,12 +108,9 @@ from seerdb.common.sqltext import (
 from seerdb.common.tns import (
     _DECODE_RPA_PARAMS,
     _DTY_8I,
-    FLUSH_OUT_BINDS,
-    MAX_FLUSH_OUT_BINDS,
     assemble_packet,
     decode_8i_server_version,
     decode_lobops_locator,
-    decode_packet,
     decode_refuse_code,
     decode_token_pro,
     decode_token_rpa,
@@ -119,7 +119,6 @@ from seerdb.common.tns import (
     encode_dictionary,
     encode_dictionary_auth,
     encode_fast_auth,
-    encode_flush_echo,
     encode_marker_body,
     encode_packet,
     encode_tpc_change_state,
@@ -1545,45 +1544,28 @@ class AsyncOracleConnect(_ConnectionLogic):
         return Received[1]
 
     async def _handle_response(self, Acc: tuple | None = None) -> object:
-        if Acc is None:
-            Acc = (None, None, [])
-        for _ in range(MAX_FLUSH_OUT_BINDS + 1):
-            Received = await self._next_data_packet(b'', b'')
-            if Received is False:
-                raise connection_closed('the call')
-            (Type, Packet) = Received
-            if Type != TNS_DATA:
-                raise InternalError(f'unexpected response type: {Type!r}')
-            # As OracleConnect._handle_response: a decode that runs past the
-            # bytes read so far is retried on the reply's next packet (#1845).
-            Rows = Acc[2] if len(Acc) > 2 and isinstance(Acc[2], list) else None
-            Kept = len(Rows) if Rows is not None else 0
+        # A call's reply (_reply), read off the socket.
+        return await self._run_io(self._reply(Acc))
+
+    async def _run_io(self, gen: Generator[object, Any, object]) -> object:
+        # Drive a reply generator (#2919): answer each intent it yields with
+        # this connection's awaited I/O, and return what it returns. Unlike
+        # _drive, it arms no timer and touches no session state: it runs inside
+        # a call that does both. The sync connection has the blocking twin.
+        Answer: object = None
+        try:
             while True:
-                try:
-                    with recording_session_keywords(
-                        self._session_keywords, self._call_status
-                    ):
-                        Result = decode_packet(
-                            Packet,
-                            Acc,
-                            self.field_version,
-                            self._server_field_version(),
-                        )
-                    break
-                except (Truncated, IndexError) as Short:
-                    # IndexError too: a token decoder that indexes past the end
-                    # rather than saying Truncated; the wait is bounded, so a
-                    # real decode fault still surfaces.
-                    if Rows is not None:
-                        del Rows[Kept:]
-                    Packet += await self._read_continuation(Short)
-            self._absorb_session_keywords()
-            if Result != FLUSH_OUT_BINDS:
-                return Result
-            # A flush-out-binds request, not a result: echo the token back and
-            # read on for the response it is standing in front of (§6.9, #697).
-            await self.send(TNS_DATA, encode_flush_echo())
-        raise InterfaceError('server kept asking to flush out binds')
+                Intent = gen.send(Answer)
+                if Intent is _READ:
+                    Answer = await self._next_data_packet(b'', b'')
+                elif isinstance(Intent, _ReadOn):
+                    Answer = await self._read_continuation(Intent.short)
+                else:
+                    assert isinstance(Intent, Send)
+                    await self.send(TNS_DATA, Intent.data)
+                    Answer = None
+        except StopIteration as Done:
+            return Done.value
 
     # ----- execute / fetch (kept minimal for the first cut) -----
 
