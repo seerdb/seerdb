@@ -123,7 +123,6 @@ PAIRS: dict[str, dict[str, str]] = {
         '_describe_rowtype': 'c942b814b65f',
         '_drain_cursor': 'e3b0c44298fc',
         '_drive': '70e2ef53fc01',
-        '_encode_pipeline_op': '49a9c4f4da0e',
         '_end_request': 'e3b0c44298fc',
         '_fast_auth_login': 'de0473c2f143',
         '_handle_response': 'b0e2c3ef9195',
