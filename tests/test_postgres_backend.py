@@ -11954,6 +11954,77 @@ def test_a_package_body_or_trigger_naming_what_does_not_resolve_is_invalid() -> 
         backend.close()
 
 
+# The backend's own PL/pgSQL functions that plpgsql_check finds labelled
+# IMMUTABLE over a STABLE or VOLATILE expression, each read and found right
+# (#2910). plpgsql_check gives a built-in the volatility PostgreSQL declares,
+# which assumes the worst about its arguments.
+_IMMUTABLE_OVER_STABLE = {
+    # to_date(j::text, 'J'): a Julian day number reads the same under any
+    # setting; only a locale-dependent format element makes to_date STABLE.
+    'ora_day_label': 'to_date with the J format only',
+    # Formats bytes in a character set its argument names, fixed per database.
+    'ora_dump_text': 'a character set given by argument',
+    # pg_input_is_valid(x, 'jsonb'): jsonb's input reads no setting.
+    'ora_json_or_null': "pg_input_is_valid of 'jsonb'",
+    # Oracle's / for NUMBER: integer-to-text concatenation and abs(t)::text,
+    # both deterministic. It must stay IMMUTABLE, or an index on a / b fails.
+    'ora_numeric_div': 'the / operator, which an index expression may use',
+    # These reach a STABLE or VOLATILE call only in a branch that raises (a
+    # RAISE's format(), or a function that raises), so no value of it is ever
+    # returned, and nothing can be cached wrongly.
+    'ora_binary_dims': 'an error path only',
+    'ora_sparse_check': 'an error path only',
+    'ora_to_sparse': 'an error path only',
+    'ora_to_vector': 'an error path only',
+    'ora_vector_bit': 'an error path only',
+    'ora_vector_dims': 'an error path only',
+    'ora_vector_distance': 'an error path only',
+    'ora_vector_int2': 'an error path only',
+}
+
+
+def test_the_backends_own_functions_pass_plpgsql_check() -> None:
+    # Every PL/pgSQL function the backend installs (schemas sys, dbms_* and
+    # utl_*, not an extension's) has no error plpgsql_check finds, and none is
+    # labelled IMMUTABLE over a STABLE or VOLATILE body outside the list above
+    # (#2910). A label stricter than its body lets PostgreSQL fold, cache or
+    # index a value a setting can change. The other direction ("should be
+    # IMMUTABLE") is a performance note, and the backend's are deliberate: an
+    # IMMUTABLE call that raises would raise at plan time. The LANGUAGE sql
+    # functions are outside plpgsql_check's reach.
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        if not backend._has_plpgsql_check():
+            pytest.skip('the PostgreSQL bed has no plpgsql_check')
+        rows = backend._conn.execute(
+            'SELECT n.nspname, p.proname, c.level, c.message FROM pg_proc p '
+            'JOIN pg_namespace n ON n.oid = p.pronamespace '
+            'JOIN pg_language l ON l.oid = p.prolang '
+            'CROSS JOIN LATERAL plpgsql_check_function_tb(p.oid, '
+            'fatal_errors => false) c '
+            "WHERE l.lanname = 'plpgsql' AND p.prorettype <> 'trigger'::regtype "
+            "AND (n.nspname = 'sys' OR n.nspname LIKE 'dbms\\_%' "
+            "OR n.nspname LIKE 'utl\\_%') "
+            'AND NOT EXISTS (SELECT 1 FROM pg_depend d '
+            "WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid "
+            "AND d.deptype = 'e')"
+        ).fetchall()
+        backend._conn.rollback()
+        errors = [row for row in rows if row[2] == 'error']
+        assert errors == []
+        stricter = {
+            f'{schema}.{name}'
+            for (schema, name, _level, message) in rows
+            if 'routine is marked as IMMUTABLE, but expression is' in message
+            and not (schema == 'sys' and name in _IMMUTABLE_OVER_STABLE)
+        }
+        assert stricter == set()
+    finally:
+        backend.close()
+
+
 def test_a_not_null_violation_is_worded_and_placed_as_oracle_does() -> None:
     # A NOT NULL column given NULL carried PostgreSQL's text, no position, and
     # ORA-01400 for an UPDATE too (#2134). Oracle's, in every release, is
