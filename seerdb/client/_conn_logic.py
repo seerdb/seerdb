@@ -66,6 +66,7 @@ from seerdb.common.tns_consts import (
     FIELD_VERSION_10_2,
     FIELD_VERSION_12_1,
     FIELD_VERSION_23_1,
+    MAX_SEQ_NUM,
     ORA_ARRAY_DML_ERRORS,
     ORA_NO_DATA_FOUND,
     ORA_TOO_MANY_ROWS,
@@ -297,14 +298,13 @@ class _ConnectionLogic:
     max_identifier_length: int | None
     instance_name: str | None
     _call_status: list[int]
+    seq: int
+    _drcp_released: bool
+    _o3_phase: int
 
     if TYPE_CHECKING:
 
         def _socket_open(self) -> bool: ...
-
-        def _next_seq(self) -> int: ...
-
-        def _auth_info_pairs(self) -> list: ...
 
         def _send_break(self) -> None: ...
 
@@ -438,43 +438,108 @@ class _ConnectionLogic:
         if Code:
             raise ora_error(Code, Message)
 
-    def _oall8_oauth(self, Packet: bytes) -> bytes:
-        # Native 9i OALL8 O3LOGON phase two: recover the session key, DES-encrypt
-        # the password under it (the same crypto as the thin 9i / 8i paths), and
-        # send it as AUTH_PASSWORD in the OAUTH (0x73) call. With CCAP_LOGON_TYPES
-        # forced to 0 (_O3_OALL8_COMPILE_CAPS) the 9.2 server issues an 8-byte DES
-        # session key, so AUTH_PASSWORD is the proof the thin TTI_3LOGON / 8i
-        # paths send: upper-hex(DES cipher), then the decimal pad count (#790).
+    def _next_seq(self) -> int:
+        # The next call's sequence number, 1 to MAX_SEQ_NUM and round again.
+        self._drcp_released = False  # a call brings a pooled server back
+        seq = self.seq
+        self.seq = self.seq % MAX_SEQ_NUM + 1
+        return seq
+
+    def _auth_info_pairs(self) -> list:
+        # Informational AUTH_ pairs the OSESSKEY/OAUTH calls carry — session
+        # metadata (program/machine/pid) the server stores in v$session but does
+        # not authenticate on.
+        import os
+
+        return [
+            # The caller's program and machine, as a 9i and later login sends
+            # them; 8.1.7 reports these, not phase two's (#2642).
+            (b'AUTH_PROGRAM_NM', (self.program or self.app_name or 'seerdb').encode()),
+            (b'AUTH_MACHINE', (self.machine or socket.gethostname()).encode()),
+            (b'AUTH_PID', str(os.getpid()).encode('utf-8')),
+        ]
+
+    def _o3logon_password(self, SessKey: bytes) -> bytes:
+        # O3LOGON phase two's AUTH_PASSWORD, as 8i, thin 9i and native 9i send
+        # it (#90, #790, #2342): the password DES-encrypted under the session
+        # key the server sent, as upper-hex(cipher) + decimal(pad count). Moves
+        # the login to phase two.
         from binascii import hexlify
 
         from seerdb.common.crypto import des_verifier, o3logon
+
+        UserB = self.user.encode('utf-8')
+        PassB = self.password.encode('utf-8')
+        # Kept for a password change on this session, which wraps both
+        # passwords under it (#2808).
+        self._o3_sesskey = SessKey
+        self._o3_verifier = des_verifier(UserB, PassB)
+        (AuthPass, _, _) = o3logon(SessKey, self._o3_verifier, PassB)
+        PadCount = (8 - len(PassB) % 8) % 8
+        self._o3_phase = 2
+        return (hexlify(AuthPass).decode('ascii').upper() + str(PadCount)).encode(
+            'ascii'
+        )
+
+    def _o3logon_pairs(self, Pairs: list) -> list:
+        # Phase two's pairs: the informational ones given, the XA names when
+        # asked for, and AUTH_ACL.
+        return Pairs + (_O7_XA_NAMES if self.xa else []) + [(b'AUTH_ACL', b'8000')]
+
+    def _o8i_osesskey(self) -> bytes:
+        # Oracle 8i O3LOGON phase one: OSESSKEY (0x76) with the username and the
+        # informational pairs; the server replies with an AUTH_SESSKEY RPA.
+        from seerdb.common.tns import encode_o3logon_osesskey_phase1
+
+        return encode_o3logon_osesskey_phase1(
+            self._next_seq(), self.user.encode('utf-8'), self._auth_info_pairs()
+        )
+
+    def _o8i_oauth(self, Packet: bytes) -> bytes:
+        # Oracle 8i O3LOGON phase two: the OAUTH (0x73) call with the password
+        # under the session key the OSESSKEY reply (`Packet`) carries.
+        from seerdb.common.tns import encode_o3logon_oauth_phase2, parse_8i_auth_sesskey
+
+        PwdField = self._o3logon_password(parse_8i_auth_sesskey(Packet))
+        return encode_o3logon_oauth_phase2(
+            self._next_seq(),
+            self.user.encode('utf-8'),
+            PwdField,
+            self._o3logon_pairs(self._auth_info_pairs()),
+        )
+
+    def _o9i_oauth(self, Packet: bytes) -> bytes:
+        # 9i's thin O3LOGON phase two (#90, #2342): the OSESSKEY reply's
+        # AUTH_SESSKEY is the session key's ASCII hex; the thin-coded OAUTH
+        # carries the password under it.
+        from seerdb.common.tns import encode_o7_oauth, parse_8i_auth_sesskey
+
+        PwdField = self._o3logon_password(parse_8i_auth_sesskey(Packet, O8i=False))
+        return encode_o7_oauth(
+            self._next_seq(),
+            self.user.encode('utf-8'),
+            self._o7_logon_mode() | 0x100,
+            PwdField,
+            self._o3logon_pairs(self._o7_session_pairs()),
+        )
+
+    def _oall8_oauth(self, Packet: bytes) -> bytes:
+        # Native 9i OALL8 O3LOGON phase two: the OAUTH (0x73) call with the
+        # password under the session key. With CCAP_LOGON_TYPES forced to 0
+        # (_O3_OALL8_COMPILE_CAPS) the 9.2 server issues an 8-byte DES session
+        # key, so AUTH_PASSWORD is the proof the thin TTI_3LOGON / 8i paths send
+        # (#790).
         from seerdb.common.tns import (
             encode_oall8_oauth_phase2,
             parse_oall8_auth_sesskey,
         )
 
-        SessKey = parse_oall8_auth_sesskey(Packet)
-        # Kept for a password change on this session, which wraps both
-        # passwords under it (#2808).
-        self._o3_sesskey = SessKey
-        self._o3_verifier = des_verifier(
-            self.user.encode('utf-8'), self.password.encode('utf-8')
-        )
-        UserB = self.user.encode('utf-8')
-        PassB = self.password.encode('utf-8')
-        (AuthPass, _, _) = o3logon(SessKey, des_verifier(UserB, PassB), PassB)
-        PadCount = (8 - len(PassB) % 8) % 8
-        PwdField = (hexlify(AuthPass).decode('ascii').upper() + str(PadCount)).encode(
-            'ascii'
-        )
-        self._o3_phase = 2
+        PwdField = self._o3logon_password(parse_oall8_auth_sesskey(Packet))
         return encode_oall8_oauth_phase2(
             self._next_seq(),
-            UserB,
+            self.user.encode('utf-8'),
             PwdField,
-            self._auth_info_pairs()
-            + (_O7_XA_NAMES if self.xa else [])
-            + [(b'AUTH_ACL', b'8000')],
+            self._o3logon_pairs(self._auth_info_pairs()),
         )
 
     def _o3_wants_proxy(self) -> bool:
