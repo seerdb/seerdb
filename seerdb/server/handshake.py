@@ -49,6 +49,7 @@ from seerdb.common.tns import (
     encode_oci_dty_tz_reply,
     encode_packet,
     encode_refuse_body,
+    encode_refuse_descriptor,
     encode_token_pro,
     fast_auth_dty_offset,
     fv2_dty_table_for,
@@ -313,18 +314,13 @@ def encode_refuse(code: int, version_no: int) -> bytes:
     ``version_no`` is the release the Mirror presents, packed as
     ``AUTH_VERSION_NO``.
     """
-    text = (
-        f'(DESCRIPTION=(TMP=)(VSNNUM={_vsnnum(version_no)})(ERR={code})'
-        f'(ERROR_STACK=(ERROR=(CODE={code})(EMFI=4))))'
-    )
-    return _refuse_packet(text)
+    return _refuse_packet(encode_refuse_descriptor(code, _vsnnum(version_no)))
 
 
 # The 11g XE and 23ai Free listeners refuse a descriptor they can't parse with
-# TNS-01153 over TNS-00303 (#2916). They quote the descriptor in the first
-# error's ARGS, and send a refusal that then runs past 230 bytes in a DATA
-# packet after the REFUSE; the Mirror leaves the quote out, which no client
-# reads, so its refusal is always the one packet.
+# TNS-01153 over TNS-00303 (#2916). Their quote of the descriptor runs the
+# refusal past 230 bytes, into a DATA packet after the REFUSE; without it the
+# Mirror's refusal is always the one packet.
 _UNPARSED_CODE = 1153
 _UNPARSED_CAUSE = 303
 
@@ -333,12 +329,11 @@ def encode_refuse_unparsed(version_no: int) -> bytes:
     """The TNS_REFUSE a listener answers a CONNECT whose descriptor does not
     parse with (:class:`DescriptorError`). ``version_no`` is as for
     :func:`encode_refuse`."""
-    text = (
-        f'(DESCRIPTION=(ERR={_UNPARSED_CODE})(VSNNUM={_vsnnum(version_no)})'
-        f'(ERROR_STACK=(ERROR=(CODE={_UNPARSED_CODE})(EMFI=4))'
-        f'(ERROR=(CODE={_UNPARSED_CAUSE})(EMFI=1))))'
+    return _refuse_packet(
+        encode_refuse_descriptor(
+            _UNPARSED_CODE, _vsnnum(version_no), Cause=_UNPARSED_CAUSE
+        )
     )
-    return _refuse_packet(text)
 
 
 def _vsnnum(version_no: int) -> int:
@@ -346,8 +341,8 @@ def _vsnnum(version_no: int) -> int:
     return 0 if major >= 23 else major << 24 if major >= 18 else version_no
 
 
-def _refuse_packet(text: str) -> bytes:
-    body = encode_refuse_body(_REFUSE_USER_REASON, 0, text.encode('ascii'))
+def _refuse_packet(descriptor: bytes) -> bytes:
+    body = encode_refuse_body(_REFUSE_USER_REASON, 0, descriptor)
     packet, _ = encode_packet(TNS_REFUSE, body, DEFAULT_SDU)
     return packet
 

@@ -14,8 +14,9 @@ import asyncio
 import unittest
 
 from seerdb.client.aconnection import AsyncOracleConnect
-from seerdb.client.connection import OracleConnect, _parse_refuse_code
+from seerdb.client.connection import OracleConnect
 from seerdb.common.exceptions import DatabaseError, OperationalError
+from seerdb.common.tns import decode_refuse_code, encode_refuse_descriptor
 from seerdb.common.tns_consts import TNS_REFUSE
 
 # Real TNS_REFUSE body: 1-byte user reason, 1-byte system reason, ub2 length,
@@ -29,15 +30,22 @@ REFUSE_12514 = (
 
 class TestParseRefuseCode(unittest.TestCase):
     def test_extracts_code(self):
-        self.assertEqual(_parse_refuse_code(REFUSE_12514), 12514)
+        self.assertEqual(decode_refuse_code(REFUSE_12514), 12514)
 
     def test_prefers_first_nonzero(self):
         # ERR=0 with the real code later in CODE= must not resolve to 0.
         Body = b'(DESCRIPTION=(ERR=0)(ERROR_STACK=(ERROR=(CODE=12520))))'
-        self.assertEqual(_parse_refuse_code(Body), 12520)
+        self.assertEqual(decode_refuse_code(Body), 12520)
 
     def test_no_code_returns_none(self):
-        self.assertIsNone(_parse_refuse_code(b'(DESCRIPTION=(TMP=))'))
+        self.assertIsNone(decode_refuse_code(b'(DESCRIPTION=(TMP=))'))
+
+    def test_reads_what_the_mirror_writes(self):
+        # One codec both ways (#2917): the 23ai capture above, byte for byte,
+        # and the unparsable-descriptor refusal's code, not its cause.
+        self.assertEqual(encode_refuse_descriptor(12514, 0), REFUSE_12514[4:])
+        Unparsed = encode_refuse_descriptor(1153, 0x0B000000, Cause=303)
+        self.assertEqual(decode_refuse_code(Unparsed), 1153)
 
 
 class TestRefuseRaises(unittest.TestCase):

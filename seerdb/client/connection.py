@@ -80,6 +80,7 @@ from seerdb.common.tns import (
     decode_error_reply,
     decode_lobops_locator,
     decode_packet,
+    decode_refuse_code,
     decode_token_pro,
     decode_token_rpa,
     decode_token_rpa_oci,
@@ -348,24 +349,6 @@ def _decode_aq_enq(Packet: bytes, Form: str = '') -> bytes:
 
 
 import re as _re
-
-# A TNS_REFUSE body is an ASCII descriptor like
-# ``(DESCRIPTION=(TMP=)(VSNNUM=0)(ERR=12514)(ERROR_STACK=(ERROR=(CODE=12514)...))``.
-# Both ERR= and CODE= carry the listener's refusal reason (e.g. 12514 — the
-# requested service is not registered).
-_REFUSE_ERR_RE = _re.compile(rb'(?:ERR|CODE)=(\d+)')
-
-
-def _parse_refuse_code(Packet: bytes) -> int | None:
-    """Extract the ORA error code from a TNS_REFUSE body, or None if absent.
-
-    Prefers the first non-zero code (some refuse bodies carry ``ERR=0`` with the
-    real code in a later ``CODE=`` field)."""
-    for Digits in _REFUSE_ERR_RE.findall(Packet):
-        Code = int(Digits)
-        if Code:
-            return Code
-    return None
 
 
 def _aq_error_info(Packet: bytes, Form: str = '') -> tuple[int, str | None]:
@@ -1950,7 +1933,7 @@ class OracleConnect(_ConnectionLogic):
                     continue
                 case t if t == TNS_REFUSE:
                     logger.debug('handle_login: refuse')
-                    Code = _parse_refuse_code(Packet)
+                    Code = decode_refuse_code(Packet)
                     self._listener_refused = True
                     self.disconnect()
                     # A refusal is terminal — surface it instead of returning a
