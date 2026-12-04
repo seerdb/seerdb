@@ -7577,22 +7577,20 @@ class TestPre10ServerVersion(unittest.TestCase):
         self.assertEqual(encode_o7_version(0), self.CALL)
 
     def test_the_9i_reply_gives_the_release(self):
-        from seerdb.client.connection import _format_version
-        from seerdb.common.tns import decode_fv2_version
+        from seerdb.common.tns import decode_fv2_version, format_release
 
         self.assertEqual(decode_fv2_version(self.REPLY), 0x09200400)
-        self.assertEqual(_format_version(0x09200400), '9.2.0.4.0')
+        self.assertEqual(format_release(0x09200400), '9.2.0.4.0')
         # An error in its place leaves the version unknown, not a wrong one.
         self.assertEqual(decode_fv2_version(bytes.fromhex('0400')), 0)
 
     def test_the_8i_login_reply_gives_the_release(self):
-        from seerdb.client.connection import _format_version
-        from seerdb.common.tns import decode_8i_server_version
+        from seerdb.common.tns import decode_8i_server_version, format_release
 
         # The whole 8.1.7 phase-two reply, captured from seerdb's own session.
         reply = _load_capture('o8i_login_phase2_reply.hexdump')
         self.assertEqual(decode_8i_server_version(reply), 135294976)
-        self.assertEqual(_format_version(135294976), '8.1.7.0.0')
+        self.assertEqual(format_release(135294976), '8.1.7.0.0')
         self.assertEqual(decode_8i_server_version(reply[:40]), 0)
 
     def test_the_8i_login_reply_reads_by_its_pairs(self):

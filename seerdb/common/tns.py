@@ -7934,7 +7934,7 @@ def encode_result(
     # 21c and later send the unique name twice, the second as
     # AUTH_SC_REAL_DBUNIQUE_NAME -- the one python-oracledb 26's
     # `db_unique_name` reads, None without it (#1777).
-    real_db_name = db_name if version_no >> 24 >= 21 else None
+    real_db_name = db_name if release_major(version_no) >= 21 else None
     for key, value in (
         (b'AUTH_INSTANCENAME', instance_name),
         (b'AUTH_SC_DBUNIQUE_NAME', db_name),
@@ -8581,6 +8581,49 @@ def _auth_int(Value: bytes | None) -> int | None:
         return None
 
 
+# A release number as AUTH_VERSION_NO packs it (#2097). Before 18c: major (8
+# bits), minor (4), update (8), patch (4), port-specific update (8), so
+# 11.2.0.2.0 is 0x0b200200 (verified against product_component_version on XE).
+# From 18c, the release update's fields: major (8), update (8), revision (4),
+# increment (8), extension (4), so 23ai's 0x171a2000 is 23.26.2.0.0 and 21c's
+# 0x15030000 21.3.0.0.0, as python-oracledb reads them, where the older layout
+# made them 23.1.162 and 21.0.48.
+_RELEASE_18_LAYOUT = 18
+_RELEASE_FIELDS_18 = ((24, 0xFF), (16, 0xFF), (12, 0x0F), (4, 0xFF), (0, 0x0F))
+_RELEASE_FIELDS_OLD = ((24, 0xFF), (20, 0x0F), (12, 0xFF), (8, 0x0F), (0, 0xFF))
+
+
+def release_major(Packed: int) -> int:
+    """The major release in a packed release number: 11 for 11.2.0.2.0, 23 for
+    23.26.2.0.0."""
+    return (Packed >> 24) & 0xFF
+
+
+def _release_fields(Major: int) -> tuple[tuple[int, int], ...]:
+    return _RELEASE_FIELDS_18 if Major >= _RELEASE_18_LAYOUT else _RELEASE_FIELDS_OLD
+
+
+def format_release(Packed: int) -> str | None:
+    """A packed release number as its dotted five fields ('11.2.0.2.0'), or None
+    for 0, which a server that sent none leaves."""
+    if not Packed:
+        return None
+    Fields = _release_fields(release_major(Packed))
+    return '.'.join(str((Packed >> Shift) & Mask) for Shift, Mask in Fields)
+
+
+def pack_release(Text: str) -> int:
+    """A dotted release ('23.26.2.0.0', or fewer fields, the rest 0) packed as
+    AUTH_VERSION_NO carries it: the inverse of :func:`format_release`."""
+    Parts = [int(Part) for Part in Text.split('.')[:5]]
+    Parts += [0] * (5 - len(Parts))
+    Fields = _release_fields(Parts[0])
+    Packed = 0
+    for Part, (Shift, _) in zip(Parts, Fields):
+        Packed |= Part << Shift
+    return Packed
+
+
 def decode_token_rpa(Data: bytes, Acc: tuple) -> tuple:
     (Num, Rest0) = decode_ub4(Data)
     Flags: dict = {}
@@ -8610,9 +8653,9 @@ def _login_reply(KVs: list, Flags: dict, Rest1: bytes) -> tuple:
     # auth (#125), which has no ConnKey and no proof — just the version + session
     # id with no session-key challenge. A *challenge* always carries AUTH_SESSKEY.
     if Resp or (SessKey is None and Value is not None):
-        # Keep the full packed version number; the connection decodes the major
-        # release (>> 24) for its protocol gate and the full dotted string for
-        # the `version` property.
+        # Keep the full packed version number; the connection reads its major
+        # release (release_major) for its protocol gate and its dotted form
+        # (format_release) for the `version` property.
         Ver = 0 if Value is None else int(Value)
         # The session's SID and SERIAL#, as the numbers they are: the SID is the
         # one sys_context('userenv', 'sid') reports, and the pair is what
@@ -16987,7 +17030,7 @@ def encode_dictionary_exec(Dictionary: dict) -> bytes:
         **_all8_blocks(
             FieldVersion,
             server_92=Server92,
-            server_10=(Dictionary['query']['server_version'] >> 24) == 10,
+            server_10=release_major(Dictionary['query']['server_version']) == 10,
         ),
         'seq': Tseq,
         'token_number': TokenNum,

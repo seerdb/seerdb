@@ -53,6 +53,7 @@ from seerdb.common.tns import (
     encode_token_pro,
     fast_auth_dty_offset,
     fv2_dty_table_for,
+    release_major,
 )
 from seerdb.common.tns_consts import (
     AL32UTF8_CHARSET,
@@ -340,7 +341,7 @@ def encode_refuse_unparsed(version_no: int) -> bytes:
 
 
 def _vsnnum(version_no: int) -> int:
-    major = version_no >> 24
+    major = release_major(version_no)
     return 0 if major >= 23 else major << 24 if major >= 18 else version_no
 
 

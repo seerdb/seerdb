@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from seerdb.client.connection import _format_version
+from seerdb.common.tns import format_release, pack_release, release_major
 from seerdb.common.tns_consts import (
     FIELD_VERSION_11_2,
     FIELD_VERSION_12_1,
@@ -27,24 +27,55 @@ from seerdb.server.identity import (
 def test_packed_versions_decode_to_the_releases_they_name() -> None:
     # The client turns AUTH_VERSION_NO into connection.version with this same
     # decoder, so this is what a client would actually report.
-    assert _format_version(IDENTITY_11_2.version_no) == '11.2.0.2.0'
-    assert _format_version(IDENTITY_12_2.version_no) == '12.2.0.1.0'
+    assert format_release(IDENTITY_11_2.version_no) == '11.2.0.2.0'
+    assert format_release(IDENTITY_12_2.version_no) == '12.2.0.1.0'
     # Measured: what python-oracledb's connection.version shows against the
     # testbeds.
-    assert _format_version(IDENTITY_21.version_no) == '21.3.0.0.0'
-    assert _format_version(IDENTITY_23.version_no) == '23.26.2.0.0'
+    assert format_release(IDENTITY_21.version_no) == '21.3.0.0.0'
+    assert format_release(IDENTITY_23.version_no) == '23.26.2.0.0'
 
 
 def test_a_release_from_18c_on_decodes_by_its_own_layout() -> None:
     # From 18c the packed release is major, update, revision, increment,
     # extension; the older layout made 23ai 23.1.162.0.0 (#2097). What each
     # testbed sends, and what python-oracledb reports for it.
-    assert _format_version(0x0A200500) == '10.2.0.5.0'
-    assert _format_version(0x0B200200) == '11.2.0.2.0'
-    assert _format_version(0x12000000) == '18.0.0.0.0'
-    assert _format_version(0x15030000) == '21.3.0.0.0'
-    assert _format_version(0x171A2000) == '23.26.2.0.0'
-    assert _format_version(0) is None
+    assert format_release(0x0A200500) == '10.2.0.5.0'
+    assert format_release(0x0B200200) == '11.2.0.2.0'
+    assert format_release(0x12000000) == '18.0.0.0.0'
+    assert format_release(0x15030000) == '21.3.0.0.0'
+    assert format_release(0x171A2000) == '23.26.2.0.0'
+    assert format_release(0) is None
+
+
+def test_a_release_the_passthrough_packs_reads_back_as_the_same_release() -> None:
+    # The passthrough packs its upstream's release with pack_release, and a
+    # client reads it with format_release (#2917). Each release a testbed
+    # reports, on both sides of 18c's change of layout.
+    for text in (
+        '8.1.7.0.0',
+        '9.2.0.4.0',
+        '10.2.0.5.0',
+        '11.2.0.2.0',
+        '12.1.0.2.0',
+        '18.4.0.0.0',
+        '21.3.0.0.0',
+        '23.26.2.0.0',
+    ):
+        assert format_release(pack_release(text)) == text
+    # Fields left out are zero.
+    assert pack_release('23.0') == 0x17000000
+    for identity in (IDENTITY_11_2, IDENTITY_12_2, IDENTITY_21, IDENTITY_23):
+        assert pack_release(format_release(identity.version_no) or '') == (
+            identity.version_no
+        )
+
+
+def test_the_major_release_is_the_top_byte() -> None:
+    assert release_major(IDENTITY_11_2.version_no) == 11
+    assert release_major(IDENTITY_21.version_no) == 21
+    assert release_major(IDENTITY_23.version_no) == 23
+    assert release_major(135294976) == 8
+    assert release_major(0) == 0
 
 
 def test_the_version_call_names_the_release_each_client_is_told() -> None:

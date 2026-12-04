@@ -49,6 +49,7 @@ from seerdb.common.tns import (
     encode_end_to_end_piggyback,
     encode_end_user_sec_piggyback,
     encode_session_state_piggyback,
+    format_release,
     max_string_size,
 )
 from seerdb.common.tns_consts import (
@@ -1574,11 +1575,7 @@ class _ConnectionLogic:
         """Server version as a dotted release string (e.g. '11.2.0.2.0'), or
         None before authentication. Decoded from the packed AUTH_VERSION_NO the
         server returns at logon; oracledb-compatible."""
-        # Lazy import: _format_version lives in connection.py, which imports
-        # this mixin — a module-level import would be circular.
-        from seerdb.client.connection import _format_version
-
-        return _format_version(self.server_version)
+        return format_release(self.server_version)
 
     def xid(self, format_id: int, global_transaction_id, branch_qualifier) -> Xid:
         """Build a global transaction id (Xid) for the TPC methods."""
