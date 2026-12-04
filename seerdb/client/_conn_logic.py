@@ -67,6 +67,7 @@ from seerdb.common.tns import (
     max_string_size,
     recording_session_keywords,
     set_decode_dml_rowcounts,
+    set_decode_prev_row,
     set_decode_return_binds,
 )
 from seerdb.common.tns_consts import (
@@ -1335,6 +1336,90 @@ class _ConnectionLogic:
             # read on for the response it is standing in front of (§6.9, #697).
             yield Send(encode_flush_echo())
         raise InterfaceError('server kept asking to flush out binds')
+
+    def _fetch_rows(
+        self, CursorId: int, Rows: int | None = None, RowFormat: list | None = None
+    ) -> Generator[object, Any, object]:
+        # A TTI_FETCH call and its reply, for _run_io (#2919). FETCH responses
+        # carry RXH / RXD / OER but no DCB — the column metadata was already
+        # established during the original EXEC. Seed the decoder Acc with the
+        # prior RowFormat so the per-row DALC parser knows how many columns to
+        # read.
+        if Rows is None:
+            Rows = self.fetch
+        yield Send(
+            encode_dictionary(
+                self._make_dict(DictionaryType.fetch, cursor=CursorId, fetch=Rows)
+            )
+        )
+        return (yield from self._reply(Acc=(None, RowFormat, [])))
+
+    def _drain_rows(self, Result: object) -> Generator[object, Any, object]:
+        # An execute's result with the rest of its rows fetched, for _run_io
+        # (#2919). The EXEC response either bundles all rows inline (small
+        # SELECTs, all DDL/DML) or only returns column metadata and signals
+        # "more on this cursor" via OER.call_status == 1. In the latter case
+        # the client is expected to issue follow-up TTI_FETCH calls until the
+        # server returns ORA-01403 (end-of-fetch). This applies to any large
+        # result set and to *every* SELECT that touches a LOB column,
+        # regardless of size — see docs/PROTOCOL.md §5.2.
+        if not isinstance(Result, tuple) or len(Result) < 6:
+            return Result
+        (CallStatus, OraCode, CursorId, RetFormat, Rows, *Tail) = Result
+        AllRows = list(Rows or [])
+        RowFormat = None
+        if (
+            isinstance(RetFormat, tuple)
+            and len(RetFormat) > 1
+            and isinstance(RetFormat[1], list)
+        ):
+            RowFormat = RetFormat[1]
+        # No row format means there's nothing further to fetch (DDL / DML
+        # responses), and CursorId == 0 means no cursor to fetch from.
+        # Fetch whenever the server has not signalled end-of-fetch, whatever
+        # the call status. call_status is NOT a "more rows" flag: it reads 2
+        # while a transaction is open, for an ordinary row as much as a LOB one.
+        # Requiring 1 here meant that with autocommit off -- which is what
+        # SQLAlchemy and any explicit transaction ask for -- a SELECT of a LOB
+        # column whose row was still uncommitted returned no rows at all: the
+        # server defers those rows to a FETCH (call_status 2, no 1403, nothing
+        # inline) and the client never asked for them (#712).
+        if RowFormat and CursorId and OraCode != ORA_NO_DATA_FOUND:
+            try:
+                while True:
+                    # Bit-vector (BVC) duplicate-column detection is per fetch
+                    # response, and each continuation batch decodes with an empty
+                    # row list — so seed the last row fetched so far. Without it,
+                    # a column the server elides as "same as previous row" in the
+                    # first row of a continuation batch decodes as None instead of
+                    # the carried value (#326).
+                    set_decode_prev_row(AllRows[-1] if AllRows else None)
+                    FetchResult = yield from self._fetch_rows(
+                        CursorId, self.fetch, RowFormat=RowFormat
+                    )
+                    if not isinstance(FetchResult, tuple) or len(FetchResult) < 6:
+                        break
+                    (CallStatus, OraCode, _, _, MoreRows, *_) = FetchResult
+                    if MoreRows:
+                        AllRows.extend(MoreRows)
+                    # End of fetch, or a batch that brought nothing back --
+                    # which also guarantees this loop terminates.
+                    if OraCode == ORA_NO_DATA_FOUND or not MoreRows:
+                        break
+            finally:
+                set_decode_prev_row(None)
+        # Hide the ORA-01403 sentinel from callers; it was an internal protocol
+        # marker, not a user-visible error -- but ONLY for a statement that
+        # fetches. A `SELECT ... INTO` inside a PL/SQL block that matches no row
+        # raises ORA-01403 as a real error, and this mask swallowed it: the
+        # block came back a silent success and the caller's OUT variable simply
+        # stayed None, with the reason sitting unread in the message field
+        # (#1039). A result set is what makes the code a sentinel, so RowFormat
+        # is the test -- nothing can be at the end of a fetch that never had
+        # rows to fetch.
+        if OraCode == ORA_NO_DATA_FOUND and RowFormat:
+            OraCode = 0
+        return (CallStatus, OraCode, CursorId, RetFormat, AllRows) + tuple(Tail)
 
     # --- Pipelining (#158) ---------------------------------------------------
 

@@ -1552,18 +1552,25 @@ class AsyncOracleConnect(_ConnectionLogic):
         # this connection's awaited I/O, and return what it returns. Unlike
         # _drive, it arms no timer and touches no session state: it runs inside
         # a call that does both. The sync connection has the blocking twin.
-        Answer: object = None
+        # An I/O failure is thrown into the generator where it yielded, so it
+        # surfaces there as a direct call's would, and the generator's own
+        # `finally` clean-up runs before it propagates.
         try:
+            Intent = gen.send(None)
             while True:
+                try:
+                    if Intent is _READ:
+                        Answer: object = await self._next_data_packet(b'', b'')
+                    elif isinstance(Intent, _ReadOn):
+                        Answer = await self._read_continuation(Intent.short)
+                    else:
+                        assert isinstance(Intent, Send)
+                        await self.send(TNS_DATA, Intent.data)
+                        Answer = None
+                except BaseException as Failure:
+                    Intent = gen.throw(Failure)
+                    continue
                 Intent = gen.send(Answer)
-                if Intent is _READ:
-                    Answer = await self._next_data_packet(b'', b'')
-                elif isinstance(Intent, _ReadOn):
-                    Answer = await self._read_continuation(Intent.short)
-                else:
-                    assert isinstance(Intent, Send)
-                    await self.send(TNS_DATA, Intent.data)
-                    Answer = None
         except StopIteration as Done:
             return Done.value
 
@@ -1870,64 +1877,14 @@ class AsyncOracleConnect(_ConnectionLogic):
         return Drained
 
     async def _drain_cursor(self, Result: object) -> object:
-        """Mirror of the sync drain loop: pulls follow-up FETCH packets
-        when the server signals more rows pending."""
-        if not isinstance(Result, tuple) or len(Result) < 6:
-            return Result
-        (CallStatus, OraCode, CursorId, RetFormat, Rows, *Tail) = Result
-        AllRows = list(Rows or [])
-        RowFormat = None
-        if (
-            isinstance(RetFormat, tuple)
-            and len(RetFormat) > 1
-            and isinstance(RetFormat[1], list)
-        ):
-            RowFormat = RetFormat[1]
-        # Fetch whenever the server has not signalled end-of-fetch, whatever
-        # the call status. call_status is NOT a "more rows" flag: it reads 2
-        # while a transaction is open, for an ordinary row as much as a LOB one.
-        # Requiring 1 here meant that with autocommit off -- which is what
-        # SQLAlchemy and any explicit transaction ask for -- a SELECT of a LOB
-        # column whose row was still uncommitted returned no rows at all: the
-        # server defers those rows to a FETCH (call_status 2, no 1403, nothing
-        # inline) and the client never asked for them (#712).
-        if RowFormat and CursorId and OraCode != ORA_NO_DATA_FOUND:
-            try:
-                while True:
-                    # Seed the last row so a BVC-reused column in the next
-                    # continuation batch's first row copies the carried value
-                    # rather than decoding as None (#326; sync parity).
-                    set_decode_prev_row(AllRows[-1] if AllRows else None)
-                    FetchResult = await self.fetch_more(
-                        CursorId, self.fetch, RowFormat=RowFormat
-                    )
-                    if not isinstance(FetchResult, tuple) or len(FetchResult) < 6:
-                        break
-                    (CallStatus, OraCode, _, _, MoreRows, *_) = FetchResult
-                    if MoreRows:
-                        AllRows.extend(MoreRows)
-                    # End of fetch, or a batch that brought nothing back --
-                    # which also guarantees this loop terminates.
-                    if OraCode == ORA_NO_DATA_FOUND or not MoreRows:
-                        break
-            finally:
-                set_decode_prev_row(None)
-        # Only a statement that FETCHES can be at the end of a fetch: in a
-        # PL/SQL block ORA-01403 is a real error (#1039). See the sync twin.
-        if OraCode == ORA_NO_DATA_FOUND and RowFormat:
-            OraCode = 0
-        return (CallStatus, OraCode, CursorId, RetFormat, AllRows) + tuple(Tail)
+        # An execute's result with the rest of its rows fetched (_drain_rows).
+        return await self._run_io(self._drain_rows(Result))
 
     async def fetch_more(
         self, CursorId: int, Rows: int | None = None, RowFormat: list | None = None
     ) -> object:
-        if Rows is None:
-            Rows = self.fetch
-        Data = encode_dictionary(
-            self._make_dict(DictionaryType.fetch, cursor=CursorId, fetch=Rows)
-        )
-        await self.send(TNS_DATA, Data)
-        return await self._handle_response(Acc=(None, RowFormat, []))
+        # The next rows of an open cursor (_fetch_rows).
+        return await self._run_io(self._fetch_rows(CursorId, Rows, RowFormat))
 
     async def scroll_fetch(
         self,
