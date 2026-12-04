@@ -10,7 +10,6 @@ import unittest
 
 from seerdb.client.aq import DeqOptions, EnqOptions, MessageProperties, Queue
 from seerdb.client.connection import (
-    _aq_error_info,
     _decode_aq_array,
     _decode_aq_deq,
     _decode_aq_enq,
@@ -23,6 +22,7 @@ from seerdb.common.tns import (
     _AQ_ENQ_FROM_THIN,
     _DECODE_FIELD_VERSION,
     _DECODE_SERVER_FIELD_VERSION,
+    decode_error_reply,
     encode_aq_array,
     encode_aq_deq,
     encode_aq_enq,
@@ -339,7 +339,7 @@ class TestTheNativeForm(unittest.TestCase):
         q = Queue(_NativeConn(FIELD_VERSION_11_2), 'PYO_AQ_SEER')
         reply = _native_capture('native_aq_empty_dequeue_reply_11g.hexdump')
         self.assertIsNone(_decode_aq_deq(reply, q))
-        (code, message) = _aq_error_info(reply, 'oci')
+        (code, message) = decode_error_reply(reply, 'oci')
         self.assertEqual(code, 25228)
         self.assertTrue(message.startswith('ORA-25228: timeout or end-of-fetch'))
 
@@ -459,7 +459,7 @@ class TestOci92sForm(unittest.TestCase):
                 q = Queue(_Oci92Conn(form), 'PYO_AQ_OCI')
                 reply = _native_capture(capture)
                 self.assertIsNone(_decode_aq_deq(reply, q))
-                (code, message) = _aq_error_info(reply, form)
+                (code, message) = decode_error_reply(reply, form)
                 self.assertEqual(code, 25228)
                 self.assertTrue(
                     message.startswith('ORA-25228: timeout or end-of-fetch')
@@ -814,7 +814,7 @@ class TestDecode(unittest.TestCase):
         tokens = (_DECODE_FIELD_VERSION.set(24), _DECODE_SERVER_FIELD_VERSION.set(27))
         try:
             self.assertEqual(
-                _aq_error_info(oer),
+                decode_error_reply(oer),
                 (24010, 'ORA-24010: QUEUE PYO.PYO_NO_SUCH_QUEUE does not exist'),
             )
         finally:

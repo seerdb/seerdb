@@ -1074,12 +1074,32 @@ def set_decode_field_versions(FieldVersion: int, ServerFieldVersion: int) -> Non
     _DECODE_SERVER_FIELD_VERSION.set(ServerFieldVersion)
 
 
-def decode_error_reply(Packet: bytes) -> tuple[int, str | None]:
+def decode_error_reply(Packet: bytes, Form: str = '') -> tuple[int, str | None]:
     """The ORA code and message of a reply that ends in an OER, after any
     server piggyback: a TPC, sessionless-transaction or AQ call that failed
     (#2474). The message is the server's whole text, ``ORA-NNNNN:`` and all,
     as every other error carries it. ``(0, None)`` when the reply reads as no
-    error."""
+    error.
+
+    ``Form`` is the session's native form, whose AQ calls end in that form's
+    status instead (#2805): ``'oci'`` (an OCI 11 status), ``'o9i'`` (9i's
+    OALL8 status) or ``'o8i'`` (8i's). Empty for a thin session."""
+    if Form == 'oci':
+        try:
+            Status = decode_oci11_status(Packet, Executed=False)
+        except DataError:
+            # Not a native status: the caller says the response was unexpected.
+            return (0, None)
+        return (Status['error_code'], Status['message'])
+    if Form == 'o9i':
+        Fields = _o9i_oall8_status_fields(Packet)
+        return (Fields['code'], Fields['message_text']) if Fields else (0, None)
+    if Form == 'o8i':
+        Fields = _o8i_status_strict(Packet)
+        if not Fields:
+            return (0, None)
+        Text = bytes(Fields.get('message') or b'').rstrip(b'\x00\n')
+        return (Fields['code'], Text.decode('latin-1', 'replace') or None)
     try:
         Result = decode_packet(Packet, (None, None, []))
     except (Truncated, IndexError, ValueError, KeyError, TypeError):
