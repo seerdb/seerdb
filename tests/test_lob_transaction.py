@@ -50,6 +50,17 @@ _LOB_REPLY_IN_TRANSACTION = (
 )
 
 
+def _fetching(answer):
+    """A stand-in for `_fetch_rows`, the fetch the drain runs with `yield from`
+    (#2919): no I/O, just `answer`'s batch."""
+
+    def fake(self, *a, **k):
+        return answer(*a, **k)
+        yield  # a generator, as the drain expects
+
+    return fake
+
+
 class TestTheDrainFetchesWhateverTheCallStatus(unittest.TestCase):
     def _conn(self):
         conn = OracleConnect()
@@ -58,7 +69,9 @@ class TestTheDrainFetchesWhateverTheCallStatus(unittest.TestCase):
 
     def test_deferred_rows_are_fetched(self):
         batches = [_drained([[1, 'x']])]
-        with patch.object(OracleConnect, 'fetch_more', lambda *a, **k: batches.pop(0)):
+        with patch.object(
+            OracleConnect, '_fetch_rows', _fetching(lambda *a, **k: batches.pop(0))
+        ):
             result = self._conn()._drain_cursor(_deferred())
         self.assertEqual(result[4], [[1, 'x']])
         self.assertEqual(result[1], 0)  # the 1403 sentinel stays internal
@@ -67,7 +80,7 @@ class TestTheDrainFetchesWhateverTheCallStatus(unittest.TestCase):
         def must_not_fetch(*a, **k):
             raise AssertionError('the drain fetched past the end of fetch')
 
-        with patch.object(OracleConnect, 'fetch_more', must_not_fetch):
+        with patch.object(OracleConnect, '_fetch_rows', _fetching(must_not_fetch)):
             result = self._conn()._drain_cursor(_drained([[1]]))
         self.assertEqual(result[4], [[1]])
 
@@ -81,10 +94,44 @@ class TestTheDrainFetchesWhateverTheCallStatus(unittest.TestCase):
                 raise AssertionError('the drain loop did not terminate')
             return _deferred()
 
-        with patch.object(OracleConnect, 'fetch_more', empty):
+        with patch.object(OracleConnect, '_fetch_rows', _fetching(empty)):
             result = self._conn()._drain_cursor(_deferred())
         self.assertEqual(result[4], [])
         self.assertEqual(len(calls), 1)
+
+    def test_a_failed_read_clears_the_carried_row_at_once(self):
+        # A read that fails mid-drain is thrown into the drain where it
+        # yielded, so its `finally` clears the row it carries into the next
+        # batch (#326) before the error reaches the caller, not whenever the
+        # suspended generator is collected (#2919).
+        from seerdb.client._conn_logic import _READ
+        from seerdb.common.tns import _DECODE_PREV_ROW
+
+        conn = self._conn()
+        conn.send = lambda *a, **k: None
+        batches = [(IN_TRANSACTION, 0, 7, ROW_FORMAT, [[1, 'x']], None)]
+
+        def reply(self, Acc=None):
+            # The first fetch's reply is a batch of one row; the second's is
+            # a real read, which fails.
+            if batches:
+                return batches.pop(0)
+            yield _READ
+
+        def broken(*a):
+            raise OSError('the line dropped')
+
+        Carried = 'not reached'
+        with (
+            patch.object(OracleConnect, '_reply', reply),
+            patch.object(OracleConnect, '_next_data_packet', broken),
+        ):
+            try:
+                conn._drain_cursor(_deferred())
+            except OSError:
+                # Read while the error's traceback still holds the drain.
+                Carried = _DECODE_PREV_ROW.get()
+        self.assertIsNone(Carried)
 
 
 class TestTheLobReaderFindsTheEndOfCallInATransaction(unittest.TestCase):
@@ -107,10 +154,11 @@ class TestTheAsyncTwins(unittest.IsolatedAsyncioTestCase):
     async def test_deferred_rows_are_fetched(self):
         conn = AsyncOracleConnect()
         conn.field_version = FIELD_VERSION_11_2
+        batches = [_drained([[1, 'x']])]
         with patch.object(
             AsyncOracleConnect,
-            'fetch_more',
-            AsyncMock(return_value=_drained([[1, 'x']])),
+            '_fetch_rows',
+            _fetching(lambda *a, **k: batches.pop(0)),
         ):
             result = await conn._drain_cursor(_deferred())
         self.assertEqual(result[4], [[1, 'x']])
