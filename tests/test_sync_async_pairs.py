@@ -187,7 +187,7 @@ PAIRS: dict[str, dict[str, str]] = {
         'write_temp_lob': 'e3b0c44298fc',
     },
     'cursor': {
-        '_apply_result': 'f6f3c845fd5c',
+        '_apply_result': 'aabc7815c25c',
         '_check_open': '8704e08b853c',
         '_executemany_arrow': '32249b87fe75',
         '_executemany_block': 'd5dcba15c382',
@@ -209,7 +209,7 @@ PAIRS: dict[str, dict[str, str]] = {
         'fetchall': 'e3b0c44298fc',
         'fetchmany': 'e3b0c44298fc',
         'fetchone': '3bbebf980e5c',
-        'nextset': '9b5ec5511b62',
+        'nextset': 'e3b0c44298fc',
         'parse': 'e3b0c44298fc',
         'scroll': 'e3b0c44298fc',
     },
