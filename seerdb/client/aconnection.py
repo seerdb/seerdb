@@ -97,7 +97,6 @@ from seerdb.common.crypto import validate
 from seerdb.common.exceptions import (
     DatabaseError,
     InterfaceError,
-    InternalError,
     NotSupportedError,
     OperationalError,
     ProgrammingError,
@@ -115,7 +114,6 @@ from seerdb.common.tns import (
     _DTY_8I,
     assemble_packet,
     decode_8i_server_version,
-    decode_lobops_locator,
     decode_refuse_code,
     decode_token_pro,
     decode_token_rpa,
@@ -133,7 +131,6 @@ from seerdb.common.tns import (
     exec_oac_signature,
     find_fast_auth_rpa,
     has_long_class_bind,
-    is_prefixed_locator,
     max_string_size,
     prefixed_locator,
     recording_session_keywords,
@@ -2005,12 +2002,12 @@ class AsyncOracleConnect(_ConnectionLogic):
         amount: int | None = None,
         charset: int | None = None,
     ) -> str | bytes:
-        """Async port of the sync `lob_read`. See its docstring for
-        the wire format we walk through. `prefixed` opts into the
-        ub2-length-prefixed locator form required for temp LOBs (#91);
-        `offset` / `amount` select a slice (#964)."""
+        # A LOB's content, or `amount` of it from `offset` (#964): CLOB / NCLOB
+        # text decoded to `str`, BLOB / BFILE as `bytes`. `prefixed` opts into
+        # the ub2-length-prefixed locator form a temp LOB needs (#91).
         if dialect_lob_objects(self._lob_dialect()):
-            # 9i reads through its own LOBOPS form (#2259); see the sync twin.
+            # 9i reads through its own LOBOPS form (#2259), CLOB text in the
+            # session's charset (#2383).
             from seerdb.client.dialect import lob_object_charset
             from seerdb.common.types import decode_fv2_lob
 
@@ -2022,26 +2019,12 @@ class AsyncOracleConnect(_ConnectionLogic):
                 cast(bytes, Content),
                 lob_object_charset(self._lob_dialect(), charset),
             )
-        from seerdb.common.tns_consts import TNS_TYPE_CLOB
-
-        Extra: dict = {'source_offset': offset}
-        if amount is not None:
-            Extra['amount'] = amount
-        Data = encode_dictionary(
-            self._make_dict(
-                DictionaryType.lobops,
-                locator=Locator,
-                locator_prefixed=prefixed,
-                **Extra,
-            )
+        return cast(
+            'str | bytes',
+            await self._run_io(
+                self._lobops_read(Locator, DataType, prefixed, offset, amount)
+            ),
         )
-        await self.send(TNS_DATA, Data)
-        Content = await self._read_lob_response(
-            len(Locator) + 2 if prefixed else len(Locator)
-        )
-        if DataType == TNS_TYPE_CLOB:
-            return Content.decode('utf-16-be', errors='replace')
-        return Content
 
     async def gettype(self, name: str) -> 'DbObjectType':
         """Async port of `OracleConnect.gettype` (#116): look up a SQL object
@@ -2401,34 +2384,19 @@ class AsyncOracleConnect(_ConnectionLogic):
     async def write_temp_lob(
         self, Locator: bytes, Data: str | bytes, is_blob: bool = False
     ) -> None:
-        """Async port of the sync `write_temp_lob` (#91)."""
+        # Write `Data` into a (temporary) LOB via TTI_LOBOPS WRITE (op 0x0040,
+        # #91), starting at offset 1; paired with create_temp_lob.
         if self._temp_lobs_by_lob_object():
             # Through the LOB object's write: a pooled 11g session's own form
-            # (#2466), a thin OALL8 session's to 9.2 (#2803).
+            # (#2466), the text in UTF-16, counted in its code units; a thin
+            # OALL8 session's to 9.2, the compact one's (#2803).
             await self.lob_write(prefixed_locator(Locator), Data, is_blob=is_blob)
             return
-        from seerdb.common.tns_consts import TNS_LOB_OP_WRITE
-
-        Payload = Data if is_blob else cast(str, Data).encode('utf-16-be')
-        Dict = self._make_dict(
-            DictionaryType.lobops,
-            locator=Locator,
-            data=Payload,
-            # Its length in the LOB's units, which 10g needs (#2803).
-            amount=len(Payload) if is_blob else len(Payload) // 2,
-            operation=TNS_LOB_OP_WRITE,
-        )
-        await self.send(TNS_DATA, encode_dictionary(Dict))
-        await self._confirm_lobops(Amount=self.field_version < FIELD_VERSION_12_1)
+        await self._run_io(self._lobops_write_temp(Locator, Data, is_blob))
 
     async def _confirm_lobops(self, Amount: bool = False) -> None:
-        """Async port of the sync `_confirm_lobops`: receive a content-free
-        LOBOPS response (WRITE / temp / BFILE open-close) and raise on a
-        non-zero OER."""
-        Received = await self._next_data_packet(b'', b'')
-        if Received is False:
-            raise connection_closed('LOBOPS')
-        self._raise_lobops_error(Received[1], Amount)
+        # A content-free LOBOPS reply (_lobops_confirm), read off the socket.
+        await self._run_io(self._lobops_confirm(Amount))
 
     async def lob_write(
         self,
@@ -2438,10 +2406,11 @@ class AsyncOracleConnect(_ConnectionLogic):
         offset: int = 1,
         charset: int | None = None,
     ) -> bytes | None:
-        """Async port of the sync :meth:`lob_write` (#964)."""
-        from typing import cast
+        """Write into a persistent LOB at ``offset`` (1-based), the write half
+        of the LOB object (#964). Returns the UPDATED locator.
 
-        from seerdb.common.tns import decode_lobops_locator
+        Oracle needs the LOB's ROW locked first, so a value fetched without
+        ``SELECT ... FOR UPDATE`` in an open transaction answers ORA-22920."""
         from seerdb.common.tns_consts import TNS_LOB_OP_WRITE
 
         if dialect_lob_objects(self._lob_dialect()):
@@ -2462,33 +2431,22 @@ class AsyncOracleConnect(_ConnectionLogic):
                 ),
             )
             return cast('bytes | None', Updated)
-
-        Payload = Data if is_blob else cast(str, Data).encode('utf-16-be')
-        Dict = self._make_dict(
-            DictionaryType.lobops,
-            locator=Locator,
-            data=Payload,
-            # Its length in the LOB's units, which 10g needs (#2803).
-            amount=len(Payload) if is_blob else len(Payload) // 2,
-            operation=TNS_LOB_OP_WRITE,
-            source_offset=offset,
-            locator_prefixed=False,
+        return cast(
+            'bytes | None',
+            await self._run_io(self._lobops_write(Locator, Data, is_blob, offset)),
         )
-        await self.send(TNS_DATA, encode_dictionary(Dict))
-        Received = await self._next_data_packet(b'', b'')
-        if Received is False:
-            raise connection_closed('LOBOPS')
-        # Below 12.1 the reply echoes the amount the WRITE sent (#2803).
-        self._raise_lobops_error(
-            Received[1], Amount=self.field_version < FIELD_VERSION_12_1
-        )
-        return decode_lobops_locator(Received[1])
 
     async def lob_operation(
         self, Locator: bytes, Operation: int, Amount: int = 0
     ) -> tuple[int | None, bytes | None]:
-        """Async port of the sync :meth:`lob_operation` (#964): one
-        value-returning TTI_LOBOPS operation, returning its ``ub4``."""
+        """Run one value-returning TTI_LOBOPS operation and return its ``ub4``.
+
+        GET_LENGTH / GET_CHUNK_SIZE answer a size, TRIM the new length, and
+        OPEN / CLOSE carry the field without a meaningful value (§14.6). The
+        server raises for the operation itself -- ORA-22293 on a second open,
+        ORA-22289 on a second close, ORA-22920 when the row was never locked --
+        so those reach the caller as ordinary errors (#964).
+        """
         if dialect_lob_objects(self._lob_dialect()):
             # 9i's own LOBOPS form (#2259).
             return cast(
@@ -2497,94 +2455,21 @@ class AsyncOracleConnect(_ConnectionLogic):
                     self._lob_dialect().lob_operation(Locator, Operation, Amount)
                 ),
             )
-        if self.field_version < FIELD_VERSION_10_2:
-            # This is the 10g+ LOBOPS form, which 8i and 9i do not take; a BFILE
-            # fetched there is a LOB now, so fileexists() reaches here (#1103).
-            from seerdb.common.exceptions import NotSupportedError
-
-            raise NotSupportedError('this LOB operation needs Oracle 10g or later')
-        from seerdb.common.tns import decode_lobops_locator, decode_lobops_value
-
-        Data = encode_dictionary(
-            self._make_dict(
-                DictionaryType.lobops,
-                locator=Locator,
-                operation=Operation,
-                amount=Amount,
-            )
-        )
-        await self.send(TNS_DATA, Data)
-        Received = await self._next_data_packet(b'', b'')
-        if Received is False:
-            raise connection_closed('LOBOPS')
-        self._raise_lobops_error(Received[1])
-        return (
-            decode_lobops_value(Received[1]),
-            decode_lobops_locator(Received[1]),
+        return cast(
+            'tuple[int | None, bytes | None]',
+            await self._run_io(self._lobops_value(Locator, Operation, Amount)),
         )
 
     async def bfile_read_native(self, Locator: bytes) -> bytes:
-        """Async port of the sync `bfile_read_native` (#46): FILE_OPEN ->
-        READ -> FILE_CLOSE over TTI_LOBOPS, using the open-flagged locator the
-        server returns from FILE_OPEN."""
+        # Read a BFILE natively over TTI_LOBOPS (#46): FILE_OPEN -> READ ->
+        # FILE_CLOSE (_lobops_bfile), no PL/SQL helper.
         if self._lob_dialect() is not None:
             # 8i and 9i read a BFILE through their own LOBOPS forms; the fetch
             # leaves it a locator for this read (#1103).
             return cast(
                 bytes, await self._drive(self._lob_dialect().bfile_read(Locator))
             )
-        from seerdb.common.tns_consts import (
-            TNS_LOB_OP_FILE_CLOSE,
-            TNS_LOB_OP_FILE_OPEN,
-        )
-
-        # See the sync bfile_read_native: strip LOB.raw's leading ub2
-        # inner-length so the encoder's prefix isn't doubled.
-        if is_prefixed_locator(Locator):
-            Locator = Locator[2:]
-        await self.send(
-            TNS_DATA,
-            encode_dictionary(
-                self._make_dict(
-                    DictionaryType.lobops,
-                    locator=Locator,
-                    operation=TNS_LOB_OP_FILE_OPEN,
-                )
-            ),
-        )
-        Received = await self._next_data_packet(b'', b'')
-        if Received is False:
-            raise connection_closed('BFILE FILE_OPEN')
-        (_, Packet) = Received
-        self._raise_lobops_error(Packet)
-        Opened = decode_lobops_locator(Packet)
-        if Opened is None:
-            raise InternalError(
-                f'unexpected FILE_OPEN response: {Packet[:8].hex() if Packet else None!r}'
-            )
-        try:
-            await self.send(
-                TNS_DATA,
-                encode_dictionary(
-                    self._make_dict(
-                        DictionaryType.lobops, locator=Opened, locator_prefixed=True
-                    )
-                ),
-            )
-            Content = await self._read_lob_response(len(Opened) + 2)
-        finally:
-            await self.send(
-                TNS_DATA,
-                encode_dictionary(
-                    self._make_dict(
-                        DictionaryType.lobops,
-                        locator=Opened,
-                        operation=TNS_LOB_OP_FILE_CLOSE,
-                    )
-                ),
-            )
-            await self._confirm_lobops()
-        return Content
+        return cast(bytes, await self._run_io(self._lobops_bfile(Locator)))
 
     async def bfile_read(self, directory_name: str, file_name: str) -> bytes:
         """Read a BFILE by directory object + filename. Resolves the locator
@@ -2598,32 +2483,8 @@ class AsyncOracleConnect(_ConnectionLogic):
         return Row[0]
 
     async def _read_lob_response(self, LocatorLen: int) -> bytes:
-        """Async port of the sync `_read_lob_response`: the reply walked over
-        the bytes received so far and carried on packet by packet (#1845)."""
-        from seerdb.common.tns import lob_read_reply_step
-
-        Out = bytearray()
-        Data = b''
-        Pos = 0
-        Chunked = False
-        while True:
-            Received = await self._next_data_packet(b'', b'')
-            if Received is False:
-                raise connection_closed('LOBOPS response')
-            (Type, Packet) = Received
-            if Type != TNS_DATA:
-                raise InternalError(f'unexpected LOBOPS response type: {Type!r}')
-            Data = Data[Pos:] + Packet
-            (Pos, Chunked, Done) = lob_read_reply_step(
-                Data,
-                0,
-                Out,
-                Chunked,
-                self.field_version >= FIELD_VERSION_12_1,
-                LocatorLen,
-            )
-            if Done:
-                return bytes(Out)
+        # A LOBOPS READ reply (_lob_content), read off the socket.
+        return cast(bytes, await self._run_io(self._lob_content(LocatorLen)))
 
     async def _raise_txn_reply_error(self) -> None:
         # Raise the error a commit's or rollback's reply carries (#1786). 9i

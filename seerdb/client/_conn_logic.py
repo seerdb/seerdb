@@ -26,7 +26,7 @@ import re
 import socket
 import zoneinfo
 from collections.abc import Generator
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 from seerdb.client.dialect import (
     Dialect,
@@ -2251,6 +2251,217 @@ class _ConnectionLogic:
         (ErrCode, Message) = decode_lobops_oer(Packet, self.field_version, Amount)
         if ErrCode and ErrCode not in (0, ORA_NO_DATA_FOUND):
             raise ora_error(ErrCode, Message)
+
+    # The 10g+ TTI_LOBOPS calls, as generators each connection's _run_io
+    # answers (#2919). The 8i / 9i forms are the dialect's own, through _drive.
+
+    def _lobops_reply(self, What: str) -> Generator[object, Any, bytes]:
+        # One LOBOPS reply packet, or the connection closed as `What`.
+        Received = yield _READ
+        if Received is False:
+            raise connection_closed(What)
+        return Received[1]
+
+    def _lobops_confirm(self, Amount: bool = False) -> Generator[object, Any, None]:
+        # Drain a TTI_LOBOPS response that carries no content (WRITE / temp /
+        # BFILE open-close ops): receive the RPA + OER packet and raise on a
+        # non-zero ORA error. `Amount`: the request sent one, which the reply
+        # echoes (#2803).
+        Packet = yield from self._lobops_reply('LOBOPS')
+        self._raise_lobops_error(Packet, Amount)
+
+    def _lob_content(self, LocatorLen: int) -> Generator[object, Any, bytes]:
+        # A LOBOPS READ reply: TTI_LOB content, return parameters, the closing
+        # TTI_OER (see lob_read_reply_step). It spans packets, so it is walked over
+        # the bytes received so far and carried on as each packet comes (#1845),
+        # through the same break/reset-aware receive as any response (#45).
+        from seerdb.common.tns import lob_read_reply_step
+
+        Out = bytearray()
+        Data = b''
+        Pos = 0
+        Chunked = False
+        while True:
+            Received = yield _READ
+            if Received is False:
+                raise connection_closed('LOBOPS response')
+            (Type, Packet) = Received
+            if Type != TNS_DATA:
+                raise InternalError(f'unexpected LOBOPS response type: {Type!r}')
+            Data = Data[Pos:] + Packet
+            (Pos, Chunked, Done) = lob_read_reply_step(
+                Data,
+                0,
+                Out,
+                Chunked,
+                self.field_version >= FIELD_VERSION_12_1,
+                LocatorLen,
+            )
+            if Done:
+                return bytes(Out)
+
+    def _lobops_read(
+        self,
+        Locator: bytes,
+        DataType: int,
+        prefixed: bool,
+        offset: int,
+        amount: int | None,
+    ) -> Generator[object, Any, str | bytes]:
+        # A READ of `amount` from `offset`. CLOB / NCLOB content is sent as
+        # UTF-16BE on the wire, decoded to `str`; BLOB / BFILE is raw bytes.
+        from seerdb.common.tns_consts import TNS_TYPE_CLOB
+
+        Extra: dict = {'source_offset': offset}
+        if amount is not None:
+            Extra['amount'] = amount
+        yield Send(
+            encode_dictionary(
+                self._make_dict(
+                    DictionaryType.lobops,
+                    locator=Locator,
+                    locator_prefixed=prefixed,
+                    **Extra,
+                )
+            )
+        )
+        Content = yield from self._lob_content(
+            len(Locator) + 2 if prefixed else len(Locator)
+        )
+        if DataType == TNS_TYPE_CLOB:
+            return Content.decode('utf-16-be', errors='replace')
+        return Content
+
+    def _lobops_write(
+        self, Locator: bytes, Data: str | bytes, is_blob: bool, offset: int
+    ) -> Generator[object, Any, bytes | None]:
+        # A WRITE at `offset` into a persistent LOB, returning the updated
+        # locator.
+        from seerdb.common.tns import decode_lobops_locator
+        from seerdb.common.tns_consts import TNS_LOB_OP_WRITE
+
+        Payload = Data if is_blob else cast(str, Data).encode('utf-16-be')
+        yield Send(
+            encode_dictionary(
+                self._make_dict(
+                    DictionaryType.lobops,
+                    locator=Locator,
+                    data=Payload,
+                    # Its length in the LOB's units, which 10g needs (#2803).
+                    amount=len(Payload) if is_blob else len(Payload) // 2,
+                    operation=TNS_LOB_OP_WRITE,
+                    source_offset=offset,
+                    locator_prefixed=False,
+                )
+            )
+        )
+        Packet = yield from self._lobops_reply('LOBOPS')
+        # Below 12.1 the reply echoes the amount the WRITE sent (#2803).
+        self._raise_lobops_error(Packet, Amount=self.field_version < FIELD_VERSION_12_1)
+        return decode_lobops_locator(Packet)
+
+    def _lobops_write_temp(
+        self, Locator: bytes, Data: str | bytes, is_blob: bool
+    ) -> Generator[object, Any, None]:
+        # A WRITE into a temporary LOB from offset 1 (#91): the server answers
+        # with TTI_RPA (updated locator + bytes written) and TTI_OER, walked to
+        # the OER. The encoder chunks payloads > 0xFC bytes itself.
+        from seerdb.common.tns_consts import TNS_LOB_OP_WRITE
+
+        Payload = Data if is_blob else cast(str, Data).encode('utf-16-be')
+        yield Send(
+            encode_dictionary(
+                self._make_dict(
+                    DictionaryType.lobops,
+                    locator=Locator,
+                    data=Payload,
+                    # Its length in the LOB's units, which 10g needs (#2803).
+                    amount=len(Payload) if is_blob else len(Payload) // 2,
+                    operation=TNS_LOB_OP_WRITE,
+                )
+            )
+        )
+        yield from self._lobops_confirm(Amount=self.field_version < FIELD_VERSION_12_1)
+
+    def _lobops_value(
+        self, Locator: bytes, Operation: int, Amount: int
+    ) -> Generator[object, Any, tuple[int | None, bytes | None]]:
+        # One value-returning operation: its ub4 and the updated locator.
+        from seerdb.common.tns import decode_lobops_locator, decode_lobops_value
+
+        if self.field_version < FIELD_VERSION_10_2:
+            # This is the 10g+ LOBOPS form, which 8i and 9i do not take; a BFILE
+            # fetched there is a LOB now, so fileexists() reaches here (#1103).
+            raise NotSupportedError('this LOB operation needs Oracle 10g or later')
+        yield Send(
+            encode_dictionary(
+                self._make_dict(
+                    DictionaryType.lobops,
+                    locator=Locator,
+                    operation=Operation,
+                    amount=Amount,
+                )
+            )
+        )
+        Packet = yield from self._lobops_reply('LOBOPS')
+        self._raise_lobops_error(Packet)
+        return (decode_lobops_value(Packet), decode_lobops_locator(Packet))
+
+    def _lobops_bfile(self, Locator: bytes) -> Generator[object, Any, bytes]:
+        # A BFILE's content (#46): FILE_OPEN -> READ -> FILE_CLOSE, no PL/SQL
+        # helper. FILE_OPEN returns an *updated* locator in its RPA (with the
+        # open flag set); READ / CLOSE must use that one -- a READ against the
+        # original locator returns empty bytes (the symptom that originally
+        # blocked native BFILE support). The READ's locator goes on the wire
+        # ub2-length-prefixed (locator_prefixed), as for temp LOBs.
+        from seerdb.common.tns import decode_lobops_locator, is_prefixed_locator
+        from seerdb.common.tns_consts import (
+            TNS_LOB_OP_FILE_CLOSE,
+            TNS_LOB_OP_FILE_OPEN,
+        )
+
+        # A BFILE locator as fetched (LOB.raw) leads with its own ub2
+        # inner-length; the encoder re-adds that prefix, so pass the body. The
+        # FILE_OPEN response RPA already hands back the body form.
+        if is_prefixed_locator(Locator):
+            Locator = Locator[2:]
+        yield Send(
+            encode_dictionary(
+                self._make_dict(
+                    DictionaryType.lobops,
+                    locator=Locator,
+                    operation=TNS_LOB_OP_FILE_OPEN,
+                )
+            )
+        )
+        Packet = yield from self._lobops_reply('BFILE FILE_OPEN')
+        self._raise_lobops_error(Packet)
+        Opened = decode_lobops_locator(Packet)
+        if Opened is None:
+            raise InternalError(
+                f'unexpected FILE_OPEN response: {Packet[:8].hex() if Packet else None!r}'
+            )
+        try:
+            yield Send(
+                encode_dictionary(
+                    self._make_dict(
+                        DictionaryType.lobops, locator=Opened, locator_prefixed=True
+                    )
+                )
+            )
+            Content = yield from self._lob_content(len(Opened) + 2)
+        finally:
+            yield Send(
+                encode_dictionary(
+                    self._make_dict(
+                        DictionaryType.lobops,
+                        locator=Opened,
+                        operation=TNS_LOB_OP_FILE_CLOSE,
+                    )
+                )
+            )
+            yield from self._lobops_confirm()
+        return Content
 
 
 def _pre10_tier_name_for(Dialect) -> str:
