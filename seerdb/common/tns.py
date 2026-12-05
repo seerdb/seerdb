@@ -8382,7 +8382,7 @@ def is_prefixed_locator(Locator: bytes) -> bool:
 
 # A locator after a big-endian ub2 of its length: a BFILE's locator field
 # (§14.4d).
-_LOB_LOCATOR_FIELD = (
+_LOB_LOCATOR_FIELD: wire_schema.Schema = (
     ('be2', 'locator_length'),
     ('bytes', 'locator', 'locator_length'),
 )
@@ -8396,7 +8396,7 @@ def encode_lob_locator_field(Locator: bytes) -> bytes:
 
 # What a TTI_LOBOPS reply leads with: the RPA token, then the locator as the
 # server now sees it, as a locator field (§14.4). The same in every dialect.
-_LOB_LOCATOR_REPLY = (
+_LOB_LOCATOR_REPLY: wire_schema.Schema = (
     ('const', bytes([TTI_RPA])),
     *_LOB_LOCATOR_FIELD,
 )
@@ -9474,14 +9474,14 @@ def decode_token_wrn(Data: bytes, Acc: tuple) -> tuple:
 # checksum. Large SDU (#155, protocol version >= 315): a ub4 length in their
 # place. Both then carry the type, the flags and a ub2 header checksum, so the
 # type sits at byte 4 in either. The checksums are written as zero.
-_PACKET_HEADER_LEGACY = (
+_PACKET_HEADER_LEGACY: wire_schema.Schema = (
     ('be2', 'size'),
     ('be2', 'checksum'),
     ('u8', 'type'),
     ('u8', 'flags'),
     ('be2', 'header_checksum'),
 )
-_PACKET_HEADER_LARGE = (
+_PACKET_HEADER_LARGE: wire_schema.Schema = (
     ('be4', 'size'),
     ('u8', 'type'),
     ('u8', 'flags'),
@@ -9496,12 +9496,12 @@ _PACKET_HEADER_LARGE_FROM_THIN = wire_schema.compile_decoder(
     _PACKET_HEADER_LARGE, _THIN
 )
 # A DATA packet's data flags, after its header in both layouts (§1.3).
-_DATA_FLAGS = (('be2', 'data_flags'),)
+_DATA_FLAGS: wire_schema.Schema = (('be2', 'data_flags'),)
 _DATA_FLAGS_THIN = wire_schema.compile_encoder(_DATA_FLAGS, _THIN)
 _DATA_FLAGS_FROM_THIN = wire_schema.compile_decoder(_DATA_FLAGS, _THIN)
 # What a reply to a pipelined call leads with (#158, #1059): the token
 # number of the call it answers.
-_RESPONSE_TOKEN = (('const', bytes([TTI_TOKEN])), ('n4', 'token'))
+_RESPONSE_TOKEN: wire_schema.Schema = (('const', bytes([TTI_TOKEN])), ('n4', 'token'))
 _RESPONSE_TOKEN_THIN = wire_schema.compile_encoder(_RESPONSE_TOKEN, _THIN)
 _RESPONSE_TOKEN_FROM_THIN = wire_schema.compile_decoder(_RESPONSE_TOKEN, _THIN)
 
@@ -21905,7 +21905,7 @@ def encode_dictionary_login(Dictionary: dict) -> bytes:
 # offset from the packet's start. The rest is the max connect data the client
 # can receive (0), its two ANO-capable flag bytes, 24 zero bytes, and the
 # 319-era block of the ub4 SDU / TDU and two connect-flag words.
-_CONNECT_HEAD = (
+_CONNECT_HEAD: wire_schema.Schema = (
     ('be2', 'version'),
     ('be2', 'lowest_version'),
     ('be2', 'options'),
@@ -21919,7 +21919,7 @@ _CONNECT_HEAD = (
 )
 _CONNECT_HEAD_THIN = wire_schema.compile_encoder(_CONNECT_HEAD, _THIN)
 _CONNECT_HEAD_FROM_THIN = wire_schema.compile_decoder(_CONNECT_HEAD, _THIN)
-_CONNECT_REST = (
+_CONNECT_REST: wire_schema.Schema = (
     ('pad', 4),
     ('u8', 'flags0'),
     ('u8', 'flags1'),
@@ -21942,7 +21942,7 @@ def decode_connect_head(Body: bytes) -> dict[str, Any]:
 
 # A TNS_REFUSE body: the user and system reasons, then the descriptor that
 # says why after a big-endian ub2 of its length (§2.3).
-_REFUSE = (
+_REFUSE: wire_schema.Schema = (
     ('u8', 'user_reason'),
     ('u8', 'system_reason'),
     ('be2', 'data_length'),
@@ -21954,7 +21954,7 @@ _REFUSE_FROM_THIN = wire_schema.compile_decoder(_REFUSE, _THIN)
 
 # A TNS_MARKER body: a ub1 1, a zero, then the marker's type
 # (TNS_MARKER_TYPE_BREAK, _RESET or _INTERRUPT).
-_MARKER = (
+_MARKER: wire_schema.Schema = (
     ('u8', 'kind'),
     ('pad', 1),
     ('u8', 'marker_type'),
@@ -22050,7 +22050,7 @@ def split_connect(Data: bytes) -> tuple[bytes, bytes | None]:
 # bytes follow. From 315 the real SDU and TDU follow as ub4s, then a byte and
 # the flags2 word a client reads from 318 up; from 319 a sixteen-byte connection
 # id ends it. Measured: 11.2 (24 bytes), 21c (37), 23ai / 26ai (53).
-_ACCEPT_HEAD = (
+_ACCEPT_HEAD: wire_schema.Schema = (
     ('be2', 'version'),
     ('be2', 'options'),
     ('be2', 'sdu16'),
@@ -22063,16 +22063,16 @@ _ACCEPT_HEAD = (
 )
 _ACCEPT_HEAD_THIN = wire_schema.compile_encoder(_ACCEPT_HEAD, _THIN)
 _ACCEPT_HEAD_FROM_THIN = wire_schema.compile_decoder(_ACCEPT_HEAD, _THIN)
-_ACCEPT_ZEROS = (('pad', 8),)
+_ACCEPT_ZEROS: wire_schema.Schema = (('pad', 8),)
 _ACCEPT_ZEROS_THIN = wire_schema.compile_encoder(_ACCEPT_ZEROS, _THIN)
 _ACCEPT_ZEROS_FROM_THIN = wire_schema.compile_decoder(_ACCEPT_ZEROS, _THIN)
-_ACCEPT_LARGE = (
+_ACCEPT_LARGE: wire_schema.Schema = (
     ('be4', 'sdu'),
     ('be4', 'tdu'),
 )
 _ACCEPT_LARGE_THIN = wire_schema.compile_encoder(_ACCEPT_LARGE, _THIN)
 _ACCEPT_LARGE_FROM_THIN = wire_schema.compile_decoder(_ACCEPT_LARGE, _THIN)
-_ACCEPT_FLAGS2 = (
+_ACCEPT_FLAGS2: wire_schema.Schema = (
     ('pad', 1),
     ('be4', 'flags2'),
 )
