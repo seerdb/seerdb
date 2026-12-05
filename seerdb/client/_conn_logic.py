@@ -57,7 +57,7 @@ from seerdb.common.tns import (
     assemble_packet,
     decode_8i_server_version,
     decode_packet,
-    decode_refuse_code,
+    decode_refuse,
     encode_alter_session_piggyback,
     encode_ano_fragment,
     encode_app_context_piggyback,
@@ -3508,7 +3508,7 @@ class _ConnectionLogic:
                     continue
                 case t if t == TNS_REFUSE:
                     Log.debug('handle_login: refuse')
-                    Code = decode_refuse_code(Packet)
+                    Code = decode_refuse(Packet)
                     self._listener_refused = True
                     yield _Call('disconnect')
                     # A refusal is terminal — surface it instead of returning a
