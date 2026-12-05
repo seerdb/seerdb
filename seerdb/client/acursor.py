@@ -336,11 +336,12 @@ class AsyncCursor(_CursorLogic):
         # DML RETURNING ... INTO: write the returned value list onto each Var.
         _assign_return_binds(Bind, Result, self._connection)
         # A LOB a RETURNING bind brought back (#985): the async half of the sync
-        # _resolve_return_bind_lobs -- same rule, awaited read.
+        # _resolve_return_bind_lobs -- same rule, awaited read. A BFILE stays a
+        # LOB, as everywhere fetch_lobs is honoured (#1101).
         KeepReturnLobs = getattr(self._connection, 'fetch_lobs', False)
         for Bucket, Index, Value in _return_bind_lobs(Bind):
             Value._connection = self._connection
-            if not KeepReturnLobs:
+            if not KeepReturnLobs and Value.data_type not in _EXTERNAL_LOB_TYPES:
                 Bucket[Index] = await Value.aread()
         # The LTZ values OUT and RETURNING binds filled, in the session's zone
         # (#2762).

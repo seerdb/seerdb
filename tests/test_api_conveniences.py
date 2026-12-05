@@ -503,3 +503,50 @@ class TestBFileIsNeverMaterialised(unittest.TestCase):
         # proof that a CLOB still takes the materialising path.
         with self.assertRaises(Exception):
             self._row(TNS_TYPE_CLOB)
+
+
+class TestAReturnedBFileStaysALob(unittest.TestCase):
+    # A BFILE a DML RETURNING bind brought back keeps its LOB object under
+    # fetch_lobs=False, in the async cursor as in the sync one (#1101).
+    class _Conn:
+        fetch_lobs = False
+
+        def _ltz_vars(self, Bind):
+            return []
+
+    def _returned(self, cls):
+        from unittest import mock
+
+        from seerdb.client.acursor import AsyncCursor
+        from seerdb.common.datatypes import DB_TYPE_BFILE, Var
+        from seerdb.common.lob import LOB
+        from seerdb.common.tns_consts import TNS_TYPE_BFILE
+
+        Returned = Var(DB_TYPE_BFILE)
+
+        def assign(Bind, Result, Connection=None):
+            Returned._value = [LOB(TNS_TYPE_BFILE, b'locator-bytes')]
+
+        cur = cls.__new__(cls)
+        cur._connection = self._Conn()
+        cur._scrollable = False
+        module = (
+            'seerdb.client.acursor' if cls is AsyncCursor else 'seerdb.client.cursor'
+        )
+        # A DML reply: no error, one row, no columns.
+        Result = (0, 0, 0, (1, None), [], None, None)
+        with mock.patch(f'{module}._assign_return_binds', assign):
+            Done = cur._apply_result([Returned], Result)
+            if cls is AsyncCursor:
+                import asyncio
+
+                asyncio.run(Done)
+        return Returned._value[0]
+
+    def test_both_cursors_keep_the_lob(self):
+        from seerdb.client.acursor import AsyncCursor
+        from seerdb.common.lob import LOB
+
+        for cls in (Cursor, AsyncCursor):
+            with self.subTest(cls.__name__):
+                self.assertIsInstance(self._returned(cls), LOB)
