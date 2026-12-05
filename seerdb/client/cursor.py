@@ -4,14 +4,13 @@
 import contextlib
 import re
 from collections.abc import Iterator
-from typing import Any
 
 from seerdb.client._conn_logic import (
     plsql_inline_limit,
     refuse_pre10_cursor_in_bind,
     temp_lobs_available,
 )
-from seerdb.client._cursor_logic import _CursorLogic, _lob_var_payload, _touched_rowid
+from seerdb.client._cursor_logic import _CursorLogic, _lob_var_payload
 from seerdb.client.typehandlers import apply_fetch_plan, lob_columns
 from seerdb.common.datatypes import (
     _DATE_TNS_TYPES,
@@ -29,14 +28,11 @@ from seerdb.common.exceptions import (
     InterfaceError,
     NotSupportedError,
     ProgrammingError,
-    compilation_warning,
-    ora_error,
 )
 from seerdb.common.sqltext import (
     bind_placeholders,
     canonical_bind_key,
     is_plsql,
-    returning_bind_positions,
     strip_non_bind_text,
 )
 from seerdb.common.tns import _object_bind_type, is_prefixed_locator
@@ -44,10 +40,7 @@ from seerdb.common.tns_consts import (
     AL32UTF8_CHARSET,
     FIELD_VERSION_10_2,
     FIELD_VERSION_12_1,
-    ORA_ARRAY_DML_ERRORS,
-    ORA_NO_DATA_FOUND,
     TNS_FETCH_ORIENTATION_CURRENT,
-    TNS_OER_WARN_COMPILATION_ERROR,
     TNS_TYPE_ADT,
     TNS_TYPE_BFILE,
     TNS_TYPE_BLOB,
@@ -120,16 +113,7 @@ class Cursor(_CursorLogic):
     def execute(
         self, operation: str, parameters=None, *, fetch_decimals: bool | None = None
     ) -> 'Cursor':
-        self._check_open()
-        self._fetch_decimals_for(fetch_decimals)
-        # Re-executing frees any cursor left open by a prior scrollable SELECT.
-        self._release_scroll_cursor()
-        Bind = _bind_temp_lobs(
-            _resolve_parameters(operation, parameters), self._connection
-        )
-        Bind = self._resolve_cursor_binds(Bind)
-        # An ALTER SESSION may set the session's zone (#2762).
-        self._connection._ltz_note_statement(operation)
+        Bind = self._execute_binds(operation, parameters, fetch_decimals)
         Bind = self._promote_large_lob_binds(operation, Bind)
         Bind = _with_object_bind_lobs(
             Bind,
@@ -254,200 +238,60 @@ class Cursor(_CursorLogic):
         BatchErrors: bool = False,
         ArrayDmlRowCounts: bool = False,
     ) -> 'Cursor':
-        # A pending setinputsizes types the binds it names before anything else
-        # looks at them, and is spent by this execute (#696).
-        Bind = self._typed_binds(operation, Bind)
-        if Batch:
-            Batch = [self._typed_binds(operation, Row) for Row in Batch]
-        # Then the input type handler, for each bind still untyped (#2458).
-        (Bind, Batch) = self._handled_binds(Bind, Batch)
+        (Bind, Batch) = self._typed_batch(operation, Bind, Batch)
         # A declared CLOB / BLOB value goes as a temporary LOB, every row of an
         # executemany too, as python-oracledb makes one for each (#902).
         Bind = self._promote_lob_var_binds(Bind)
         if Batch:
             Batch = [self._promote_lob_var_binds(Row) for Row in Batch]
-        self._inputsizes = ((), {})
-        _check_object_bind_support(self._connection, Bind, Batch)
-        Kw: dict[str, Any] = {
-            'Bind': Bind,
-            'Batch': Batch,
-            'BatchErrors': BatchErrors,
-            'ArrayDmlRowCounts': ArrayDmlRowCounts,
-        }
-        ReturnBinds = returning_bind_positions(operation, len(Bind or []))
-        _check_returning_support(self._connection, ReturnBinds, operation)
-        if ReturnBinds:  # DML RETURNING ... INTO (#120)
-            Kw['ReturnBinds'] = ReturnBinds
-        # Server-side scrollable open (#181): mark the cursor scrollable and cap
-        # the open's prefetch to prefetchrows so it stays mid-stream. Gated to a
-        # session at 10.2 or later, a thin OALL8 one to 9.2 included (#2809);
-        # 9i's ALL7 and native OALL8 forms fall back to the buffered scroll (#161).
-        if self._scrollable and self._connection._scrolls_server_side():
-            Kw['scrollable'] = True
-            # 0 is a real answer, not a missing one: it opens the cursor and
-            # reads NOTHING, which is what binding it into a PL/SQL block needs
-            # (the block fetches from row one) and what python-oracledb's
-            # prefetchrows=0 means. Clamping it to 1 silently consumed a row,
-            # so the block resumed one row late (#1048).
-            Kw['Prefetch'] = max(int(self.prefetchrows), 0)
+        Kw = self._execute_request(
+            operation, Bind, Batch, BatchErrors, ArrayDmlRowCounts
+        )
         Result = self._connection.execute(operation, **Kw)
         return self._apply_result(Bind, Result, BatchErrors=BatchErrors)
 
     def _apply_result(self, Bind: list, Result, BatchErrors: bool = False) -> 'Cursor':
-        # Interpret a decoded execute Result tuple into this cursor's rows /
-        # rowcount / description / OUT binds. Split out of _run (#158) so the
-        # request pipelining path can reuse the exact post-processing on a
-        # response it read out-of-band, without re-sending the request.
-        # Wire result tuple from decode_token_oer:
-        #   (call_status, oracle_error_code, cursor_id, (rowcount, col_meta),
-        #    rows, message_or_none, last_rowid, batch_errors, row_counts,
-        #    error_offset)
-        # The trailing slots were added incrementally; tolerate a shorter shape
-        # so a stale build doesn't crash here.
-        try:
-            OraCode = Result[1]
-            RetFormat = Result[3]
-            Rows = Result[4]
-            Message = Result[5] if len(Result) > 5 else None
-            LastRowid = Result[6] if len(Result) > 6 else None
-            ErrorOffset = Result[9] if len(Result) > 9 else None
-            WarnFlags = Result[10] if len(Result) > 10 else 0
-        except (TypeError, IndexError, ValueError) as exc:
-            raise DatabaseError(f'unexpected wire response: {Result!r}') from exc
-
-        # `cursor.warning` (#993): a CREATE that produced a PL/SQL object with
-        # compilation errors SUCCEEDS -- the object exists, invalid -- and says
-        # so only with bit 0x20 of the OER's warn byte. Set here and cleared by
-        # the next execute that does not raise it, so a DROP of the same object
-        # clears it.
-        self.warning = (
-            compilation_warning()
-            if WarnFlags & TNS_OER_WARN_COMPILATION_ERROR
-            else None
-        )
-
-        # Array-DML batch errors (#18): each entry is {offset, code, message}.
-        self._batcherrors = list(Result[7]) if len(Result) > 7 else []
-        # Array-DML per-iteration row counts (#18): list of ints, one per row.
-        self._arraydmlrowcounts = (
-            list(Result[8]) if len(Result) > 8 and Result[8] else []
-        )
-
-        # The column metadata of a result set, if this reply carries one. Read
-        # before the error gate below, which needs it to tell an end-of-fetch
-        # ORA-01403 from a real one.
-        ServerRowCount = None
-        ColMeta = None
-        if isinstance(RetFormat, tuple) and len(RetFormat) >= 2:
-            ServerRowCount = RetFormat[0]
-            if isinstance(RetFormat[1], list):
-                ColMeta = RetFormat[1]
-
-        # ORA-24381 ("error(s) in array DML") is the summary code the server
-        # returns when batcherrors collected per-row failures — not a fatal
-        # error. Surface them through getbatcherrors() instead of raising.
-        #
-        # ORA-01403 is the end-of-fetch sentinel ONLY for a statement that
-        # fetches. A `SELECT ... INTO` inside a PL/SQL block that matches no row
-        # raises it as a real error, and masking it there turned every such
-        # block into a silent success handing back NULL -- the caller's OUT
-        # variable simply stayed None (#1039). A query's execute reply carries
-        # the column metadata, so its presence is what tells the two apart:
-        # nothing can be at the end of a fetch that never had rows to fetch.
-        NonFatal: tuple[int, ...] = (0,)
-        if ColMeta:
-            NonFatal += (ORA_NO_DATA_FOUND,)
-        if BatchErrors:
-            NonFatal += (ORA_ARRAY_DML_ERRORS,)
-        if OraCode not in NonFatal:
-            # An executemany whose batch aborts part-way really DID apply the
-            # rows before the failing one, and the server reports how many in
-            # the same OER field a success reports its own count. Setting it
-            # before the raise is what lets a caller read cursor.rowcount in the
-            # except block and know what to retry -- it used to read the -1 the
-            # cursor was constructed with, or a count left over from an earlier
-            # statement, neither of which says anything (#998).
-            if isinstance(RetFormat, tuple) and isinstance(RetFormat[0], int):
-                self._rowcount = RetFormat[0]
-            Exc = ora_error(OraCode, Message)
-            # oracledb parity: the 0-based character offset of the error in the
-            # statement text, for a parse/bind error (0 when the server reports none).
-            Exc.offset = ErrorOffset
-            raise Exc
-
+        # Interpret a decoded execute Result into this cursor's rows / rowcount
+        # / description / OUT binds; the request pipelining path reuses it on a
+        # reply it read out-of-band (#158).
+        Reply = self._reply_status(Result, BatchErrors)
+        Conn = self._connection
         # PL/SQL OUT / IN OUT binds: write returned values back into any Var
         # objects the caller passed. REF CURSOR OUT binds are fetched here.
-        self._bind_directions = _iov_directions(Result)
-        for Variable, Marker in _assign_out_binds(Bind, Result, self._connection):
+        for Variable, Marker in _assign_out_binds(Bind, Result, Conn):
             # 9i's REF CURSOR arrives with its rows already read (#2246).
             Rows = Marker.get('rows')
             if Rows is None:
-                Rows = self._connection.fetch_all_rows(
-                    Marker['cursor_id'], Marker['row_format']
-                )
-            Variable._value = _build_refcursor_cursor(self._connection, Rows, Marker)
-        _resolve_out_bind_lobs(self._connection, Bind)
-
+                Rows = Conn.fetch_all_rows(Marker['cursor_id'], Marker['row_format'])
+            Variable._value = _build_refcursor_cursor(Conn, Rows, Marker)
+        for Variable in _out_bind_lobs_to_read(Conn, Bind):
+            Variable._value = Variable._value.read()
         # DML RETURNING ... INTO: write the returned value list onto each Var.
-        _assign_return_binds(Bind, Result, self._connection)
-        _resolve_return_bind_lobs(self._connection, Bind)
-        # The LTZ values OUT and RETURNING binds filled, in the session's zone.
-        _resolve_out_bind_ltz(self._connection, Bind)
-
-        # Implicit result sets (#121): queue any DBMS_SQL.RETURN_RESULT cursors
-        # for nextset() to fetch on demand.
-        self._implicit_results = _extract_implicit_results(Result)
-
-        if ColMeta:
-            # A result set (SELECT): no "last modified row", so lastrowid is
-            # cleared even though the server echoes the last fetched row's rowid
-            # in the OER.
-            self._lastrowid = None
-            self._description = [_column_description(C) for C in ColMeta]
-            self._annotations = [_col_annotations(C) for C in ColMeta]
-            self._plan_fetch()
-            self._rows = [
-                _resolve_nested_cursors(
-                    self._connection,
-                    _resolve_objects(
-                        self._connection, _resolve_lobs(self._connection, row)
-                    ),
-                )
-                for row in (Rows or [])
-            ]
-            # For SELECT, the OER's success-iters value is the per-call fetch
-            # count, not the total result set size; len(rows) is the answer
-            # callers expect from cursor.rowcount.
-            self._rowcount = len(self._rows)
-            if self._scrollable and self._connection._scrolls_server_side():
-                # Server-side scrollable open (#181): the cursor stays open and
-                # this Result holds only the first prefetched batch. Record the
-                # window so scroll()/fetchone can reposition + pull more lazily.
-                # Gated as _run is; where the open drained, scroll stays buffered
-                # (#161).
-                CursorId = (
-                    Result[2] if len(Result) > 2 and isinstance(Result[2], int) else 0
-                )
-                self._init_scroll_window(
-                    CursorId,
-                    ColMeta,
-                    ServerRowCount,
-                    len(self._rows),
-                    OraCode == ORA_NO_DATA_FOUND,
-                )
-        else:
-            # DDL / DML / non-result-set statement. OER carries the affected
-            # row count in its success-iters field; surface it, along with the
-            # touched-row rowid (None for DDL / zero-row changes).
-            self._lastrowid = _touched_rowid(LastRowid, ServerRowCount)
-            self._description = None
-            self._annotations = None
-            self._fetch_plan = None
-            self._rows = []
-            self._rowcount = ServerRowCount if isinstance(ServerRowCount, int) else -1
-
-        self._row_index = 0
+        _assign_return_binds(Bind, Result, Conn)
+        for Bucket, Index, Value in _return_bind_lobs_to_read(Conn, Bind):
+            Bucket[Index] = Value.read()
+        # The LTZ values OUT and RETURNING binds filled, in the session's zone
+        # (#2762).
+        LtzVars = [V for V in Conn._ltz_vars(Bind) if Conn._ltz_present(V._value)]
+        if LtzVars:
+            if Conn._ltz_needs_zones():
+                Conn._ltz_load()
+            for V in LtzVars:
+                V._value = Conn._ltz_value(V._value)
+        if self._reply_described(Reply):
+            self._reply_rows(Reply, self._resolve_rows(Reply.Rows))
         return self
+
+    def _resolve_rows(self, Rows) -> list:
+        # A result set's rows as the caller sees them: LOB cells read, object
+        # cells decoded and nested cursors fetched, for execute and nextset.
+        Conn = self._connection
+        return [
+            _resolve_nested_cursors(
+                Conn, _resolve_objects(Conn, _resolve_lobs(Conn, R))
+            )
+            for R in (Rows or [])
+        ]
 
     def arrayvar(self, typ, value_or_numelements, size=None) -> Var:
         """Create a bulk-array bind for a PL/SQL associative array (index-by
@@ -514,24 +358,13 @@ class Cursor(_CursorLogic):
         # With `arraydmlrowcounts=True` the server returns the number of rows
         # each iteration affected, retrievable via `getarraydmlrowcounts()`.
         # A 12c+ feature; raises on an 11g server (oracledb-compatible). #18.
-        self._check_open()
-        if arraydmlrowcounts and self._connection.field_version < FIELD_VERSION_12_1:
-            raise NotSupportedError('arraydmlrowcounts requires an Oracle 12.1+ server')
+        self._executemany_check(arraydmlrowcounts)
         if hasattr(seq_of_parameters, '__arrow_c_stream__'):
             return self._executemany_arrow(
                 operation, seq_of_parameters, batcherrors, arraydmlrowcounts
             )
-        self._batcherrors = []
-        self._arraydmlrowcounts = []
-        Rows = [
-            _bind_temp_lobs(_resolve_parameters(operation, P), self._connection)
-            for P in seq_of_parameters
-        ]
+        Rows = self._executemany_rows(operation, seq_of_parameters)
         if not Rows:
-            self._description = None
-            self._rows = []
-            self._rowcount = 0
-            self._row_index = 0
             return self
         if len(Rows) > 1 and is_plsql(operation):
             return self._executemany_block(operation, Rows)
@@ -722,15 +555,7 @@ class Cursor(_CursorLogic):
         self._description = [_column_description(C) for C in RowFormat]
         self._annotations = [_col_annotations(C) for C in RowFormat]
         self._plan_fetch()
-        self._rows = [
-            _resolve_nested_cursors(
-                self._connection,
-                _resolve_objects(
-                    self._connection, _resolve_lobs(self._connection, Row)
-                ),
-            )
-            for Row in (Rows or [])
-        ]
+        self._rows = self._resolve_rows(Rows)
         self._rowcount = len(self._rows)
         self._row_index = 0
         return True
@@ -1023,8 +848,7 @@ def _assign_out_values(Bind: list, Record: dict, Connection) -> list:
         elif isinstance(Value, LOB):
             # A LOB-class OUT value arrives already built by the IOV reader
             # (#978); the connection is attached, and `fetch_lobs` honoured, by
-            # the caller's _resolve_out_bind_lobs -- which the async cursor does
-            # with an awaited read.
+            # _out_bind_lobs_to_read, whose LOBs each cursor reads.
             Variable._value = Value
         elif Variable.dbtype.tns_type == TNS_TYPE_ADT:
             # Object / collection OUT (#888): the IOV decoder handed back an
@@ -1148,7 +972,7 @@ def _assign_return_values(Bind: list, Records: list, Connection) -> None:
             if TnsType in _LOB_RETURN_TYPES:
                 # A CLOB / BLOB bind's returned value is already a LOB built by
                 # the reader (#985); the connection is attached, and fetch_lobs
-                # honoured, by _resolve_return_bind_lobs.
+                # honoured, by _return_bind_lobs_to_read.
                 PerBind.setdefault(Pos, []).append(list(Values))
                 continue
             # Same rule as the OUT-bind path: a national return bind's value
@@ -1287,18 +1111,21 @@ def _return_value_lists(Variable) -> list:
     return [L for L in Lists if isinstance(L, list)]
 
 
-def _resolve_return_bind_lobs(Connection, Bind) -> None:
-    # Attach the connection to every LOB a RETURNING bind returned and, unless
-    # the connection asks for LOB objects, materialise it -- the same rule
-    # _resolve_lobs applies to a fetched cell. The async cursor does the awaited
-    # half itself.
+def _return_bind_lobs_to_read(Connection, Bind) -> list:
+    """The LOBs a RETURNING bind returned that are to be read in place.
+
+    Each gets the connection; unless the connection asks for LOB objects, it is
+    materialised -- the same rule _resolve_lobs applies to a fetched cell, and a
+    BFILE never (#1101). Each cursor reads them, the async one awaited."""
     from seerdb.common.lob import _EXTERNAL_LOB_TYPES
 
     KeepLobs = getattr(Connection, 'fetch_lobs', False)
+    Out = []
     for Bucket, Index, Value in _return_bind_lobs(Bind):
         Value._connection = Connection
         if not KeepLobs and Value.data_type not in _EXTERNAL_LOB_TYPES:
-            Bucket[Index] = Value.read()
+            Out.append((Bucket, Index, Value))
+    return Out
 
 
 def _bind_var(B) -> 'Var | None':
@@ -1327,20 +1154,24 @@ def _out_bind_lobs(Bind) -> list:
     return [V for V in Vars if V is not None and isinstance(V._value, LOB)]
 
 
-def _resolve_out_bind_lobs(Connection, Bind) -> None:
-    # The sync half of _out_bind_lobs: attach the connection and, unless the
-    # connection asks for LOB objects, materialise -- the same rule
-    # _resolve_lobs applies to a fetched LOB cell.
+def _out_bind_lobs_to_read(Connection, Bind) -> list:
+    """The OUT / IN OUT binds whose LOB is to be read into the Var.
+
+    Each LOB gets the connection; unless the connection asks for LOB objects,
+    it is materialised -- the same rule _resolve_lobs applies to a fetched LOB
+    cell. Each cursor reads them, the async one awaited."""
     from seerdb.common.lob import _DECODED_IMAGE_TYPES, _EXTERNAL_LOB_TYPES
 
     KeepLobs = getattr(Connection, 'fetch_lobs', False)
+    Out = []
     for Variable in _out_bind_lobs(Bind):
         Variable._value._connection = Connection
         if Variable._value.data_type in _EXTERNAL_LOB_TYPES:
             continue
         if KeepLobs and Variable._value.data_type not in _DECODED_IMAGE_TYPES:
             continue
-        Variable._value = Variable._value.read()
+        Out.append(Variable)
+    return Out
 
 
 def _resolve_lobs(Connection, Row: list) -> list:
@@ -1585,19 +1416,6 @@ def _resolve_ltz(Connection, Row: list) -> list:
     if Connection._ltz_needs_zones():
         Connection._ltz_load()
     return Connection._ltz_value(Row)
-
-
-def _resolve_out_bind_ltz(Connection, Bind) -> None:
-    # The same for the values OUT binds filled.
-    if Connection is None:
-        return
-    Vars = [V for V in Connection._ltz_vars(Bind) if Connection._ltz_present(V._value)]
-    if not Vars:
-        return
-    if Connection._ltz_needs_zones():
-        Connection._ltz_load()
-    for V in Vars:
-        V._value = Connection._ltz_value(V._value)
 
 
 def _bind_temp_lobs(Bind: list, Connection: object = None) -> list:

@@ -9,7 +9,9 @@ properties, bind-variable / batch-error helpers, and the buffered (client-side)
 scroll bookkeeping. `_CursorLogic` holds that shared logic; both concrete cursor
 classes inherit it, so a single definition serves both and the sync/async parity
 holds by construction. The genuinely I/O-bound methods (execute, fetch*, the
-server-side scroll path, close, iteration) stay per-class.
+server-side scroll path, close, iteration) stay per-class, but what they decide
+between their I/O calls -- an execute's binds, request and reply, a scroll's
+target -- is here, and each class keeps only the calls (#2919).
 
 The shared ``__init__`` establishes the cursor state the concrete I/O methods
 read and write.
@@ -17,26 +19,48 @@ read and write.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any, NamedTuple
+
 from seerdb.client.defaults import defaults
 from seerdb.client.typehandlers import build_fetch_plan
 from seerdb.common.datatypes import Var
 from seerdb.common.exceptions import (
+    DatabaseError,
     NotSupportedError,
     ProgrammingError,
+    compilation_warning,
     ora_error,
 )
 from seerdb.common.exceptions import (
     Warning as DbWarning,
 )
-from seerdb.common.sqltext import bind_placeholders, is_plsql
+from seerdb.common.sqltext import (
+    bind_placeholders,
+    is_plsql,
+    returning_bind_positions,
+)
 from seerdb.common.tns_consts import (
+    FIELD_VERSION_12_1,
+    ORA_ARRAY_DML_ERRORS,
+    ORA_NO_DATA_FOUND,
     TNS_FETCH_ORIENTATION_ABSOLUTE,
     TNS_FETCH_ORIENTATION_FIRST,
     TNS_FETCH_ORIENTATION_LAST,
     TNS_FETCH_ORIENTATION_RELATIVE,
+    TNS_OER_WARN_COMPILATION_ERROR,
     TNS_TYPE_BLOB,
     TNS_TYPE_CLOB,
 )
+
+
+class _Reply(NamedTuple):
+    # What _reply_status read from an execute's reply, for the steps after it.
+    Result: tuple
+    OraCode: int
+    ColMeta: list | None
+    ServerRowCount: Any
+    Rows: list | None
+    LastRowid: str | None
 
 
 def _lob_var_payload(V: object) -> tuple[bool, bytes | str] | None:
@@ -377,6 +401,257 @@ class _CursorLogic:
         server. oracledb-compatible.
         """
         return list(getattr(self, '_arraydmlrowcounts', []))
+
+    # --- execute: what both cursors decide around their I/O (#2919) ---
+
+    if TYPE_CHECKING:
+        # Each cursor's own, called from the shared steps below.
+        def _check_open(self) -> None: ...
+
+        def _release_scroll_cursor(self) -> None: ...
+
+        def _resolve_cursor_binds(self, Bind: list) -> list: ...
+
+    def _execute_binds(
+        self, operation: str, parameters, fetch_decimals: bool | None
+    ) -> list:
+        # The binds an execute starts from: the parameters resolved against the
+        # statement, a LOB object bound by its locator, and an open cursor as
+        # the REF CURSOR it names (#1047). Re-executing frees any cursor a prior
+        # scrollable SELECT left open (#181).
+        from seerdb.client.cursor import _bind_temp_lobs, _resolve_parameters
+
+        self._check_open()
+        self._fetch_decimals_for(fetch_decimals)
+        self._release_scroll_cursor()
+        Bind = _bind_temp_lobs(
+            _resolve_parameters(operation, parameters), self._connection
+        )
+        Bind = self._resolve_cursor_binds(Bind)
+        # An ALTER SESSION may set the session's zone (#2762).
+        self._connection._ltz_note_statement(operation)
+        return Bind
+
+    def _typed_batch(
+        self, operation: str, Bind: list, Batch: list | None
+    ) -> tuple[list, list | None]:
+        # A pending setinputsizes types the binds it names before anything else
+        # looks at them, and is spent by this execute (#696).
+        Bind = self._typed_binds(operation, Bind)
+        if Batch:
+            Batch = [self._typed_binds(operation, Row) for Row in Batch]
+        # Then the input type handler, for each bind still untyped (#2458).
+        return self._handled_binds(Bind, Batch)
+
+    def _execute_request(
+        self,
+        operation: str,
+        Bind: list,
+        Batch: list | None,
+        BatchErrors: bool,
+        ArrayDmlRowCounts: bool,
+    ) -> dict[str, Any]:
+        # The connection's execute keywords, once the binds are final.
+        from seerdb.client.cursor import (
+            _check_object_bind_support,
+            _check_returning_support,
+        )
+
+        self._inputsizes = ((), {})
+        _check_object_bind_support(self._connection, Bind, Batch)
+        Kw: dict[str, Any] = {
+            'Bind': Bind,
+            'Batch': Batch,
+            'BatchErrors': BatchErrors,
+            'ArrayDmlRowCounts': ArrayDmlRowCounts,
+        }
+        ReturnBinds = returning_bind_positions(operation, len(Bind or []))
+        _check_returning_support(self._connection, ReturnBinds, operation)
+        if ReturnBinds:  # DML RETURNING ... INTO (#120)
+            Kw['ReturnBinds'] = ReturnBinds
+        # Server-side scrollable open (#181): mark the cursor scrollable and cap
+        # the open's prefetch to prefetchrows so it stays mid-stream. Gated to a
+        # session at 10.2 or later, a thin OALL8 one to 9.2 included (#2809);
+        # 9i's ALL7 and native OALL8 forms fall back to the buffered scroll (#161).
+        if self._scrollable and self._connection._scrolls_server_side():
+            Kw['scrollable'] = True
+            # 0 is a real answer, not a missing one: it opens the cursor and
+            # reads NOTHING, which is what binding it into a PL/SQL block needs
+            # (the block fetches from row one) and what python-oracledb's
+            # prefetchrows=0 means. Clamping it to 1 silently consumed a row,
+            # so the block resumed one row late (#1048).
+            Kw['Prefetch'] = max(int(self.prefetchrows), 0)
+        return Kw
+
+    def _reply_status(self, Result, BatchErrors: bool) -> _Reply:
+        # Read an execute's decoded reply up to its binds: the warning, the
+        # batch errors and row counts, and the error it raises, if any. Split
+        # out of _run (#158) so the request pipelining path can reuse it on a
+        # response it read out-of-band, without re-sending the request.
+        # Wire result tuple from decode_token_oer:
+        #   (call_status, oracle_error_code, cursor_id, (rowcount, col_meta),
+        #    rows, message_or_none, last_rowid, batch_errors, row_counts,
+        #    error_offset)
+        # The trailing slots were added incrementally; tolerate a shorter shape
+        # so a stale build doesn't crash here.
+        from seerdb.client.cursor import _iov_directions
+
+        try:
+            OraCode = Result[1]
+            RetFormat = Result[3]
+            Rows = Result[4]
+            Message = Result[5] if len(Result) > 5 else None
+            LastRowid = Result[6] if len(Result) > 6 else None
+            ErrorOffset = Result[9] if len(Result) > 9 else None
+            WarnFlags = Result[10] if len(Result) > 10 else 0
+        except (TypeError, IndexError, ValueError) as exc:
+            raise DatabaseError(f'unexpected wire response: {Result!r}') from exc
+
+        # `cursor.warning` (#993): a CREATE that produced a PL/SQL object with
+        # compilation errors SUCCEEDS -- the object exists, invalid -- and says
+        # so only with bit 0x20 of the OER's warn byte. Set here and cleared by
+        # the next execute that does not raise it, so a DROP of the same object
+        # clears it.
+        self.warning = (
+            compilation_warning()
+            if WarnFlags & TNS_OER_WARN_COMPILATION_ERROR
+            else None
+        )
+
+        # Array-DML batch errors (#18): each entry is {offset, code, message}.
+        self._batcherrors = list(Result[7]) if len(Result) > 7 else []
+        # Array-DML per-iteration row counts (#18): list of ints, one per row.
+        self._arraydmlrowcounts = (
+            list(Result[8]) if len(Result) > 8 and Result[8] else []
+        )
+
+        # The column metadata of a result set, if this reply carries one. Read
+        # before the error gate below, which needs it to tell an end-of-fetch
+        # ORA-01403 from a real one.
+        ServerRowCount = None
+        ColMeta = None
+        if isinstance(RetFormat, tuple) and len(RetFormat) >= 2:
+            ServerRowCount = RetFormat[0]
+            if isinstance(RetFormat[1], list):
+                ColMeta = RetFormat[1]
+
+        # ORA-24381 ("error(s) in array DML") is the summary code the server
+        # returns when batcherrors collected per-row failures — not a fatal
+        # error. Surface them through getbatcherrors() instead of raising.
+        #
+        # ORA-01403 is the end-of-fetch sentinel ONLY for a statement that
+        # fetches. A `SELECT ... INTO` inside a PL/SQL block that matches no row
+        # raises it as a real error, and masking it there turned every such
+        # block into a silent success handing back NULL -- the caller's OUT
+        # variable simply stayed None (#1039). A query's execute reply carries
+        # the column metadata, so its presence is what tells the two apart:
+        # nothing can be at the end of a fetch that never had rows to fetch.
+        NonFatal: tuple[int, ...] = (0,)
+        if ColMeta:
+            NonFatal += (ORA_NO_DATA_FOUND,)
+        if BatchErrors:
+            NonFatal += (ORA_ARRAY_DML_ERRORS,)
+        if OraCode not in NonFatal:
+            # An executemany whose batch aborts part-way really DID apply the
+            # rows before the failing one, and the server reports how many in
+            # the same OER field a success reports its own count. Setting it
+            # before the raise is what lets a caller read cursor.rowcount in the
+            # except block and know what to retry -- it used to read the -1 the
+            # cursor was constructed with, or a count left over from an earlier
+            # statement, neither of which says anything (#998).
+            if isinstance(RetFormat, tuple) and isinstance(RetFormat[0], int):
+                self._rowcount = RetFormat[0]
+            Exc = ora_error(OraCode, Message)
+            # oracledb parity: the 0-based character offset of the error in the
+            # statement text, for a parse/bind error (0 when the server reports none).
+            Exc.offset = ErrorOffset
+            raise Exc
+
+        self._bind_directions = _iov_directions(Result)
+        return _Reply(Result, OraCode, ColMeta, ServerRowCount, Rows, LastRowid)
+
+    def _reply_described(self, Reply: _Reply) -> bool:
+        # After the binds: queue the implicit result sets and describe the
+        # reply. True for a result set, whose rows the cursor resolves and hands
+        # to _reply_rows.
+        from seerdb.client.cursor import (
+            _col_annotations,
+            _column_description,
+            _extract_implicit_results,
+        )
+
+        # Implicit result sets (#121): queue any DBMS_SQL.RETURN_RESULT cursors
+        # for nextset() to fetch on demand.
+        self._implicit_results = _extract_implicit_results(Reply.Result)
+        if not Reply.ColMeta:
+            # DDL / DML / non-result-set statement. OER carries the affected
+            # row count in its success-iters field; surface it, along with the
+            # touched-row rowid (None for DDL / zero-row changes).
+            Count = Reply.ServerRowCount
+            self._lastrowid = _touched_rowid(Reply.LastRowid, Count)
+            self._description = None
+            self._annotations = None
+            self._fetch_plan = None
+            self._rows = []
+            self._rowcount = Count if isinstance(Count, int) else -1
+            self._row_index = 0
+            return False
+        # A result set (SELECT): no "last modified row", so lastrowid is
+        # cleared even though the server echoes the last fetched row's rowid in
+        # the OER.
+        self._lastrowid = None
+        self._description = [_column_description(C) for C in Reply.ColMeta]
+        self._annotations = [_col_annotations(C) for C in Reply.ColMeta]
+        self._plan_fetch()
+        return True
+
+    def _reply_rows(self, Reply: _Reply, Rows: list) -> None:
+        # A result set's first rows, resolved, as the buffer.
+        self._rows = Rows
+        # For SELECT, the OER's success-iters value is the per-call fetch count,
+        # not the total result set size; len(rows) is the answer callers expect
+        # from cursor.rowcount.
+        self._rowcount = len(Rows)
+        if self._scrollable and self._connection._scrolls_server_side():
+            # Server-side scrollable open (#181): the cursor stays open and this
+            # reply holds only the first prefetched batch. Record the window so
+            # scroll()/fetchone can reposition + pull more lazily. Gated as the
+            # request is; where the open drained, scroll stays buffered (#161).
+            Result = Reply.Result
+            CursorId = (
+                Result[2] if len(Result) > 2 and isinstance(Result[2], int) else 0
+            )
+            self._init_scroll_window(
+                CursorId,
+                Reply.ColMeta or [],
+                Reply.ServerRowCount,
+                len(Rows),
+                Reply.OraCode == ORA_NO_DATA_FOUND,
+            )
+        self._row_index = 0
+
+    def _executemany_rows(self, operation: str, seq_of_parameters) -> list:
+        # Each row's binds for an executemany. With no rows, the cursor is left
+        # as an execute of nothing leaves it, and the list is empty.
+        from seerdb.client.cursor import _bind_temp_lobs, _resolve_parameters
+
+        self._batcherrors = []
+        self._arraydmlrowcounts = []
+        Rows = [
+            _bind_temp_lobs(_resolve_parameters(operation, P), self._connection)
+            for P in seq_of_parameters
+        ]
+        if not Rows:
+            self._description = None
+            self._rows = []
+            self._rowcount = 0
+            self._row_index = 0
+        return Rows
+
+    def _executemany_check(self, arraydmlrowcounts: bool) -> None:
+        self._check_open()
+        if arraydmlrowcounts and self._connection.field_version < FIELD_VERSION_12_1:
+            raise NotSupportedError('arraydmlrowcounts requires an Oracle 12.1+ server')
 
     def _init_scroll_window(
         self, cursor_id: int, colmeta: list, server_rowcount, batch_len: int, eof: bool
