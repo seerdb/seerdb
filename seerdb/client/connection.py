@@ -65,7 +65,6 @@ from seerdb.common.crypto import validate
 from seerdb.common.exceptions import (
     DatabaseError,
     InterfaceError,
-    InternalError,
     NotSupportedError,
     OperationalError,
     ProgrammingError,
@@ -86,7 +85,6 @@ from seerdb.common.tns import (
     decode_8i_server_version,
     decode_accept_body,
     decode_error_reply,
-    decode_lobops_locator,
     decode_refuse_code,
     decode_token_pro,
     decode_token_rpa,
@@ -107,8 +105,6 @@ from seerdb.common.tns import (
     exec_oac_signature,
     find_fast_auth_rpa,
     has_long_class_bind,
-    is_prefixed_locator,
-    lob_read_reply_step,
     max_string_size,
     prefixed_locator,
     recording_session_keywords,
@@ -2606,16 +2602,9 @@ class OracleConnect(_ConnectionLogic):
         amount: int | None = None,
         charset: int | None = None,
     ) -> str | bytes:
-        # Send TTI_LOBOPS READ for the given locator and decode the response.
-        # The response carries:
-        #
-        #   TNS_MSG_TYPE_LOB_DATA (= 14)  →  length-prefixed content chunk
-        #   TTI_RPA                       →  return parameters (locator update +
-        #                                    actual amount); we skip these
-        #   TTI_OER                       →  end-of-call status
-        #
-        # CLOB / NCLOB content is sent as UTF-16BE on the wire; BLOB / BFILE
-        # is raw bytes. We decode CLOB to `str` and surface BLOB as `bytes`.
+        # A LOB's content, or `amount` of it from `offset` (#964): CLOB / NCLOB
+        # text decoded to `str`, BLOB / BFILE as `bytes`. `prefixed` opts into
+        # the ub2-length-prefixed locator form a temp LOB needs (#91).
         if dialect_lob_objects(self._lob_dialect()):
             # 9i reads through its own LOBOPS form (#2259), CLOB text in the
             # session's charset (#2383).
@@ -2628,26 +2617,12 @@ class OracleConnect(_ConnectionLogic):
                 cast(bytes, Content),
                 lob_object_charset(self._lob_dialect(), charset),
             )
-        from seerdb.common.tns_consts import TNS_TYPE_CLOB
-
-        Extra: dict = {'source_offset': offset}
-        if amount is not None:
-            Extra['amount'] = amount
-        Data = encode_dictionary(
-            self._make_dict(
-                DictionaryType.lobops,
-                locator=Locator,
-                locator_prefixed=prefixed,
-                **Extra,
-            )
+        return cast(
+            'str | bytes',
+            self._run_io(
+                self._lobops_read(Locator, DataType, prefixed, offset, amount)
+            ),
         )
-        self.send(TNS_DATA, Data)
-        Content = self._read_lob_response(
-            len(Locator) + 2 if prefixed else len(Locator)
-        )
-        if DataType == TNS_TYPE_CLOB:
-            return Content.decode('utf-16-be', errors='replace')
-        return Content
 
     def gettype(self, name: str) -> 'DbObjectType':
         """Look up a SQL object type by name and return a ``DbObjectType``.
@@ -3031,7 +3006,6 @@ class OracleConnect(_ConnectionLogic):
 
         Oracle needs the LOB's ROW locked first, so a value fetched without
         ``SELECT ... FOR UPDATE`` in an open transaction answers ORA-22920."""
-        from seerdb.common.tns import decode_lobops_locator
         from seerdb.common.tns_consts import TNS_LOB_OP_WRITE
 
         if dialect_lob_objects(self._lob_dialect()):
@@ -3052,66 +3026,27 @@ class OracleConnect(_ConnectionLogic):
                 ),
             )
             return cast('bytes | None', Updated)
-
-        Payload = Data if is_blob else cast(str, Data).encode('utf-16-be')
-        Dict = self._make_dict(
-            DictionaryType.lobops,
-            locator=Locator,
-            data=Payload,
-            # Its length in the LOB's units, which 10g needs (#2803).
-            amount=len(Payload) if is_blob else len(Payload) // 2,
-            operation=TNS_LOB_OP_WRITE,
-            source_offset=offset,
-            locator_prefixed=False,
+        return cast(
+            'bytes | None',
+            self._run_io(self._lobops_write(Locator, Data, is_blob, offset)),
         )
-        self.send(TNS_DATA, encode_dictionary(Dict))
-        Received = self._next_data_packet(b'', b'')
-        if Received is False:
-            raise connection_closed('LOBOPS')
-        # Below 12.1 the reply echoes the amount the WRITE sent (#2803).
-        self._raise_lobops_error(
-            Received[1], Amount=self.field_version < FIELD_VERSION_12_1
-        )
-        return decode_lobops_locator(Received[1])
 
     def write_temp_lob(
         self, Locator: bytes, Data: str | bytes, is_blob: bool = False
     ) -> None:
         # Write `Data` into a (temporary) LOB via TTI_LOBOPS WRITE (op 0x0040,
-        # #91), starting at offset 1. CLOB content goes on the wire as UTF-16BE;
-        # BLOB content is raw bytes. The server answers with TTI_RPA (updated
-        # locator + bytes written) followed by TTI_OER (call status); we walk to
-        # the OER and raise on a real error. Paired with create_temp_lob. The
-        # encoder chunks payloads > 0xFC bytes itself.
+        # #91), starting at offset 1; paired with create_temp_lob.
         if self._temp_lobs_by_lob_object():
             # Through the LOB object's write: a pooled 11g session's own form
             # (#2466), the text in UTF-16, counted in its code units; a thin
             # OALL8 session's to 9.2, the compact one's (#2803).
             self.lob_write(prefixed_locator(Locator), Data, is_blob=is_blob)
             return
-        from seerdb.common.tns_consts import TNS_LOB_OP_WRITE
-
-        Payload = Data if is_blob else cast(str, Data).encode('utf-16-be')
-        Dict = self._make_dict(
-            DictionaryType.lobops,
-            locator=Locator,
-            data=Payload,
-            # Its length in the LOB's units, which 10g needs (#2803).
-            amount=len(Payload) if is_blob else len(Payload) // 2,
-            operation=TNS_LOB_OP_WRITE,
-        )
-        self.send(TNS_DATA, encode_dictionary(Dict))
-        self._confirm_lobops(Amount=self.field_version < FIELD_VERSION_12_1)
+        self._run_io(self._lobops_write_temp(Locator, Data, is_blob))
 
     def _confirm_lobops(self, Amount: bool = False) -> None:
-        # Drain a TTI_LOBOPS response that carries no content (WRITE / temp /
-        # BFILE open-close ops): receive the RPA + OER packet and raise on a
-        # non-zero ORA error. `Amount`: the request sent one, which the reply
-        # echoes (#2803).
-        Received = self._next_data_packet(b'', b'')
-        if Received is False:
-            raise connection_closed('LOBOPS')
-        self._raise_lobops_error(Received[1], Amount)
+        # A content-free LOBOPS reply (_lobops_confirm), read off the socket.
+        self._run_io(self._lobops_confirm(Amount))
 
     def lob_operation(
         self, Locator: bytes, Operation: int, Amount: int = 0
@@ -3132,96 +3067,19 @@ class OracleConnect(_ConnectionLogic):
                     self._lob_dialect().lob_operation(Locator, Operation, Amount)
                 ),
             )
-        if self.field_version < FIELD_VERSION_10_2:
-            # This is the 10g+ LOBOPS form, which 8i and 9i do not take; a BFILE
-            # fetched there is a LOB now, so fileexists() reaches here (#1103).
-            from seerdb.common.exceptions import NotSupportedError
-
-            raise NotSupportedError('this LOB operation needs Oracle 10g or later')
-        from seerdb.common.tns import decode_lobops_locator, decode_lobops_value
-
-        Data = encode_dictionary(
-            self._make_dict(
-                DictionaryType.lobops,
-                locator=Locator,
-                operation=Operation,
-                amount=Amount,
-            )
-        )
-        self.send(TNS_DATA, Data)
-        Received = self._next_data_packet(b'', b'')
-        if Received is False:
-            raise connection_closed('LOBOPS')
-        self._raise_lobops_error(Received[1])
-        return (
-            decode_lobops_value(Received[1]),
-            decode_lobops_locator(Received[1]),
+        return cast(
+            'tuple[int | None, bytes | None]',
+            self._run_io(self._lobops_value(Locator, Operation, Amount)),
         )
 
     def bfile_read_native(self, Locator: bytes) -> bytes:
         # Read a BFILE natively over TTI_LOBOPS (#46): FILE_OPEN -> READ ->
-        # FILE_CLOSE, no PL/SQL helper. FILE_OPEN returns an *updated* locator
-        # in its RPA (with the open flag set); READ / CLOSE must use that one —
-        # a READ against the original locator returns empty bytes (the symptom
-        # that originally blocked native BFILE support). The locator goes on the
-        # wire ub2-length-prefixed (locator_prefixed), as for temp LOBs.
+        # FILE_CLOSE (_lobops_bfile), no PL/SQL helper.
         if self._lob_dialect() is not None:
             # 8i and 9i read a BFILE through their own LOBOPS forms; the fetch
             # leaves it a locator for this read (#1103).
             return cast(bytes, self._drive(self._lob_dialect().bfile_read(Locator)))
-        from seerdb.common.tns_consts import (
-            TNS_LOB_OP_FILE_CLOSE,
-            TNS_LOB_OP_FILE_OPEN,
-        )
-
-        # A BFILE locator as fetched (LOB.raw) leads with its own ub2
-        # inner-length; the encoder re-adds that prefix, so pass the body. The
-        # FILE_OPEN response RPA already hands back the body form.
-        if is_prefixed_locator(Locator):
-            Locator = Locator[2:]
-        self.send(
-            TNS_DATA,
-            encode_dictionary(
-                self._make_dict(
-                    DictionaryType.lobops,
-                    locator=Locator,
-                    operation=TNS_LOB_OP_FILE_OPEN,
-                )
-            ),
-        )
-        Received = self._next_data_packet(b'', b'')
-        if Received is False:
-            raise connection_closed('BFILE FILE_OPEN')
-        (_, Packet) = Received
-        self._raise_lobops_error(Packet)
-        Opened = decode_lobops_locator(Packet)
-        if Opened is None:
-            raise InternalError(
-                f'unexpected FILE_OPEN response: {Packet[:8].hex() if Packet else None!r}'
-            )
-        try:
-            self.send(
-                TNS_DATA,
-                encode_dictionary(
-                    self._make_dict(
-                        DictionaryType.lobops, locator=Opened, locator_prefixed=True
-                    )
-                ),
-            )
-            Content = self._read_lob_response(len(Opened) + 2)
-        finally:
-            self.send(
-                TNS_DATA,
-                encode_dictionary(
-                    self._make_dict(
-                        DictionaryType.lobops,
-                        locator=Opened,
-                        operation=TNS_LOB_OP_FILE_CLOSE,
-                    )
-                ),
-            )
-            self._confirm_lobops()
-        return Content
+        return cast(bytes, self._run_io(self._lobops_bfile(Locator)))
 
     def bfile_read(self, directory_name: str, file_name: str) -> bytes:
         # Read a BFILE by directory object + filename. Resolves the locator with
@@ -3237,32 +3095,8 @@ class OracleConnect(_ConnectionLogic):
         return Cur.fetchone()[0]
 
     def _read_lob_response(self, LocatorLen: int) -> bytes:
-        # A LOBOPS READ reply: TTI_LOB content, return parameters, the closing
-        # TTI_OER (see lob_read_reply_step). It spans packets, so it is walked over
-        # the bytes received so far and carried on as each packet comes (#1845),
-        # through the same break/reset-aware receive as any response (#45).
-        Out = bytearray()
-        Data = b''
-        Pos = 0
-        Chunked = False
-        while True:
-            Received = self._next_data_packet(b'', b'')
-            if Received is False:
-                raise connection_closed('LOBOPS response')
-            (Type, Packet) = Received
-            if Type != TNS_DATA:
-                raise InternalError(f'unexpected LOBOPS response type: {Type!r}')
-            Data = Data[Pos:] + Packet
-            (Pos, Chunked, Done) = lob_read_reply_step(
-                Data,
-                0,
-                Out,
-                Chunked,
-                self.field_version >= FIELD_VERSION_12_1,
-                LocatorLen,
-            )
-            if Done:
-                return bytes(Out)
+        # A LOBOPS READ reply (_lob_content), read off the socket.
+        return cast(bytes, self._run_io(self._lob_content(LocatorLen)))
 
     def _raise_txn_reply_error(self) -> None:
         # Raise the error a commit's or rollback's reply carries (#1786). 9i
