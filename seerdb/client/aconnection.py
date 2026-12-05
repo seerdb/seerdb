@@ -30,10 +30,14 @@ if TYPE_CHECKING:
     from seerdb.common.dbobject import DbObjectType
 
 from seerdb.client._conn_logic import (
+    _COLL_TYPES_SQL,
+    _PLSQL_COLL_TYPES_SQL,
     _READ,
     _RECV_RAW,
     SESSION_SHUTDOWN_MESSAGE,
+    _collection_layout,
     _ConnectionLogic,
+    _plsql_collection_layout,
     _pre10_tier_name_for,
     _ReadOn,
     _transaction_priority,
@@ -2308,94 +2312,42 @@ class AsyncOracleConnect(_ConnectionLogic):
     async def _plsql_collection_describe(
         self, owner: str, package: str, name: str
     ) -> dict:
-        """Async port of `OracleConnect._plsql_collection_describe` (#1030)."""
-        from seerdb.common.dbobject import (
-            COLLECTION_NESTED_TABLE,
-            COLLECTION_PLSQL_INDEX_TABLE,
-            COLLECTION_VARRAY,
-            national_charset,
-            type_name_to_tns,
-        )
-
+        # A package COLLECTION's element type and kind (#1030).
         Rows = self._rows(
-            await self.execute(
-                'SELECT coll_type, elem_type_name, elem_type_owner, '
-                'elem_type_package, upper_bound, character_set_name '
-                'FROM all_plsql_coll_types '
-                'WHERE owner = :1 AND package_name = :2 AND type_name = :3',
-                Bind=[owner, package, name],
-            )
+            await self.execute(_PLSQL_COLL_TYPES_SQL, Bind=[owner, package, name])
         )
         if not Rows:
             return {'is_collection': True}
-        (CollType, ElemName, ElemOwner, ElemPackage, Upper) = Rows[0][:5]
-        Element: dict = {
-            'name': 'element',
-            'type_name': ElemName,
-            'data_type': type_name_to_tns(ElemName),
-            'charset': national_charset(Rows[0][5]),
-        }
+        Layout = _plsql_collection_layout(Rows[0])
+        (_CollType, ElemName, ElemOwner, ElemPackage) = Rows[0][:4]
         if ElemPackage:
-            Element['object_type'] = await self._describe_plsql_type(
+            Layout['element']['object_type'] = await self._describe_plsql_type(
                 ElemOwner, ElemPackage, ElemName
             )
         elif ElemOwner:
-            Element['object_type'] = await self._describe_object_type(
+            Layout['element']['object_type'] = await self._describe_object_type(
                 ElemOwner, ElemName
             )
-        return {
-            'is_collection': True,
-            'collection_type': {
-                'PL/SQL INDEX TABLE': COLLECTION_PLSQL_INDEX_TABLE,
-                'VARYING ARRAY': COLLECTION_VARRAY,
-            }.get(CollType, COLLECTION_NESTED_TABLE),
-            'element': Element,
-            'max_elements': int(Upper) if Upper else 0,
-        }
+        return Layout
 
     async def _collection_describe(self, owner, name, typecode) -> dict:
-        """Async port of `OracleConnect._collection_describe` (#117/#118)."""
+        # For a collection type (#117/#118) read the single element type + kind
+        # from ALL_COLL_TYPES. Returns the DbObjectType collection kwargs (empty
+        # for a non-collection object type).
         if typecode != 'COLLECTION':
             return {}
-        from seerdb.common.dbobject import (
-            COLLECTION_NESTED_TABLE,
-            COLLECTION_VARRAY,
-            national_charset,
-            type_name_to_tns,
-        )
-
-        Res = await self.execute(
-            'SELECT coll_type, elem_type_name, elem_type_owner, length, '
-            'precision, scale, upper_bound, character_set_name '
-            'FROM all_coll_types WHERE owner = :1 AND type_name = :2',
-            Bind=[owner, name],
-        )
-        Rows = self._rows(Res)
+        Rows = self._rows(await self.execute(_COLL_TYPES_SQL, Bind=[owner, name]))
         if not Rows:
             return {'is_collection': True}
-        (CollType, ElemType, ElemOwner, _Len, _Prec, _Scale, Upper) = Rows[0][:7]
-        Element: dict = {
-            'name': 'element',
-            'type_name': ElemType,
-            'data_type': type_name_to_tns(ElemType),
-            'charset': national_charset(Rows[0][7]),
-        }
+        Layout = _collection_layout(Rows[0])
+        (_CollType, ElemType, ElemOwner) = Rows[0][:3]
         if ElemOwner:
-            # A collection of a UDT (#1254): embed the element type's layout so
-            # the decoder can recurse per element, as the sync describe does.
-            Element['object_type'] = await self._describe_object_type(
+            # A collection of a UDT (#118, #1254): embed the element type's
+            # layout so the decoder can recurse per element without a connection.
+            Layout['element']['object_type'] = await self._describe_object_type(
                 ElemOwner, ElemType
             )
-        return {
-            'is_collection': True,
-            'collection_type': (
-                COLLECTION_VARRAY
-                if CollType == 'VARYING ARRAY'
-                else COLLECTION_NESTED_TABLE
-            ),
-            'element': Element,
-            'max_elements': int(Upper) if Upper else 0,
-        }
+        return Layout
 
     async def _object_type_layout(self, schema: str | None, name: str | None) -> list:
         """The ordered attribute layout (#115 read path), via the type describe."""

@@ -29,6 +29,34 @@ from seerdb.common.exceptions import (
     Warning as DbWarning,
 )
 from seerdb.common.sqltext import bind_placeholders, is_plsql
+from seerdb.common.tns_consts import (
+    TNS_FETCH_ORIENTATION_ABSOLUTE,
+    TNS_FETCH_ORIENTATION_FIRST,
+    TNS_FETCH_ORIENTATION_LAST,
+    TNS_FETCH_ORIENTATION_RELATIVE,
+    TNS_TYPE_BLOB,
+    TNS_TYPE_CLOB,
+)
+
+
+def _lob_var_payload(V: object) -> tuple[bool, bytes | str] | None:
+    # A CLOB / BLOB bound through a Var (cursor.var / setinputsizes) has no
+    # inline wire form -- its value rides as a temp-LOB locator, the way
+    # python-oracledb's createlob does (#902). For such a Var with a non-NULL
+    # value, whether it is a BLOB and what to write into the temp LOB; None for
+    # any other bind. A NULL Var (a pure OUT, or a NULL IN bind) keeps its typed
+    # form, which carries the LOB bind OAC.
+    if not (
+        isinstance(V, Var)
+        and not V.is_array
+        and V.dbtype.tns_type in (TNS_TYPE_CLOB, TNS_TYPE_BLOB)
+        and V._value is not None
+    ):
+        return None
+    Payload = (
+        bytes(V._value) if isinstance(V._value, (bytes, bytearray)) else str(V._value)
+    )
+    return (V.dbtype.tns_type == TNS_TYPE_BLOB, Payload)
 
 
 def _declared_bind(declared: object, value: object) -> Var:
@@ -388,6 +416,47 @@ class _CursorLogic:
         self._scroll_buf_max = self._scroll_buf_min + batch_len
         self._scroll_consumed = self._scroll_buf_min - 1
         self._row_index = 0
+
+    def _scroll_target(self, value: int, mode: str) -> tuple[int, int] | None:
+        # #181 server-side scroll: map the mode to a fetch orientation + desired
+        # 1-based row, for a re-execute of the open cursor at the new position
+        # (oracledb's _create_scroll_message). A target already in the current
+        # buffer is satisfied here, with no round trip, and gives None.
+        if mode == 'relative':
+            Orientation = TNS_FETCH_ORIENTATION_RELATIVE
+            Desired = self._scroll_consumed + value
+        elif mode == 'absolute':
+            Orientation = TNS_FETCH_ORIENTATION_ABSOLUTE
+            Desired = value
+        elif mode == 'first':
+            Orientation = TNS_FETCH_ORIENTATION_FIRST
+            Desired = 1
+        elif mode == 'last':
+            Orientation = TNS_FETCH_ORIENTATION_LAST
+            Desired = 0
+        else:
+            raise ProgrammingError(f'invalid scroll mode: {mode!r}')
+        # A target before the first row leaves the result set (PEP 249); raise
+        # locally rather than sending an invalid position to the server.
+        if mode in ('relative', 'absolute') and Desired < 1:
+            raise IndexError('scroll operation would leave the result set')
+        # Buffer hit: the target row is already in the current window -- just
+        # move the index.
+        if mode != 'last' and self._scroll_buf_min <= Desired < self._scroll_buf_max:
+            self._row_index = Desired - self._scroll_buf_min
+            self._scroll_consumed = Desired - 1
+            return None
+        return (Orientation, Desired)
+
+    def _scroll_landed(self, batch: list, eof: bool, server_rowcount) -> None:
+        # Take a scroll re-execute's batch as the buffer (oracledb's
+        # _post_process_scroll). An empty batch scrolled off the end: the window
+        # resets to empty, so a later scroll() can't buffer-hit a stale one, and
+        # the next fetchone returns None.
+        self._scroll_note(batch)
+        self._rows = batch
+        self._scroll_set_window(server_rowcount, len(batch))
+        self._scroll_eof = eof or not batch
 
     def _scroll_buffered(self, value: int, mode: str) -> None:
         # #161 fallback: the whole result set is in self._rows, so scroll() is a

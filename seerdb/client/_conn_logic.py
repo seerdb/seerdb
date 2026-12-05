@@ -228,6 +228,84 @@ _O7_XA_NAMES: list[tuple[bytes, bytes]] = [
 # The two zones a TIMESTAMP WITH LOCAL TIME ZONE value is shifted between (#2762):
 # it arrives in DBTIMEZONE and is handed out in SESSIONTIMEZONE, as OCI does.
 _LTZ_ZONES_SQL = 'SELECT DBTIMEZONE, SESSIONTIMEZONE FROM DUAL'
+
+# A collection type's element type and kind (#117/#118), and a package
+# collection's (#1030); read into a layout by _collection_layout and
+# _plsql_collection_layout.
+_COLL_TYPES_SQL = (
+    'SELECT coll_type, elem_type_name, elem_type_owner, length, '
+    'precision, scale, upper_bound, character_set_name '
+    'FROM all_coll_types WHERE owner = :1 AND type_name = :2'
+)
+_PLSQL_COLL_TYPES_SQL = (
+    'SELECT coll_type, elem_type_name, elem_type_owner, '
+    'elem_type_package, upper_bound, character_set_name '
+    'FROM all_plsql_coll_types '
+    'WHERE owner = :1 AND package_name = :2 AND type_name = :3'
+)
+
+
+def _collection_layout(Row) -> dict:
+    # The DbObjectType collection kwargs from an _COLL_TYPES_SQL row. A
+    # collection of a UDT (#118) also needs its element type's layout embedded,
+    # so the decoder can recurse per element without a connection: the caller
+    # describes it (elem_type_owner set) and sets element['object_type'].
+    from seerdb.common.dbobject import (
+        COLLECTION_NESTED_TABLE,
+        COLLECTION_VARRAY,
+        national_charset,
+        type_name_to_tns,
+    )
+
+    (CollType, ElemType, _Owner, _Len, _Prec, _Scale, Upper, Charset) = Row[:8]
+    return {
+        'is_collection': True,
+        'collection_type': (
+            COLLECTION_VARRAY
+            if CollType == 'VARYING ARRAY'
+            else COLLECTION_NESTED_TABLE
+        ),
+        'element': {
+            'name': 'element',
+            'type_name': ElemType,
+            'data_type': type_name_to_tns(ElemType),
+            'charset': national_charset(Charset),
+        },
+        'max_elements': int(Upper) if Upper else 0,
+    }
+
+
+def _plsql_collection_layout(Row) -> dict:
+    # A package COLLECTION's kwargs from a _PLSQL_COLL_TYPES_SQL row. A PL/SQL
+    # index table prefixes each image element with its int32 key, which the
+    # object-image codec switches on off collection_type -- so the kind is not
+    # cosmetic. An element of a package type (elem_type_package) or a schema
+    # UDT (elem_type_owner) is described by the caller, as _collection_layout's.
+    from seerdb.common.dbobject import (
+        COLLECTION_NESTED_TABLE,
+        COLLECTION_PLSQL_INDEX_TABLE,
+        COLLECTION_VARRAY,
+        national_charset,
+        type_name_to_tns,
+    )
+
+    (CollType, ElemName, _Owner, _Package, Upper, Charset) = Row[:6]
+    return {
+        'is_collection': True,
+        'collection_type': {
+            'PL/SQL INDEX TABLE': COLLECTION_PLSQL_INDEX_TABLE,
+            'VARYING ARRAY': COLLECTION_VARRAY,
+        }.get(CollType, COLLECTION_NESTED_TABLE),
+        'element': {
+            'name': 'element',
+            'type_name': ElemName,
+            'data_type': type_name_to_tns(ElemName),
+            'charset': national_charset(Charset),
+        },
+        'max_elements': int(Upper) if Upper else 0,
+    }
+
+
 # What connection.queue() says when it refuses a queue (_aq_refused).
 AQ_REFUSAL = (
     'Advanced Queuing below Oracle 12.1 takes a RAW or an object queue, and on '

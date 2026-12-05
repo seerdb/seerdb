@@ -11,7 +11,7 @@ from seerdb.client._conn_logic import (
     refuse_pre10_cursor_in_bind,
     temp_lobs_available,
 )
-from seerdb.client._cursor_logic import _CursorLogic, _touched_rowid
+from seerdb.client._cursor_logic import _CursorLogic, _lob_var_payload, _touched_rowid
 from seerdb.client.typehandlers import apply_fetch_plan, lob_columns
 from seerdb.common.datatypes import (
     _DATE_TNS_TYPES,
@@ -46,11 +46,7 @@ from seerdb.common.tns_consts import (
     FIELD_VERSION_12_1,
     ORA_ARRAY_DML_ERRORS,
     ORA_NO_DATA_FOUND,
-    TNS_FETCH_ORIENTATION_ABSOLUTE,
     TNS_FETCH_ORIENTATION_CURRENT,
-    TNS_FETCH_ORIENTATION_FIRST,
-    TNS_FETCH_ORIENTATION_LAST,
-    TNS_FETCH_ORIENTATION_RELATIVE,
     TNS_OER_WARN_COMPILATION_ERROR,
     TNS_TYPE_ADT,
     TNS_TYPE_BFILE,
@@ -224,43 +220,30 @@ class Cursor(_CursorLogic):
         return Promoted
 
     def _promote_lob_var_binds(self, Bind: list) -> list:
-        # A CLOB / BLOB bound through a Var (cursor.var / setinputsizes) has no
-        # inline wire form -- its value rides as a temp-LOB locator, the way
-        # python-oracledb's createlob does (#902). Promote each such Var's
-        # non-NULL value to a server temp LOB and bind that; a NULL Var (a pure
-        # OUT, or a NULL IN bind) keeps its typed form, which now carries the LOB
-        # bind OAC. 12c+ only, and a pooled 11g session (#2466): 11g's converted form
-        # has no CREATE_TEMP, so an 11g Var(CLOB) there keeps its
-        # prior behaviour.
+        # Promote each CLOB / BLOB Var's non-NULL value to a server temp LOB and
+        # bind that (#902, _lob_var_payload). 12c+ only, and a pooled 11g
+        # session (#2466): 11g's converted form has no CREATE_TEMP, so an 11g
+        # Var(CLOB) there keeps its prior behaviour.
         Conn = self._connection
         if not temp_lobs_available(Conn) or not Bind:
             return Bind
         Out: list = []
         for V in Bind:
-            if (
-                isinstance(V, Var)
-                and not V.is_array
-                and V.dbtype.tns_type in (TNS_TYPE_CLOB, TNS_TYPE_BLOB)
-                and V._value is not None
-            ):
-                IsBlob = V.dbtype.tns_type == TNS_TYPE_BLOB
-                Locator = Conn.create_temp_lob(is_blob=IsBlob)
-                Payload = (
-                    bytes(V._value)
-                    if isinstance(V._value, (bytes, bytearray))
-                    else str(V._value)
-                )
-                # An empty value writes nothing -- an empty temp LOB is a
-                # non-NULL, zero-length LOB (#903).
-                if Payload:
-                    Conn.write_temp_lob(Locator, Payload, is_blob=IsBlob)
-                # Carry the Var on the marker: the bind list is what the IOV
-                # decoder types the response against, and what the OUT value is
-                # assigned back through, so replacing the Var outright left an
-                # IN OUT LOB bind with neither (#978).
-                Out.append(TempLob(Locator, IsBlob, V))
-            else:
+            Promoted = _lob_var_payload(V)
+            if Promoted is None:
                 Out.append(V)
+                continue
+            (IsBlob, Payload) = Promoted
+            Locator = Conn.create_temp_lob(is_blob=IsBlob)
+            # An empty value writes nothing -- an empty temp LOB is a non-NULL,
+            # zero-length LOB (#903).
+            if Payload:
+                Conn.write_temp_lob(Locator, Payload, is_blob=IsBlob)
+            # Carry the Var on the marker: the bind list is what the IOV decoder
+            # types the response against, and what the OUT value is assigned
+            # back through, so replacing the Var outright left an IN OUT LOB bind
+            # with neither (#978).
+            Out.append(TempLob(Locator, IsBlob, V))
         return Out
 
     def _run(
@@ -622,30 +605,28 @@ class Cursor(_CursorLogic):
 
     # --- Server-side scroll window helpers (#181) ---
 
+    def _scroll_to(self, Orientation: int, Desired: int) -> None:
+        # Re-execute the open scrollable cursor at a position and take its batch
+        # as the buffer (#181).
+        Conn = self._connection
+        Rows, Eof, ServerRowCount = Conn.scroll_fetch(
+            self._scroll_cursor_id,
+            Orientation,
+            Desired,
+            self._scroll_rowformat,
+            Fetch=max(int(self.arraysize), 1),
+            PrevRow=self._scroll_prev_row(),
+        )
+        Batch = [_resolve_objects(Conn, _resolve_lobs(Conn, R)) for R in Rows]
+        self._scroll_landed(Batch, Eof, ServerRowCount)
+
     def _scroll_refill(self) -> None:
         # Continue a drained scroll buffer with the next batch. oracledb fetches
         # every batch as a positioned scroll re-execute (orient CURRENT at the
         # next absolute row), NOT a plain TTI_FETCH — mixing in a TTI_FETCH
         # desyncs the server's scroll reference and corrupts a later RELATIVE
         # scroll. So continue with CURRENT at consumed + 1 (#181).
-        Conn = self._connection
-        Size = max(int(self.arraysize), 1)
-        Prev = self._scroll_prev_row()
-        Rows, Eof, ServerRowCount = Conn.scroll_fetch(
-            self._scroll_cursor_id,
-            TNS_FETCH_ORIENTATION_CURRENT,
-            self._scroll_consumed + 1,
-            self._scroll_rowformat,
-            Fetch=Size,
-            PrevRow=Prev,
-        )
-        Batch = [_resolve_objects(Conn, _resolve_lobs(Conn, R)) for R in Rows]
-        self._scroll_note(Batch)
-        self._rows = Batch
-        # _scroll_set_window resets the window to empty when Batch is empty
-        # (off the end), so a later scroll() can't buffer-hit a stale window.
-        self._scroll_set_window(ServerRowCount, len(Batch))
-        self._scroll_eof = Eof or not Batch
+        self._scroll_to(TNS_FETCH_ORIENTATION_CURRENT, self._scroll_consumed + 1)
 
     def fetchone(self) -> tuple | None:
         self._check_open()
@@ -790,59 +771,11 @@ class Cursor(_CursorLogic):
         return self._scroll_buffered(value, mode)
 
     def _scroll_server(self, value: int, mode: str) -> None:
-        # #181 server-side scroll: map the mode to a fetch orientation + desired
-        # 1-based row, satisfy it from the current buffer when possible, else
-        # re-execute the open cursor at the new position (oracledb's
-        # _create_scroll_message / _post_process_scroll).
-        if mode == 'relative':
-            Orientation = TNS_FETCH_ORIENTATION_RELATIVE
-            Desired = self._scroll_consumed + value
-        elif mode == 'absolute':
-            Orientation = TNS_FETCH_ORIENTATION_ABSOLUTE
-            Desired = value
-        elif mode == 'first':
-            Orientation = TNS_FETCH_ORIENTATION_FIRST
-            Desired = 1
-        elif mode == 'last':
-            Orientation = TNS_FETCH_ORIENTATION_LAST
-            Desired = 0
-        else:
-            raise ProgrammingError(f'invalid scroll mode: {mode!r}')
-        # A target before the first row leaves the result set (PEP 249); raise
-        # locally rather than sending an invalid position to the server.
-        if mode in ('relative', 'absolute') and Desired < 1:
-            raise IndexError('scroll operation would leave the result set')
-        # Buffer hit: the target row is already in the current window — just move
-        # the index, no server round trip.
-        if mode != 'last' and self._scroll_buf_min <= Desired < self._scroll_buf_max:
-            self._row_index = Desired - self._scroll_buf_min
-            self._scroll_consumed = Desired - 1
-            return
-        Conn = self._connection
-        Size = max(int(self.arraysize), 1)
-        Prev = self._scroll_prev_row()
-        Rows, Eof, ServerRowCount = Conn.scroll_fetch(
-            self._scroll_cursor_id,
-            Orientation,
-            Desired,
-            self._scroll_rowformat,
-            Fetch=Size,
-            PrevRow=Prev,
-        )
-        Batch = [_resolve_objects(Conn, _resolve_lobs(Conn, R)) for R in Rows]
-        self._scroll_note(Batch)
-        if not Batch:
-            # Scrolled off the end (oracledb resets the window; the next
-            # fetchone returns None).
-            self._rows = []
-            self._scroll_buf_min = self._scroll_buf_max = 0
-            self._scroll_consumed = 0
-            self._row_index = 0
-            self._scroll_eof = True
-            return
-        self._rows = Batch
-        self._scroll_set_window(ServerRowCount, len(Batch))
-        self._scroll_eof = Eof
+        # #181 server-side scroll: satisfied from the current buffer when it
+        # holds the target, else a re-execute of the open cursor there.
+        Target = self._scroll_target(value, mode)
+        if Target is not None:
+            self._scroll_to(*Target)
 
     def __iter__(self):
         return self
