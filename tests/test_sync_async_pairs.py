@@ -187,7 +187,7 @@ PAIRS: dict[str, dict[str, str]] = {
         'write_temp_lob': 'e3b0c44298fc',
     },
     'cursor': {
-        '_apply_result': 'fa7ba3b986f3',
+        '_apply_result': 'f6f3c845fd5c',
         '_check_open': '8704e08b853c',
         '_executemany_arrow': '32249b87fe75',
         '_executemany_block': 'd5dcba15c382',
