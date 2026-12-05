@@ -17,6 +17,7 @@ with a `raw` field holds bytes already encoded and has no decoder; those are
 listed, so that a new one shows up in review.
 """
 
+import ast
 import itertools
 import json
 import os
@@ -327,6 +328,32 @@ class TestEverySchemaRoundTrips(unittest.TestCase):
     def test_the_one_way_schemas_are_those_with_a_raw_field(self):
         raw = {name for name, schema in _schemas().items() if _has(schema, 'raw')}
         self.assertEqual(raw, ONE_WAY)
+
+    def test_every_compiled_schema_is_annotated(self):
+        # This module finds the schemas by their annotation, so a schema
+        # compiled without one is never round-tripped here: CONNECT, ACCEPT and
+        # the packet headers were not, until #2960.
+        with open(tns.__file__) as f:
+            tree = ast.parse(f.read())
+        tuples = {
+            target.id
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, (ast.Tuple, ast.BinOp))
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        compiled = {
+            sub.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ('compile_encoder', 'compile_decoder')
+            and node.args
+            for sub in ast.walk(node.args[0])
+            if isinstance(sub, ast.Name) and sub.id in tuples
+        }
+        self.assertEqual(compiled, set())
 
     def test_every_schema_decodes_what_it_encodes(self):
         schemas = _schemas()
