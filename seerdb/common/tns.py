@@ -17621,19 +17621,18 @@ def encode_o7_version(Seq: int) -> bytes:
 
 
 def decode_fv2_version(Packet: bytes) -> int:
-    # Its reply, `08 <ub2 banner length> <banner> <ub4 packed release>` then the
+    # Its reply (_FV2_VERSION_REPLY): the banner, the packed release, then the
     # status; 0 for anything else, as a login that returned no version (#2278).
     if not Packet or Packet[0] != TTI_RPA:
         return 0
-    (Length, Rest) = decode_ub4(Packet[1:])
-    return decode_ub4(Rest[Length:])[0]
+    return _FV2_VERSION_REPLY_HEAD_FROM_THIN(Packet)[0]['version_no']
 
 
 def decode_fv2_opened_cursor(Packet: bytes) -> int:
-    # The id an OOPEN reply hands out: `08 <ub4 id> 09` (#2261).
+    # The id an OOPEN reply hands out (_O7_OPENED, #2261).
     if not Packet or Packet[0] != TTI_RPA:
         return 0
-    return decode_ub4(Packet[1:])[0]
+    return _O7_OPENED_HEAD_FROM_THIN(Packet)[0]['cursor']
 
 
 # ---------------------------------------------------------------------------
@@ -20839,6 +20838,11 @@ _FV2_VERSION_REPLY: wire_schema.Schema = (
     ('const', FV2_CALL_END),
 )
 _FV2_VERSION_REPLY_TO_THIN = wire_schema.compile_encoder(_FV2_VERSION_REPLY, _THIN)
+# 9.2.0.4 answers seerdb's client the same, which reads all but the call's end,
+# the status its caller reads.
+_FV2_VERSION_REPLY_HEAD_FROM_THIN = wire_schema.compile_decoder(
+    _FV2_VERSION_REPLY[:-1], _THIN
+)
 
 
 def encode_fv2_version_reply(Banner: bytes, VersionNo: int) -> bytes:
@@ -20968,6 +20972,8 @@ _O7_OPENED: wire_schema.Schema = (
     ('const', bytes([TTI_STA])),
 )
 _O7_OPENED_TO_THIN = wire_schema.compile_encoder(_O7_OPENED, _THIN)
+# The client reads the id, not the call's end behind it.
+_O7_OPENED_HEAD_FROM_THIN = wire_schema.compile_decoder(_O7_OPENED[:-1], _THIN)
 # The RPA an ALL7's reply opens with when it executed something, and a batch
 # of rows that is not the last ends with: a count and that many ub4s, the
 # statement's SCN and 0 (`08 01 02 03 f5 31 66 00` after an execute, `08 01 02

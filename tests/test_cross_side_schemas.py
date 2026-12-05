@@ -315,7 +315,6 @@ ROWS = (
         read=tns.decode_fv2_version,
         expected=_RELEASE_9204,
         field_versions=_PRE10,
-        mismatch='decode_fv2_version reads the reply by hand',
     ),
     Row(
         name="9i's OOPEN reply",
@@ -324,7 +323,6 @@ ROWS = (
         read=tns.decode_fv2_opened_cursor,
         expected=300,
         field_versions=_PRE10,
-        mismatch='decode_fv2_opened_cursor reads the reply by hand',
     ),
     Row(
         name="8i's OSESSKEY reply",
