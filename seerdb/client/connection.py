@@ -39,8 +39,6 @@ from seerdb.client._conn_logic import (
 from seerdb.client.dialect import (
     CAP_OWN_TXN,
     CAP_WIDE_BINDS,
-    Fv2Dialect,
-    O8iDialect,
     Send,
 )
 from seerdb.client.enums import TransactionPriority
@@ -67,13 +65,10 @@ from seerdb.common.sqltext import (
 )
 from seerdb.common.tns import (
     _DECODE_RPA_PARAMS,
-    _DTY_8I,
     accept_wants_ano,
     assemble_packet,
-    decode_8i_server_version,
     decode_accept_body,
     decode_error_reply,
-    decode_refuse_code,
     decode_token_pro,
     decode_token_rpa,
     decode_token_rpa_oci,
@@ -107,7 +102,6 @@ from seerdb.common.tns_consts import (
     CCAP_FIELD_VERSION,
     CONN_STATE_AUTH_NEGOTIATE,
     CONN_STATE_AUTHENTICATED,
-    CONN_STATE_CONNECTED,
     CONN_STATE_DISCONNECTED,
     DEFAULT_SDU,
     FIELD_VERSION_9_2,
@@ -121,7 +115,6 @@ from seerdb.common.tns_consts import (
     ORA_NO_DATA_FOUND,
     ORA_USER_REQUESTED_CANCEL,
     PURITY_DEFAULT,
-    TNS_ACCEPT,
     TNS_ACCEPT_FLAG_HAS_END_OF_RESPONSE,
     TNS_CONNECT,
     TNS_DATA,
@@ -129,14 +122,9 @@ from seerdb.common.tns_consts import (
     TNS_DATA_FLAGS_END_OF_REQUEST,
     TNS_DATA_FLAGS_EOF,
     TNS_FETCH_ORIENTATION_CURRENT,
-    TNS_GSO_CAN_RECV_ATTENTION,
     TNS_MARKER,
     TNS_MARKER_TYPE_INTERRUPT,
     TNS_MARKER_TYPE_RESET,
-    TNS_PACKET_FLAG_TLS_RENEGOTIATE,
-    TNS_REDIRECT,
-    TNS_REFUSE,
-    TNS_RESEND,
     TNS_SESSION_STATE_REQUEST_END,
     TNS_SESSIONLESS_TXN_ID_MAX,
     TNS_TPC_SESSIONLESS_FORMAT_ID,
@@ -150,20 +138,16 @@ from seerdb.common.tns_consts import (
     TNS_TPC_TXN_STATE_FORGOTTEN,
     TNS_TPC_TXN_STATE_READ_ONLY,
     TNS_TPC_TXN_STATE_REQUIRES_COMMIT,
-    TNS_VERSION_MIN_LARGE_SDU,
     TNS_VERSION_MIN_OOB_CHECK,
     TPC_BEGIN_NEW,
     TPC_BEGIN_RESUME,
     TPC_END_NORMAL,
     TPC_TXN_FLAGS_SESSIONLESS,
     TTI_AUTH,
-    TTI_DTY,
     TTI_FOB,
     TTI_OER,
-    TTI_PRO,
     TTI_RPA,
     TTI_SESS,
-    TTI_WRN,
     DictionaryType,
 )
 
@@ -1227,337 +1211,8 @@ class OracleConnect(_ConnectionLogic):
         return Wrapped
 
     def handle_login(self) -> int | None:
-        # Iterative login state machine. Each round either: completes the
-        # handshake (TTI_RPA → _handle_rpa), terminates (TNS_REFUSE /
-        # unexpected / EOF), or sends the next request and loops to read
-        # the server's reply. Was previously recursive — a few-round
-        # handshake could approach Python's default recursion limit, and
-        # an EOF during the handshake crashed unpacking `recv() → False`.
-        while True:
-            Received = self.recv(b'', b'')
-            if Received is False:
-                # Peer closed mid-handshake. Raise: returning a code here let a
-                # dead socket out of connect() as a live connection, and the
-                # failure only surfaced on the first statement, pointing at that
-                # statement rather than at the login that actually failed (#805).
-                logger.debug('handle_login: connection closed by peer')
-                raise OperationalError(
-                    'the server closed the connection during login (no reply to the last handshake packet)'
-                )
-            (Type, Packet) = Received
-            if Type != TNS_MARKER:
-                # A real packet ends any in-flight break/reset episode (#45).
-                self._in_break = False
-            match Type:
-                case t if t == TNS_ACCEPT:
-                    logger.debug('handle_login: accept')
-                    # Extract negotiated SDU from the accept body
-                    Accept = _parse_accept(Packet)
-                    (Ver, Opts, Sdu) = (
-                        Accept['version'],
-                        Accept['options'],
-                        Accept['sdu'],
-                    )
-                    # 319-era accept (#155): a >= 315 server negotiates the
-                    # large (32-bit) SDU and switches to 4-byte packet framing;
-                    # a >= 318 server's flags2 carries the end-of-response bit.
-                    self.sdu = Sdu
-                    self._large_packets = Ver >= TNS_VERSION_MIN_LARGE_SDU
-                    self._supports_eor = Accept['eor']
-                    # OOB break support (#144): the accept's global service
-                    # options carry CAN_RECV_ATTENTION when the server can
-                    # receive an out-of-band break. When set we prefer the OOB
-                    # urgent byte (it interrupts a compute-bound server faster);
-                    # otherwise we use the in-band INTERRUPT marker.
-                    self._supports_oob = bool(Opts & TNS_GSO_CAN_RECV_ATTENTION)
-                    # A pooled login to 11g speaks the native form (#2466).
-                    self._native11_choose(Ver)
-                    self.conn_state = CONN_STATE_CONNECTED
-                    logger.debug(
-                        'handle_login: Ver=%s, Opts=%s, Sdu=%s', Ver, Opts, Sdu
-                    )
-                    # Native network encryption (#437): once the CONNECT
-                    # advertised ANO-capable, a server that supports ANO expects
-                    # the negotiation as the first post-accept packet — skipping
-                    # it makes the server close on our PRO. Gate on the accept's
-                    # ANO-supported flag exactly as a real client does: ACFL0
-                    # (body offset 14) bit 0 set, bit 2 clear, ACFL1 bit 3 clear.
-                    # The negotiation is plaintext and only activates the cipher
-                    # if the server actually selects an encryption algorithm.
-                    if Accept['ano']:
-                        self._negotiate_ano()
-                    elif self.externalauth:
-                        raise OperationalError(
-                            'externalauth=True: the server offers no native authentication (ANO)'
-                        )
-                    # Negotiation cache (#438): a prior login on this target
-                    # recorded a fast-auth field version — skip the bare PRO probe
-                    # (it exists only to learn that) and go straight to the bundle.
-                    if self.negotiation_cache and not self._skip_nego_cache:
-                        Cached = _nego_cache_get(self._nego_cache_key())
-                        if Cached is not None and Cached >= FIELD_VERSION_23_1_EXT_1:
-                            self.field_version = Cached
-                            self._used_nego_cache = True
-                            logger.debug('handle_login: negotiation cache hit')
-                            return self._fast_auth_login()
-                    Data = encode_dictionary(self._make_dict(DictionaryType.pro))
-                    self.send(TNS_DATA, Data)
-                    continue
-                case t if t == TNS_DATA:
-                    match Packet[0]:
-                        case p if p == TTI_PRO:
-                            logger.debug('handle_login: recv PRO')
-                            self._negotiate_capabilities(Packet)
-                            if self.field_version >= FIELD_VERSION_23_1_EXT_1:
-                                # 23ai (#89): the negotiated field version is
-                                # >= 18, where the legacy OSESSKEY is rejected
-                                # (ORA-03146). Switch to the fast-auth bundle —
-                                # the only path to fv >= 23.1 EXT 1, which is in turn the
-                                # prerequisite for column annotations. The PRO
-                                # exchange just done is harmlessly repeated inside
-                                # the bundle. Only reached when the caller opts in
-                                # with field_version >= 23.1 EXT 1 (default stays 21.1).
-                                return self._fast_auth_login()
-                            if self._native11:
-                                # The native data-type request, no table (#2466).
-                                Data = self._native11_dty()
-                            elif isinstance(self._dialect, O8iDialect):
-                                # 8i has no Unicode charset and predates ~37 data
-                                # types, so it needs its own shorter DTY — the
-                                # modern one draws ORA-03120 (§ _DTY_8I).
-                                Data = _DTY_8I
-                            else:
-                                Data = encode_dictionary(self._dty_dict())
-                            self.send(TNS_DATA, Data)
-                        case p if p == TTI_DTY:
-                            logger.debug('handle_login: recv DTY')
-                            if self._native11:
-                                # The native OSESSKEY (#2466); its reply is read
-                                # by _handle_rpa, as the converted one is.
-                                self.send(TNS_DATA, self._native11_osesskey())
-                            elif isinstance(self._dialect, O8iDialect):
-                                # Oracle 8i: O3LOGON via the OSESSKEY envelope.
-                                self._o3_phase = 1
-                                self.send(TNS_DATA, self._o8i_osesskey())
-                            elif self.field_version < FIELD_VERSION_10_2:
-                                self._o3_phase = 1
-                                if self._oall8:
-                                    # Native OALL8 (#790): the OCI OSESSKEY.
-                                    self.send(TNS_DATA, self._oall8_osesskey())
-                                else:
-                                    # Pre-10g (9i, field version 2): O3LOGON in the
-                                    # thin-coded OSESSKEY, which fetches the session
-                                    # key (#90, #2342).
-                                    from seerdb.common.tns import encode_o7_osesskey
-
-                                    self.send(
-                                        TNS_DATA,
-                                        encode_o7_osesskey(
-                                            self._next_seq(),
-                                            self.user.encode('utf-8'),
-                                            self._o7_logon_mode(),
-                                            self._o7_session_pairs(),
-                                        ),
-                                    )
-                            elif self.externalauth:
-                                # Kerberos (#2378): the ANO exchange
-                                # authenticated the user; one AUTH with
-                                # no user and no proof, as token auth's.
-                                self._token_auth = True
-                                self._send_external_auth()
-                            elif self.access_token is not None:
-                                # Token auth (#125): skip OSESSKEY entirely and
-                                # send the single token AUTH message; the reply is
-                                # the auth result (no challenge, no proof).
-                                self._token_auth = True
-                                self._send_token_auth()
-                            else:
-                                Data = encode_dictionary(
-                                    self._make_dict(DictionaryType.sess)
-                                )
-                                self.send(TNS_DATA, Data)
-                        case p if p == TTI_RPA:
-                            logger.debug('handle_login: recv RPA')
-                            if isinstance(self._dialect, O8iDialect):
-                                # 8i O3LOGON: phase-1 RPA carries AUTH_SESSKEY ->
-                                # send the proof; the phase-2 RPA (AUTH_VERSION_
-                                # STRING) means authenticated (no server proof to
-                                # validate on the pre-10g path).
-                                if self._o3_phase == 1:
-                                    self.send(TNS_DATA, self._o8i_oauth(Packet))
-                                    continue
-                                if self._o3_wants_proxy():
-                                    # A proxy login (#2818): the target's
-                                    # session begins on the one just logged in.
-                                    self.send(
-                                        TNS_DATA, self._o3_proxy_oauth(Packet, O8i=True)
-                                    )
-                                    continue
-                                self.conn_state = CONN_STATE_AUTHENTICATED
-                                self.server_version = decode_8i_server_version(Packet)
-                                logger.debug('handle_login: authenticated (8i O3LOGON)')
-                                return 0
-                            if getattr(self, '_o3_phase', 0) == 1:
-                                if getattr(self, '_o3_oall8', False):
-                                    self.send(TNS_DATA, self._oall8_oauth(Packet))
-                                else:
-                                    self.send(TNS_DATA, self._o9i_oauth(Packet))
-                                continue
-                            if getattr(self, '_o3_phase', 0) and self._o3_wants_proxy():
-                                # A proxy login (#126): the target's session
-                                # begins on the one just logged in.
-                                self.send(TNS_DATA, self._o3_proxy_oauth(Packet))
-                                continue
-                            if getattr(self, '_o3_oall8', False) and (
-                                getattr(self, '_o3_phase', 0) in (2, 3)
-                            ):
-                                # Native OALL8 O3LOGON completion (#790): the 9.2
-                                # server accepts the OAUTH proof and answers with
-                                # an RPA carrying the AUTH_ success params (version
-                                # string, session id, ...), exactly as the 8i
-                                # O3LOGON path does. There is no O5LOGON server
-                                # proof to validate on the pre-10g path, so this
-                                # RPA means authenticated. Its AUTH_VERSION_NO is
-                                # the release, in the 8i reply form (#798; 9.2.0.4
-                                # sends 153093120).
-                                self.conn_state = CONN_STATE_AUTHENTICATED
-                                self.server_version = decode_8i_server_version(Packet)
-                                logger.debug(
-                                    'handle_login: authenticated (9i OALL8 O3LOGON)'
-                                )
-                                return 0
-                            if getattr(self, '_o3_phase', 0) in (2, 3):
-                                # 9i's OAUTH answered with its pairs (#2342):
-                                # authenticated, no server proof to check on the
-                                # pre-10g path. Phase 3 is a proxy's target.
-                                assert isinstance(self._dialect, Fv2Dialect)
-                                self.conn_state = CONN_STATE_AUTHENTICATED
-                                logger.debug('handle_login: authenticated (O3LOGON)')
-                                self.server_version = cast(
-                                    int, self._drive(self._dialect.server_version())
-                                )
-                                self._thin92_begin()
-                                return 0
-                            return self._handle_rpa(Packet[1:])
-                        case p if p == TTI_WRN:
-                            logger.debug('handle_login: recv WRN %s', Packet[1:])
-                        case p if p == TTI_OER:
-                            # The server reports an auth-time failure (bad
-                            # password, rejected password change, ...) as an OER
-                            # token, sometimes preceded by a break marker.
-                            # Decode it and raise rather than looping forever on
-                            # an empty socket.
-                            logger.debug('handle_login: recv OER')
-                            from seerdb.common.exceptions import (
-                                DatabaseError,
-                                ora_error,
-                            )
-                            from seerdb.common.tns import decode_packet
-
-                            if getattr(self, '_o3_phase', 0) or self._native11:
-                                # An 8i or 9i login, refused at either phase: its
-                                # tier's status, not the 10g+ one (#2340), the
-                                # native OALL8 one's included (#798).
-                                (ErrCode, Message) = self._pre10_login_error(Packet)
-                            else:
-                                # Via decode_packet so the negotiated field
-                                # version is published for the version-gated
-                                # OER decode.
-                                Result = cast(
-                                    tuple,
-                                    decode_packet(
-                                        Packet, (None, None, []), self.field_version
-                                    ),
-                                )
-                                ErrCode = Result[1]
-                                Message = Result[5] if len(Result) > 5 else None
-                            if ErrCode and ErrCode not in (0, ORA_NO_DATA_FOUND):
-                                raise ora_error(ErrCode, Message)
-                            if getattr(self, '_o3_phase', 0) in (2, 3) and isinstance(
-                                self._dialect, Fv2Dialect
-                            ):
-                                if self._o3_wants_proxy():
-                                    # No pairs, so no session to begin the
-                                    # target's on.
-                                    raise InterfaceError(
-                                        'the 9i login reply carried no session '
-                                        'for a proxy login'
-                                    )
-                                # 9i's O3LOGON phase two answered with a clean OER
-                                # = authenticated (#90). No AUTH_SVR_RESPONSE to
-                                # validate on the pre-10g path; 8i's answer is an
-                                # RPA, so a clean OER there is no login.
-                                self.conn_state = CONN_STATE_AUTHENTICATED
-                                logger.debug('handle_login: authenticated (O3LOGON)')
-                                self.server_version = cast(
-                                    int, self._drive(self._dialect.server_version())
-                                )
-                                self._thin92_begin()
-                                return 0
-                            raise DatabaseError('authentication failed')
-                        case _:
-                            logger.debug('handle_login: unknown token %s', Packet[0])
-                    continue
-                case t if t == TNS_MARKER:
-                    logger.debug('handle_login: marker')
-                    # Single reset per break episode, then drain (#45) — never
-                    # echo every marker, which storms the line.
-                    if not self._in_break:
-                        self.send(TNS_MARKER, encode_marker_body(TNS_MARKER_TYPE_RESET))
-                        self._rederive_ano_after_reset()
-                        self._in_break = True
-                    continue
-                case t if t == TNS_REDIRECT:
-                    from seerdb.common.tns import parse_redirect_address
-
-                    (NewHost, NewPort) = parse_redirect_address(Packet)
-                    if NewHost is None or NewPort is None:
-                        logger.debug('handle_login: unparseable redirect %r', Packet)
-                        raise OperationalError(
-                            'the server sent a redirect this client could not parse'
-                        )
-                    self._redirects = getattr(self, '_redirects', 0) + 1
-                    if self._redirects > _MAX_REDIRECTS:
-                        raise OperationalError(
-                            f'too many TNS redirects (> {_MAX_REDIRECTS})'
-                        )
-                    logger.debug('handle_login: redirect -> %s:%s', NewHost, NewPort)
-                    # Reconnect to the address the server handed back and start
-                    # the handshake over against it.
-                    self.host, self.port = NewHost, NewPort
-                    self.disconnect()
-                    self._open_transport()
-                    continue
-                case t if t == TNS_REFUSE:
-                    logger.debug('handle_login: refuse')
-                    Code = decode_refuse_code(Packet)
-                    self._listener_refused = True
-                    self.disconnect()
-                    # A refusal is terminal — surface it instead of returning a
-                    # half-open connection (sock=None) that only fails, opaquely,
-                    # on the next call. The listener's ORA code (e.g. 12514, the
-                    # service is not registered) is in the refuse body.
-                    if Code:
-                        from seerdb.common.exceptions import ora_error
-
-                        raise ora_error(
-                            Code, f'ORA-{Code:05d}: connection refused by the listener'
-                        )
-                    raise OperationalError(
-                        'connection refused by the listener during login'
-                    )
-                case t if t == TNS_RESEND:
-                    logger.debug('handle_login: resend')
-                    if self._packet_flags & TNS_PACKET_FLAG_TLS_RENEGOTIATE:
-                        self._renegotiate_tls()
-                    self.conn_state = CONN_STATE_AUTH_NEGOTIATE
-                    self._send_connect()
-                    continue
-                case _:
-                    logger.debug('handle_login: unexpected %s', Type)
-                    raise OperationalError(
-                        f'the server sent an unexpected packet type {Type} during login'
-                    )
+        # The login (_login), driven over this connection's socket.
+        return cast('int | None', self._run_io(self._login()))
 
     def _fast_auth_login(self) -> int | None:
         # 23ai fast-auth (#89): send PRO, DTY and OSESSKEY bundled in one

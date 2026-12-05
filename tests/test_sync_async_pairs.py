@@ -161,7 +161,7 @@ PAIRS: dict[str, dict[str, str]] = {
         'fetch_all_rows': 'e3b0c44298fc',
         'fetch_more': 'e3b0c44298fc',
         'gettype': 'e3b0c44298fc',
-        'handle_login': '34fb18aa4db6',
+        'handle_login': 'e3b0c44298fc',
         'lob_operation': 'e3b0c44298fc',
         'lob_read': 'f7047479ab0c',
         'lob_write': 'e3b0c44298fc',
