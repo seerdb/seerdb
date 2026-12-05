@@ -106,7 +106,7 @@ def _measure() -> tuple[dict[str, dict[str, str]], dict[str, int]]:
 
 PAIRS: dict[str, dict[str, str]] = {
     'connection': {
-        '__init__': 'b482e2964b9d',
+        '__init__': 'a4d9f453a5cb',
         '_aq_deq_many': '80d545c57d79',
         '_aq_deq_one': '2f5c76b15863',
         '_aq_enq_many': '80d545c57d79',
