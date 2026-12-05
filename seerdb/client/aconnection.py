@@ -30,14 +30,11 @@ if TYPE_CHECKING:
     from seerdb.common.dbobject import DbObjectType
 
 from seerdb.client._conn_logic import (
-    _COLL_TYPES_SQL,
-    _PLSQL_COLL_TYPES_SQL,
     _READ,
     _RECV_RAW,
     SESSION_SHUTDOWN_MESSAGE,
-    _collection_layout,
+    _Call,
     _ConnectionLogic,
-    _plsql_collection_layout,
     _pre10_tier_name_for,
     _ReadOn,
     _transaction_priority,
@@ -56,7 +53,6 @@ from seerdb.client._conn_logic import (
 )
 from seerdb.client.connection import (
     _CONTINUATION_SECONDS,
-    _CURRENT_SCHEMA_SQL,
     _MAX_REDIRECTS,
     _PROXY_REPLY_LIMIT,
     _REDIRECT_CONNECT_ATTEMPTS,
@@ -71,7 +67,6 @@ from seerdb.client.connection import (
     _error_code,
     _normalize_sessionless_txn_id,
     _parse_accept,
-    _type_attr,
 )
 from seerdb.client.defaults import defaults
 from seerdb.client.dialect import (
@@ -1566,6 +1561,10 @@ class AsyncOracleConnect(_ConnectionLogic):
                         Answer = await self._read_continuation(Intent.short)
                     elif Intent is _RECV_RAW:
                         Answer = await self._rd.read(self.sdu)
+                    elif isinstance(Intent, _Call):
+                        Answer = await getattr(self, Intent.method)(
+                            *Intent.args, **Intent.kwargs
+                        )
                     else:
                         assert isinstance(Intent, Send)
                         await self.send(TNS_DATA, Intent.data)
@@ -2027,98 +2026,15 @@ class AsyncOracleConnect(_ConnectionLogic):
         )
 
     async def gettype(self, name: str) -> 'DbObjectType':
-        """Async port of `OracleConnect.gettype` (#116): look up a SQL object
-        type by (optionally schema-qualified) name and return a DbObjectType."""
-        from seerdb.client.connection import (
-            _is_described,
-            _normalise_type_part,
-            _rowtype_name,
-            _split_type_name,
-        )
+        """Look up a SQL object type by name and return a ``DbObjectType``.
 
-        RowType = _rowtype_name(name)
-        Parts = [_normalise_type_part(P) for P in _split_type_name(name)]
-        if RowType is not None:  # [SCHEMA.]TABLE%ROWTYPE (#1476)
-            Typ = await self._describe_rowtype(*RowType)
-        elif len(Parts) == 3:  # OWNER.PACKAGE.TYPE -- a PL/SQL package type
-            Typ = await self._describe_plsql_type(*Parts)
-        elif len(Parts) == 2:
-            # SCHEMA.TYPE or PACKAGE.TYPE; the schema reading goes first so
-            # every name that resolved before still resolves the same (#1030).
-            Typ = await self._describe_object_type(Parts[0], Parts[1])
-            if not _is_described(Typ):
-                Typ = await self._describe_plsql_type(None, Parts[0], Parts[1])
-        else:
-            Typ = await self._describe_object_type(None, Parts[0])
-        if not _is_described(Typ):
-            from seerdb.common.exceptions import DatabaseError
-
-            raise DatabaseError(f'object type {name!r} not found')
-        return cast('DbObjectType', Typ)
-
-    async def _type_attr_rows(self, owner: str, name: str) -> list:
-        """Async port of `OracleConnect._type_attr_rows` (#1490)."""
-        from seerdb.client.connection import (
-            _ORA_INVALID_IDENTIFIER,
-            _TYPE_ATTRS_SQL,
-            _error_code,
-        )
-        from seerdb.common.exceptions import DatabaseError
-
-        if getattr(self, '_type_attrs_char_used', True):
-            try:
-                Result = await self.execute(
-                    _TYPE_ATTRS_SQL.format(', char_used'), Bind=[owner, name]
-                )
-            except DatabaseError as error:
-                if getattr(error, 'code', None) != _ORA_INVALID_IDENTIFIER:
-                    raise
-                Result = None
-            if Result is not None and _error_code(Result) != _ORA_INVALID_IDENTIFIER:
-                return self._rows(Result)
-            self._type_attrs_char_used = False
-        return self._rows(
-            await self.execute(_TYPE_ATTRS_SQL.format(''), Bind=[owner, name])
-        )
-
-    async def _describe_rowtype(
-        self, schema: str | None, table: str
-    ) -> 'DbObjectType | None':
-        """Async port of `OracleConnect._describe_rowtype` (#1476): a table's
-        `T%ROWTYPE` record type, its visible columns as the attributes."""
-        from seerdb.client.connection import (
-            _ROWTYPE_COLUMNS_SQL,
-            _ROWTYPE_SUFFIX,
-            _rowtype_attr,
-        )
-        from seerdb.common.dbobject import DbObjectType
-
-        Owner = schema
-        if Owner is None:
-            Rows = self._rows(await self.execute(_CURRENT_SCHEMA_SQL))
-            Owner = Rows[0][0] if Rows else None
-        if not Owner or not table:
-            return None
-        Name = table + _ROWTYPE_SUFFIX
-        Key = (Owner, Name)
-        Cached = self._object_type_cache.get(Key)
-        if Cached is not None:
-            return Cached
-        Rows = self._rows(await self.execute(_ROWTYPE_COLUMNS_SQL, Bind=[Owner, table]))
-        if not Rows:
-            return None
-        Attrs = []
-        for ColumnName, DataType, TypeOwner, Length, Precision, Scale in Rows:
-            Attr = _rowtype_attr(ColumnName, DataType, Length, Precision, Scale)
-            if TypeOwner:
-                Attr['object_type'] = await self._describe_object_type(
-                    TypeOwner, DataType
-                )
-            Attrs.append(Attr)
-        Oid = await self._rowtype_oid(f'{Owner}.{Name}')
-        Typ = DbObjectType(Owner, Name, Oid, 1, Attrs)
-        self._object_type_cache[Key] = Typ
-        return Typ
+        ``name`` is the type name, optionally schema-qualified
+        (``'ADDR_T'`` or ``'PYO.ADDR_T'``); an unqualified name resolves in the
+        current schema. A table's record type is ``'T%ROWTYPE'`` (12.1+). Use
+        ``newobject()`` on the result to build a value to bind (#116).
+        oracledb-compatible.
+        """
+        return cast('DbObjectType', await self._run_io(self._type_named(name)))
 
     async def _rowtype_oid(self, full_name: str) -> bytes:
         """Async port of `OracleConnect._rowtype_oid` (#1476)."""
@@ -2157,180 +2073,11 @@ class AsyncOracleConnect(_ConnectionLogic):
     async def _describe_object_type(
         self, schema: str | None, name: str | None
     ) -> 'DbObjectType | None':
-        """Async port of `OracleConnect._describe_object_type` (#115/#116):
-        the type's 16-byte OID + version + ordered attribute layout, cached."""
-        if not name:
-            return None
-        Owner = schema
-        if Owner is None:
-            Result = await self.execute(_CURRENT_SCHEMA_SQL)
-            Rows = self._rows(Result)
-            Owner = Rows[0][0] if Rows else None
-        if not Owner:
-            return None
-        Key = (Owner, name)
-        Cached = self._object_type_cache.get(Key)
-        if Cached is not None:
-            return Cached
-        # Cycle guard for the nested-type recursion below, as in the sync
-        # describe: a type that references itself would recurse forever.
-        if Key in self._object_type_describing:
-            return None
-        self._object_type_describing.add(Key)
-        try:
-            Typ = await self._describe_object_type_uncached(Owner, name, Key)
-        finally:
-            self._object_type_describing.discard(Key)
-        if Typ is not None:
-            # Its images' text is in the database's charset.
-            Typ.db_charset = getattr(self, '_server_charset', None)
-        return Typ
-
-    async def _describe_object_type_uncached(
-        self, Owner: str, name: str, Key: tuple
-    ) -> 'DbObjectType | None':
-        from seerdb.common.dbobject import (
-            DbObjectType,
+        # A SQL object type's identity and layout (_object_type), cached per
+        # connection; the row decoder's (#115) and bind's (#116).
+        return cast(
+            'DbObjectType | None', await self._run_io(self._object_type(schema, name))
         )
-
-        OidRes = await self.execute(
-            'SELECT type_oid, typecode FROM all_types '
-            'WHERE owner = :1 AND type_name = :2',
-            Bind=[Owner, name],
-        )
-        OidRows = self._rows(OidRes)
-        Oid = bytes(OidRows[0][0]) if OidRows and OidRows[0][0] else b''
-        TypeCode = OidRows[0][1] if OidRows else None
-        Rows = await self._type_attr_rows(Owner, name)
-        Attrs = []
-        for Row in Rows:
-            TypeName, TypeOwner = Row[1], Row[2]
-            Attr: dict = _type_attr(Row)
-            if TypeOwner:
-                # A nested object / collection attribute (#1268): embed its own
-                # layout so the image codec can recurse into it, as the sync
-                # describe does.
-                Attr['object_type'] = await self._describe_object_type(
-                    TypeOwner, TypeName
-                )
-            Attrs.append(Attr)
-        CollKW = await self._collection_describe(Owner, name, TypeCode)
-        Typ = DbObjectType(Owner, name, Oid, 1, Attrs, **CollKW)
-        self._object_type_cache[Key] = Typ
-        return Typ
-
-    async def _describe_plsql_type(
-        self, schema: str | None, package: str, name: str
-    ) -> 'DbObjectType | None':
-        """Async port of `OracleConnect._describe_plsql_type` (#1030): a PL/SQL
-        package-level type, read from the all_plsql_* dictionaries."""
-        from seerdb.common.dbobject import (
-            DbObjectType,
-            national_charset,
-            type_name_to_tns,
-        )
-
-        Owner = schema
-        if Owner is None:
-            Rows = self._rows(await self.execute(_CURRENT_SCHEMA_SQL))
-            Owner = Rows[0][0] if Rows else None
-        if not Owner or not package or not name:
-            return None
-        Key = (Owner, package, name)
-        Cached = self._object_type_cache.get(Key)
-        if Cached is not None:
-            return Cached
-        if Key in self._object_type_describing:
-            return None  # cycle guard
-        self._object_type_describing.add(Key)
-        try:
-            Rows = self._rows(
-                await self.execute(
-                    'SELECT type_oid, typecode FROM all_plsql_types '
-                    'WHERE owner = :1 AND package_name = :2 AND type_name = :3',
-                    Bind=[Owner, package, name],
-                )
-            )
-            if not Rows:
-                return None
-            Oid = bytes(Rows[0][0]) if Rows[0][0] else b''
-            Attrs: list = []
-            Extra: dict = {}
-            if Rows[0][1] == 'COLLECTION':
-                Extra = await self._plsql_collection_describe(Owner, package, name)
-            else:
-                AttrRows = self._rows(
-                    await self.execute(
-                        'SELECT attr_name, attr_type_name, attr_type_owner, '
-                        'attr_type_package, character_set_name FROM all_plsql_type_attrs '
-                        'WHERE owner = :1 AND package_name = :2 AND type_name = :3 '
-                        'ORDER BY attr_no',
-                        Bind=[Owner, package, name],
-                    )
-                )
-                for AttrName, TypeName, TypeOwner, TypePackage, CharsetName in AttrRows:
-                    Attr: dict = {
-                        'name': AttrName,
-                        'type_name': TypeName,
-                        'data_type': type_name_to_tns(TypeName),
-                        'charset': national_charset(CharsetName),
-                    }
-                    if TypePackage:
-                        Attr['object_type'] = await self._describe_plsql_type(
-                            TypeOwner, TypePackage, TypeName
-                        )
-                    elif TypeOwner:
-                        Attr['object_type'] = await self._describe_object_type(
-                            TypeOwner, TypeName
-                        )
-                    Attrs.append(Attr)
-            Typ = DbObjectType(
-                Owner, name, Oid, 1, Attrs, package_name=package, **Extra
-            )
-            self._object_type_cache[Key] = Typ
-            return Typ
-        finally:
-            self._object_type_describing.discard(Key)
-
-    async def _plsql_collection_describe(
-        self, owner: str, package: str, name: str
-    ) -> dict:
-        # A package COLLECTION's element type and kind (#1030).
-        Rows = self._rows(
-            await self.execute(_PLSQL_COLL_TYPES_SQL, Bind=[owner, package, name])
-        )
-        if not Rows:
-            return {'is_collection': True}
-        Layout = _plsql_collection_layout(Rows[0])
-        (_CollType, ElemName, ElemOwner, ElemPackage) = Rows[0][:4]
-        if ElemPackage:
-            Layout['element']['object_type'] = await self._describe_plsql_type(
-                ElemOwner, ElemPackage, ElemName
-            )
-        elif ElemOwner:
-            Layout['element']['object_type'] = await self._describe_object_type(
-                ElemOwner, ElemName
-            )
-        return Layout
-
-    async def _collection_describe(self, owner, name, typecode) -> dict:
-        # For a collection type (#117/#118) read the single element type + kind
-        # from ALL_COLL_TYPES. Returns the DbObjectType collection kwargs (empty
-        # for a non-collection object type).
-        if typecode != 'COLLECTION':
-            return {}
-        Rows = self._rows(await self.execute(_COLL_TYPES_SQL, Bind=[owner, name]))
-        if not Rows:
-            return {'is_collection': True}
-        Layout = _collection_layout(Rows[0])
-        (_CollType, ElemType, ElemOwner) = Rows[0][:3]
-        if ElemOwner:
-            # A collection of a UDT (#118, #1254): embed the element type's
-            # layout so the decoder can recurse per element without a connection.
-            Layout['element']['object_type'] = await self._describe_object_type(
-                ElemOwner, ElemType
-            )
-        return Layout
 
     async def _object_type_layout(self, schema: str | None, name: str | None) -> list:
         """The ordered attribute layout (#115 read path), via the type describe."""

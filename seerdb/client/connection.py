@@ -17,14 +17,11 @@ import time
 import uuid
 
 from seerdb.client._conn_logic import (
-    _COLL_TYPES_SQL,
-    _PLSQL_COLL_TYPES_SQL,
     _READ,
     _RECV_RAW,
     SESSION_SHUTDOWN_MESSAGE,
-    _collection_layout,
+    _Call,
     _ConnectionLogic,
-    _plsql_collection_layout,
     _pre10_tier_name_for,
     _ReadOn,
     _transaction_priority,
@@ -2629,146 +2626,20 @@ class OracleConnect(_ConnectionLogic):
 
         ``name`` is the type name, optionally schema-qualified
         (``'ADDR_T'`` or ``'PYO.ADDR_T'``); an unqualified name resolves in the
-        current schema. A table's record type is ``'T%ROWTYPE'`` (12.1+). Use ``newobject()`` on the result to build a value to
-        bind (#116). oracledb-compatible.
+        current schema. A table's record type is ``'T%ROWTYPE'`` (12.1+). Use
+        ``newobject()`` on the result to build a value to bind (#116).
+        oracledb-compatible.
         """
-        RowType = _rowtype_name(name)
-        Parts = [_normalise_type_part(P) for P in _split_type_name(name)]
-        Typ = None
-        if RowType is not None:
-            Typ = self._describe_rowtype(*RowType)
-        elif len(Parts) == 3:
-            # OWNER.PACKAGE.TYPE — only a PL/SQL package type has three parts.
-            Typ = self._describe_plsql_type(*Parts)
-        elif len(Parts) == 2:
-            # Ambiguous: SCHEMA.TYPE or PACKAGE.TYPE in the current schema.
-            # The schema-level reading is tried first, so every name that
-            # resolved before still resolves to the same type.
-            Typ = self._describe_object_type(Parts[0], Parts[1])
-            if not _is_described(Typ):
-                Typ = self._describe_plsql_type(None, Parts[0], Parts[1])
-        else:
-            Typ = self._describe_object_type(None, Parts[0])
-        if not _is_described(Typ):
-            from seerdb.common.exceptions import DatabaseError
-
-            raise DatabaseError(f'object type {name!r} not found')
-        return cast('DbObjectType', Typ)
+        return cast('DbObjectType', self._run_io(self._type_named(name)))
 
     def _describe_object_type(
         self, schema: str | None, name: str | None
     ) -> 'DbObjectType | None':
-        # Fetch a SQL object type's identity (16-byte OID + version) and ordered
-        # attribute layout from the data dictionary, cached per connection keyed
-        # by (owner, name). Used both by the row decoder (#115) and gett() /
-        # bind (#116). When `schema` is None the type resolves in the current
-        # schema (USER). A type the session can't see yields a handle with an
-        # empty layout (the #115 read path tolerates that).
-        if not name:
-            return None
-        Owner = schema if schema is not None else self._current_schema_owner()
-        if not Owner:
-            return None
-        Key = (Owner, name)
-        Cached = self._object_type_cache.get(Key)
-        if Cached is not None:
-            return Cached
-        # Cycle guard for the nested-type recursion below: a type that references
-        # itself (directly or through a collection) would recurse forever.
-        if Key in self._object_type_describing:
-            return None
-        self._object_type_describing.add(Key)
-        try:
-            Typ = self._describe_object_type_uncached(Owner, name, Key)
-        finally:
-            self._object_type_describing.discard(Key)
-        if Typ is not None:
-            # Its images' text is in the database's charset.
-            Typ.db_charset = getattr(self, '_server_charset', None)
-        return Typ
-
-    def _describe_object_type_uncached(
-        self, Owner: str, name: str, Key: tuple
-    ) -> 'DbObjectType | None':
-        from seerdb.common.dbobject import (
-            DbObjectType,
+        # A SQL object type's identity and layout (_object_type), cached per
+        # connection; the row decoder's (#115) and bind's (#116).
+        return cast(
+            'DbObjectType | None', self._run_io(self._object_type(schema, name))
         )
-
-        OidSQL = (
-            'SELECT type_oid, typecode FROM all_types '
-            'WHERE owner = :1 AND type_name = :2'
-        )
-        OidRes = self.execute(OidSQL, Bind=[Owner, name])
-        OidRows = self._rows(OidRes)
-        Oid = bytes(OidRows[0][0]) if OidRows and OidRows[0][0] else b''
-        TypeCode = OidRows[0][1] if OidRows else None
-        Rows = self._type_attr_rows(Owner, name)
-        Attrs = []
-        for Row in Rows:
-            TypeName, TypeOwner = Row[1], Row[2]
-            Attr = _type_attr(Row)
-            if TypeOwner:
-                # A nested object / collection attribute (#117/#118): embed its
-                # own layout so the pure image decoder can recurse into it
-                # without a connection. Cached + cycle-guarded above.
-                Attr['object_type'] = self._describe_object_type(TypeOwner, TypeName)
-            Attrs.append(Attr)
-        CollKW = self._collection_describe(Owner, name, TypeCode)
-        # The OAC type version: the freshly-created/common case is 1; the server
-        # validated this across 10g..23ai in the round-trip tests.
-        Typ = DbObjectType(Owner, name, Oid, 1, Attrs, **CollKW)
-        self._object_type_cache[Key] = Typ
-        return Typ
-
-    def _type_attr_rows(self, owner: str, name: str) -> list:
-        # ALL_TYPE_ATTRS' rows for a type, CHAR_USED last where the server has
-        # it. One that has not -- 10g and earlier, or a view without it -- answers
-        # ORA-00904, which the result carries (or, on the 9i path, raises); it
-        # is asked without it from then on (#1490).
-        from seerdb.common.exceptions import DatabaseError
-
-        if getattr(self, '_type_attrs_char_used', True):
-            try:
-                Result = self.execute(
-                    _TYPE_ATTRS_SQL.format(', char_used'), Bind=[owner, name]
-                )
-            except DatabaseError as error:
-                if getattr(error, 'code', None) != _ORA_INVALID_IDENTIFIER:
-                    raise
-                Result = None
-            if Result is not None and _error_code(Result) != _ORA_INVALID_IDENTIFIER:
-                return self._rows(Result)
-            self._type_attrs_char_used = False
-        return self._rows(self.execute(_TYPE_ATTRS_SQL.format(''), Bind=[owner, name]))
-
-    def _describe_rowtype(
-        self, schema: str | None, table: str
-    ) -> 'DbObjectType | None':
-        # A table's `T%ROWTYPE` record type (#1476): its visible columns, in
-        # order, as the attributes; an object or collection column describes
-        # through the ordinary path. None for a table the session cannot see.
-        from seerdb.common.dbobject import DbObjectType
-
-        Owner = schema or self._current_schema_owner()
-        if not Owner or not table:
-            return None
-        Name = table + _ROWTYPE_SUFFIX
-        Key = (Owner, Name)
-        Cached = self._object_type_cache.get(Key)
-        if Cached is not None:
-            return Cached
-        Rows = self._rows(self.execute(_ROWTYPE_COLUMNS_SQL, Bind=[Owner, table]))
-        if not Rows:
-            return None
-        Attrs = []
-        for ColumnName, DataType, TypeOwner, Length, Precision, Scale in Rows:
-            Attr = _rowtype_attr(ColumnName, DataType, Length, Precision, Scale)
-            if TypeOwner:
-                Attr['object_type'] = self._describe_object_type(TypeOwner, DataType)
-            Attrs.append(Attr)
-        Typ = DbObjectType(Owner, Name, self._rowtype_oid(f'{Owner}.{Name}'), 1, Attrs)
-        self._object_type_cache[Key] = Typ
-        return Typ
 
     def _rowtype_oid(self, full_name: str) -> bytes:
         # The record type's OID, which only DBMS_PICKLER reports for a
@@ -2799,135 +2670,11 @@ class OracleConnect(_ConnectionLogic):
         finally:
             Cur.close()
 
-    def _describe_plsql_type(
-        self, schema: str | None, package: str, name: str
-    ) -> 'DbObjectType | None':
-        """A PL/SQL **package-level** type's identity and layout (#1030).
-
-        These live in their own dictionaries — ``all_plsql_types`` for the OID
-        and typecode, ``all_plsql_type_attrs`` for a record's attributes,
-        ``all_plsql_coll_types`` for a collection's element — and are invisible
-        to the ``all_types`` / ``all_type_attrs`` pair a schema-level type is
-        read from, which is why ``gettype`` could not see one at all.
-        """
-        from seerdb.common.dbobject import DbObjectType
-
-        Owner = schema or self._current_schema_owner()
-        if not Owner or not package or not name:
-            return None
-        Key = (Owner, package, name)
-        Cached = self._object_type_cache.get(Key)
-        if Cached is not None:
-            return Cached
-        if Key in self._object_type_describing:
-            return None  # cycle guard, as for a schema-level type
-        self._object_type_describing.add(Key)
-        try:
-            Rows = self._rows(
-                self.execute(
-                    'SELECT type_oid, typecode FROM all_plsql_types '
-                    'WHERE owner = :1 AND package_name = :2 AND type_name = :3',
-                    Bind=[Owner, package, name],
-                )
-            )
-            if not Rows:
-                return None
-            Oid = bytes(Rows[0][0]) if Rows[0][0] else b''
-            TypeCode = Rows[0][1]
-            if TypeCode == 'COLLECTION':
-                Extra = self._plsql_collection_describe(Owner, package, name)
-                Attrs: list = []
-            else:
-                Extra = {}
-                Attrs = self._plsql_type_attrs(Owner, package, name)
-            Typ = DbObjectType(
-                Owner, name, Oid, 1, Attrs, package_name=package, **Extra
-            )
-            self._object_type_cache[Key] = Typ
-            return Typ
-        finally:
-            self._object_type_describing.discard(Key)
-
-    def _plsql_type_attrs(self, owner: str, package: str, name: str) -> list:
-        # A package RECORD's ordered attributes. An attribute that is itself a
-        # package type recurses; one that is a schema-level object type goes
-        # through the ordinary describe.
-        from seerdb.common.dbobject import national_charset, type_name_to_tns
-
-        Rows = self._rows(
-            self.execute(
-                'SELECT attr_name, attr_type_name, attr_type_owner, '
-                'attr_type_package, character_set_name FROM all_plsql_type_attrs '
-                'WHERE owner = :1 AND package_name = :2 AND type_name = :3 '
-                'ORDER BY attr_no',
-                Bind=[owner, package, name],
-            )
-        )
-        Attrs = []
-        for AttrName, TypeName, TypeOwner, TypePackage, CharsetName in Rows:
-            Attr: dict = {
-                'name': AttrName,
-                'type_name': TypeName,
-                'data_type': type_name_to_tns(TypeName),
-                'charset': national_charset(CharsetName),
-            }
-            if TypePackage:
-                Attr['object_type'] = self._describe_plsql_type(
-                    TypeOwner, TypePackage, TypeName
-                )
-            elif TypeOwner:
-                Attr['object_type'] = self._describe_object_type(TypeOwner, TypeName)
-            Attrs.append(Attr)
-        return Attrs
-
-    def _plsql_collection_describe(self, owner: str, package: str, name: str) -> dict:
-        # A package COLLECTION's element type and kind (#1030).
-        Rows = self._rows(
-            self.execute(_PLSQL_COLL_TYPES_SQL, Bind=[owner, package, name])
-        )
-        if not Rows:
-            return {'is_collection': True}
-        Layout = _plsql_collection_layout(Rows[0])
-        (_CollType, ElemName, ElemOwner, ElemPackage) = Rows[0][:4]
-        if ElemPackage:
-            Layout['element']['object_type'] = self._describe_plsql_type(
-                ElemOwner, ElemPackage, ElemName
-            )
-        elif ElemOwner:
-            Layout['element']['object_type'] = self._describe_object_type(
-                ElemOwner, ElemName
-            )
-        return Layout
-
     def _ltz_load(self) -> None:
         # The zones LTZ values are shifted between, read once (#2762).
         from seerdb.client._conn_logic import _LTZ_ZONES_SQL
 
         self._ltz_set_zones(self._rows(self.execute(_LTZ_ZONES_SQL)))
-
-    def _current_schema_owner(self) -> str | None:
-        # The schema a type name that named no owner resolves in.
-        Rows = self._rows(self.execute(_CURRENT_SCHEMA_SQL))
-        return Rows[0][0] if Rows else None
-
-    def _collection_describe(self, owner, name, typecode) -> dict:
-        # For a collection type (#117/#118) read the single element type + kind
-        # from ALL_COLL_TYPES. Returns the DbObjectType collection kwargs (empty
-        # for a non-collection object type).
-        if typecode != 'COLLECTION':
-            return {}
-        Rows = self._rows(self.execute(_COLL_TYPES_SQL, Bind=[owner, name]))
-        if not Rows:
-            return {'is_collection': True}
-        Layout = _collection_layout(Rows[0])
-        (_CollType, ElemType, ElemOwner) = Rows[0][:3]
-        if ElemOwner:
-            # A collection of a UDT (#118, #1254): embed the element type's
-            # layout so the decoder can recurse per element without a connection.
-            Layout['element']['object_type'] = self._describe_object_type(
-                ElemOwner, ElemType
-            )
-        return Layout
 
     def _object_type_layout(self, schema: str | None, name: str | None) -> list:
         # The ordered attribute layout (#115 read path). Delegates to the type
@@ -3326,6 +3073,10 @@ class OracleConnect(_ConnectionLogic):
                         Answer = self._read_continuation(Intent.short)
                     elif Intent is _RECV_RAW:
                         Answer = self._sock.recv(self.sdu)
+                    elif isinstance(Intent, _Call):
+                        Answer = getattr(self, Intent.method)(
+                            *Intent.args, **Intent.kwargs
+                        )
                     else:
                         assert isinstance(Intent, Send)
                         self.send(TNS_DATA, Intent.data)
