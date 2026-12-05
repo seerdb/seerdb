@@ -26,7 +26,6 @@ from collections.abc import Callable, Generator
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
-    from seerdb.common.ano_session import AnoChannel
     from seerdb.common.dbobject import DbObjectType
 
 from seerdb.client._conn_logic import (
@@ -37,7 +36,6 @@ from seerdb.client._conn_logic import (
     _ConnectionLogic,
     _pre10_tier_name_for,
     _ReadOn,
-    _transaction_priority,
     dialect_lob_objects,
     dialect_parses,
     dialect_pings,
@@ -68,25 +66,18 @@ from seerdb.client.connection import (
     _normalize_sessionless_txn_id,
     _parse_accept,
 )
-from seerdb.client.defaults import defaults
 from seerdb.client.dialect import (
     CAP_OWN_TXN,
     CAP_WIDE_BINDS,
-    Dialect,
     Fv2Dialect,
     O8iDialect,
     Send,
 )
-from seerdb.client.dsn import ConnectArguments, resolve_dsn_arguments
 from seerdb.client.enums import TransactionPriority
 from seerdb.client.netconfig import (
     Address,
-    Route,
     check_proxy_reply,
-    holds_wallet,
-    pool_boundary_value,
     proxy_connect_request,
-    server_type_value,
 )
 from seerdb.common.crypto import validate
 from seerdb.common.exceptions import (
@@ -250,281 +241,21 @@ class AsyncOracleConnect(_ConnectionLogic):
         shardingkey: object = None,
         supershardingkey: object = None,
     ):
-        # Sharding keys are an OCI-only routing capability (#164); accept the
-        # oracledb-compatible parameters but reject them with NotSupportedError.
-        from seerdb.client.connection import _reject_sharding
-
-        _reject_sharding(shardingkey, supershardingkey)
-        # seerdb.defaults stands in for what is not passed (#2458).
-        if config_dir is None:
-            config_dir = defaults.config_dir
-        # Without a wallet, dsn names the address -- an Easy Connect string, a
-        # descriptor or a tnsnames alias -- and wins over host / port /
-        # service_name passed beside it, as in python-oracledb (#1972, #1976).
-        # config_dir is a wallet location only when it holds a client identity.
-        use_wallet = wallet_location is not None or (
-            config_dir is not None and holds_wallet(config_dir)
+        self._set_up(
+            **{Name: Value for (Name, Value) in locals().items() if Name != 'self'}
         )
-        # The addresses to try and how (#1983): None for the one address host /
-        # port name. The ssl given is kept apart, so an address's own protocol
-        # can turn TLS on for it alone.
-        route: Route | None = None
-        # The transport the dsn named (#1988): 'tcp'/'tcps' or the WebSocket
-        # extension 'ws'/'wss'. Only a dsn can select it.
-        protocol = 'tcp'
-        self._ssl_given = ssl
-        if dsn is not None and not use_wallet:
-            given = ConnectArguments(
-                host,
-                port,
-                service_name,
-                sid,
-                user,
-                password,
-                ssl,
-                server_type,
-                sdu,
-                cclass,
-                purity,
-                timeout,
-                None,
-                https_proxy,
-                https_proxy_port,
-                instance_name=instance_name or '',
-                expire_time=expire_time,
-                pool_boundary=pool_boundary,
-                use_sni=use_sni,
-            )
-            (
-                host,
-                port,
-                service_name,
-                sid,
-                user,
-                password,
-                ssl,
-                server_type,
-                sdu,
-                cclass,
-                purity,
-                timeout,
-                route,
-                https_proxy,
-                https_proxy_port,
-                protocol,
-                instance_name,
-                expire_time,
-                pool_boundary,
-                use_sni,
-            ) = resolve_dsn_arguments(dsn, given, config_dir).as_tuple()
-        # The transport in force (#1988); a route address can repoint it.
-        self.protocol = protocol
-        # Negotiation cache (#438): opt-in reconnect optimization, sharing the
-        # process-level cache with the sync connection.
-        self.negotiation_cache = negotiation_cache
-        # Experimental 9i OALL8 opt-in (#716, #798).
-        self._oall8 = oall8
-        # 9.2 over thin OALL8 (#2768): 9i's default form, unless oall8=True
-        # asks for the native one or thin_oall8=False for the compact one;
-        # ignored on other tiers.
-        if thin_oall8 and oall8:
-            raise ProgrammingError('thin_oall8 and oall8 are two forms: choose one')
-        self._thin_oall8 = (not oall8) if thin_oall8 is None else thin_oall8
-        self._o3_oall8 = False
-        # A pooled 11g session speaks the native form (#2466); set at the ACCEPT.
-        self._native11 = False
-        self._native11_sending = False
-        self._used_nego_cache = False
-        self._skip_nego_cache = False
-        self.host = host
-        self.port = port
-        # Proxy auth (#126): split proxy_user[schema] (see OracleConnect).
-        from seerdb.client.connection import _split_proxy_user
-
-        (self.user, self.proxy_user) = _split_proxy_user(user)
-        self.cclass = cclass  # DRCP (#130)
-        self.purity = purity
-        # dedicated / shared / pooled, written into (SERVER=...); pooled also asks
-        # for DRCP, as in python-oracledb (#1977).
-        self.server_type = server_type_value(server_type)
-        # The instance to reach, written into CONNECT_DATA, and the minutes
-        # between TCP keepalive probes, 0 for none (#2456). The instance the
-        # server reports at login is `instance_name`, set from its reply.
-        self._instance_name_requested = instance_name or ''
-        self.expire_time = expire_time
-        # Over TCPS, send the service as the TLS server name, which a listener
-        # can route on before the CONNECT (#2467).
-        self.use_sni = bool(use_sni)
-        # Whether an 8i or 9i login gives the XA names two-phase commit needs
-        # there (#2691, #2807): 8.1.7 and 9.2 answer ORA-02048 to a session
-        # without them.
-        self.xa = bool(xa)
-        # The DRCP implicit pooling boundary, written into (POOL_BOUNDARY=...)
-        # after (SERVER=...); the server does the pooling (#2542).
-        self.pool_boundary = pool_boundary_value(pool_boundary)
-        self.password = password
-        self.sid = sid
-        self.service_name = service_name
-        self.ssl = ssl
-        self._route = route
-        # The HTTPS proxy a TCPS address is reached through, as python-oracledb's
-        # https_proxy / https_proxy_port; ignored for plain TCP (#1993).
-        self.https_proxy = https_proxy or ''
-        self.https_proxy_port = https_proxy_port
-        # Set when a listener refused the connect, which a route fails over on.
-        self._listener_refused = False
-        self.socket_options = socket_options
-        self.conn_state = CONN_STATE_DISCONNECTED
-        self.timeout = timeout
         # Whether connect() is running, the only time `timeout` bounds a read
         # (#1568).
         self._connecting = False
-        self.autocommit = autocommit
-        self.fetch = fetch
-        self.role = role
-        self.sdu = sdu
-        self.charset = charset
-        self.prelim = prelim
-        self.app_name = app_name
-        # Session identity recorded in v$session (#826) -- the same four the
-        # sync connection takes, so the two stay in step.
-        self.program = program if program is not None else defaults.program
-        self.machine = machine if machine is not None else defaults.machine
-        self.terminal = terminal if terminal is not None else defaults.terminal
-        self.osuser = osuser if osuser is not None else defaults.osuser
-        # Whether a fetched CLOB / BLOB comes back as a LOB object (the default,
-        # matching python-oracledb) or is materialised into str / bytes. The LOB
-        # object is what makes size() / read(offset, amount) / write() / trim()
-        # reachable at all; set False for the value-only behaviour (#964).
-        self.fetch_lobs = (
-            defaults.fetch_lobs if fetch_lobs is None else bool(fetch_lobs)
-        )
-        # The type handlers every cursor without its own uses (#2458).
-        self.outputtypehandler = None
-        self.inputtypehandler = None
-        # What this session reports as its client_driver. python-oracledb lets an
-        # application set it so it can identify itself in
-        # v$session_connect_info; unset, seerdb reports its own banner (#826).
-        self.driver_name = (
-            driver_name if driver_name is not None else defaults.driver_name
-        )
-        # The edition this session runs in. A LOGIN-time choice: it rides in the
-        # AUTH, not in a later ALTER SESSION (#826).
-        self.edition = edition
-        # The transaction priority to log in at (#1776), and the one the server
-        # last reported; a change waits in _txn_priority_pending for the next call.
-        self._txn_priority_requested = _transaction_priority(transaction_priority).value
-        self._txn_priority: str | None = None
-        self._txn_priority_pending: str | None = None
-        self._session_keywords: dict[int, str | bytes | None] = {}
-        # The logical transaction id the server last reported (#2650).
-        self._ltxid = b''
-        # Whether a DRCP pooled server has answered (#2544), which a release
-        # is sent only to.
-        self._pooled_server = False
-        # Token auth (#125), resolved at connect time.
-        self.access_token = access_token
-        # Kerberos (#2378): the server knows the user from the ticket the
-        # ANO exchange carries, so a login with it names none.
-        self.externalauth = bool(externalauth)
-        if self.externalauth and password:
-            raise InterfaceError('externalauth=True takes no password')
-        self._token_auth = False
-
-        # Wallet-based mutual TLS (#127); see OracleConnect for the full note.
-        # The DN check runs in _open_transport once the TLS handshake completes.
-        self._wallet_server_dn: str | None = None
-        if use_wallet:
-            self._apply_wallet(wallet_location, wallet_password, config_dir, dsn)
-
         # asyncio StreamReader / StreamWriter pair, set by `connect()`.
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
-        self.seq = 1
-        # Break/reset state, mirrors OracleConnect (#45): bytes held past a
-        # marker for the next recv(), and a latch so we answer a server break
-        # with exactly one reset then drain the rest silently (2:1 ratio).
-        self._pending = b''
-        self._in_break = False
-        # The header flags of the last packet recv() assembled, and, over TLS,
-        # the TCP transport and stream protocol under it, which a renegotiation
-        # runs its new handshake on (#2645).
-        self._packet_flags = 0
+        # Over TLS, the TCP transport and stream protocol under it, which a
+        # renegotiation runs its new handshake on (#2645).
         self._raw_transport: asyncio.BaseTransport | None = None
         self._stream_protocol: asyncio.BaseProtocol | None = None
-        # Query cancellation / call_timeout (#123), mirrors OracleConnect.
-        self._break_in_progress = False
-        self._call_timeout = 0
-        self._timed_out = False
         # The break's deadline, as the sync twin's (#1570).
         self._break_deadline: asyncio.TimerHandle | None = None
-        self._call_in_progress = False
-        self._call_abandoned = False
-        self._supports_oob = False  # set from the accept (#144)
-        self._supports_eor = False  # end-of-response (#155/#132)
-        # As OracleConnect._replies_marked (#1845).
-        self._replies_marked = False
-        self._large_packets = False  # 4-byte framing (#155, >=315)
-        # Pre-10g wire dialect selected after login (sans-io, driven by _drive),
-        # or None for the modern path (#369).
-        self._dialect: Dialect | None = None
-        self._e2e_values: dict = {}  # end-to-end tracing (#183)
-        self._e2e_pending: dict = {}
-        # End-user security context (#460): OSON image once set, re-sent as a
-        # func-205 piggyback on every call; server caps kept to gate the feature.
-        self._end_user_sec_context: bytes | None = None
-        # Application context changes waiting for the next call (#1775), by
-        # namespace; an empty dict clears its namespace.
-        self._app_context: dict[str, dict[str, str]] = {}
-        self._server_compile_caps: bytes = b''
-        self._server_runtime_caps: bytes = b''
-        # Request boundaries (#464): pooled session-state marker + in-request flag.
-        self._session_state_desired: int = 0
-        self._in_request: bool = False
-        # See OracleConnect._drcp_released (#2544).
-        self._drcp_released: bool = False
-        self._transaction_context: bytes | None = None  # two-phase commit (#131)
-        self._sessionless_txn_active = False  # sessionless txns (#133)
-        # Native network encryption / data integrity (#437). Set by the ANO
-        # negotiation after the accept; once active each TNS_DATA payload is
-        # encrypted + MAC'd on the wire. None (the common case) means plaintext.
-        self._ano: AnoChannel | None = None
-        self.conn_key: bytes | None = None
-        self.server_version = 0
-        # The session's SID and SERIAL#, from the login reply; None before 10g,
-        # whose reply carries neither (#1218).
-        self.session_id: int | None = None
-        self.serial_num: int | None = None
-        # SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME'), from the login reply; None
-        # before 10g, whose reply does not carry it (#1774).
-        self.db_unique_name: str | None = None
-        # From the login reply too (#2456): the longest identifier the server
-        # takes (None before 12.2, which doesn't say) and the instance's name.
-        self.max_identifier_length: int | None = None
-        self.instance_name: str | None = None
-        # The last reply's call status and error code, recorded as it decodes
-        # (#2456): transaction_in_progress and is_healthy read them.
-        self._call_status: list[int] = []
-        # Set when the server ended the session with an EOF DATA packet (a
-        # killed pooled 11g session's, #2466): is_healthy reads it.
-        self._session_shutdown = False
-        # Negotiated TTC field version; see OracleConnect for the full note.
-        self.field_version = field_version
-        self._field_version_requested = field_version  # for the nego-cache retry
-        self.cursors: dict[int, int] = {}
-        # Cursor cache — same shape as the sync `OracleConnect`. DML only.
-        # Keyed on (SQL, bind OAC signature); see OracleConnect for why the
-        # bind signature has to be part of the key.
-        self._cursor_cache: dict[tuple[str, bytes], int] = {}
-        self._cursor_cache_max = max(0, int(defaults.stmtcachesize))
-        self._cursors_to_close: list[int] = []  # drained cursors to free (#191)
-        # Ordered attribute layout per SQL object type (#115), keyed by
-        # (owner, type_name); see OracleConnect._object_type_layout.
-        self._object_type_cache: dict[tuple[str, ...], 'DbObjectType'] = {}
-        # In-flight describes, so a PL/SQL type that references itself through
-        # an attribute or element does not recurse forever (#1030); the sync
-        # class guards its schema-level describe the same way.
-        self._object_type_describing: set[tuple[str, ...]] = set()
 
     # ----- bookkeeping shared with the sync class -----
     # These are copy-pasted from connection.py rather than imported via a
