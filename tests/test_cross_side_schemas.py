@@ -303,10 +303,9 @@ ROWS = (
         write=lambda: tns.encode_refuse_body(
             4, 0, tns.encode_refuse_descriptor(12514, 0x0B200200)
         ),
-        read=tns.decode_refuse_code,
+        read=tns.decode_refuse,
         expected=12514,
         field_versions=(FIELD_VERSION_11_2,),
-        mismatch='decode_refuse_code reads the code out of the whole packet with a regex',
     ),
     Row(
         name="9i's version reply",

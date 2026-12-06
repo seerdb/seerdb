@@ -22024,14 +22024,25 @@ def encode_refuse_descriptor(
 _REFUSE_CODE_RE = re.compile(rb'(?:ERR|CODE)=(\d+)')
 
 
-def decode_refuse_code(Packet: bytes) -> int | None:
+def decode_refuse_code(Descriptor: bytes) -> int | None:
     """The ORA code a TNS_REFUSE's descriptor carries, or None if it has none
     (:func:`encode_refuse_descriptor`'s inverse). The first non-zero one wins:
     some listeners write ``ERR=0`` and the real code in a later ``CODE=``."""
-    for Digits in _REFUSE_CODE_RE.findall(Packet):
+    for Digits in _REFUSE_CODE_RE.findall(Descriptor):
         if int(Digits):
             return int(Digits)
     return None
+
+
+def decode_refuse(Body: bytes) -> int | None:
+    """The ORA code a TNS_REFUSE body carries (:func:`encode_refuse_body`'s
+    inverse, ``_REFUSE``): its descriptor's, or None. A body too short for
+    its head carries no descriptor, so no code."""
+    try:
+        Descriptor = _REFUSE_FROM_THIN(Body)[0]['data']
+    except IndexError:
+        return None
+    return decode_refuse_code(Descriptor)
 
 
 def split_connect(Data: bytes) -> tuple[bytes, bytes | None]:

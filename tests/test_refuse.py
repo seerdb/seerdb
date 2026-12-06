@@ -16,7 +16,12 @@ import unittest
 from seerdb.client.aconnection import AsyncOracleConnect
 from seerdb.client.connection import OracleConnect
 from seerdb.common.exceptions import DatabaseError, OperationalError
-from seerdb.common.tns import decode_refuse_code, encode_refuse_descriptor
+from seerdb.common.tns import (
+    decode_refuse,
+    decode_refuse_code,
+    encode_refuse_body,
+    encode_refuse_descriptor,
+)
 from seerdb.common.tns_consts import TNS_REFUSE
 
 # Real TNS_REFUSE body: 1-byte user reason, 1-byte system reason, ub2 length,
@@ -46,6 +51,22 @@ class TestParseRefuseCode(unittest.TestCase):
         self.assertEqual(encode_refuse_descriptor(12514, 0), REFUSE_12514[4:])
         Unparsed = encode_refuse_descriptor(1153, 0x0B000000, Cause=303)
         self.assertEqual(decode_refuse_code(Unparsed), 1153)
+
+    def test_reads_the_body(self):
+        # The client reads the body by its schema (_REFUSE, #2960): the
+        # descriptor its length gives, and that descriptor's code.
+        self.assertEqual(decode_refuse(REFUSE_12514), 12514)
+        self.assertEqual(
+            decode_refuse(encode_refuse_body(4, 0, REFUSE_12514[4:])), 12514
+        )
+        self.assertIsNone(
+            decode_refuse(encode_refuse_body(4, 0, b'(DESCRIPTION=(TMP=))'))
+        )
+
+    def test_a_body_short_of_its_head_carries_no_code(self):
+        for Short in (b'', b'\x22', b'\x22\x00\x00'):
+            with self.subTest(Short.hex()):
+                self.assertIsNone(decode_refuse(Short))
 
 
 class TestRefuseRaises(unittest.TestCase):
