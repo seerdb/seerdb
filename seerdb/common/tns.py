@@ -1872,15 +1872,22 @@ _RPA_TAIL: wire_schema.Schema = (
         ),
     ),
 )
-# The per-iteration affected-row counts an array DML answers when the client
-# asked for arraydmlrowcounts (#18/#859): the execute's return-parameters block
-# (TTI_RPA), its al8o4l words and `_RPA_TAIL`, all empty here, then the count
-# and one ub4 per iteration. A prefix: the OER that ends the response follows
-# separately.
-_ROWCOUNTS_BLOCK: wire_schema.Schema = (
+# The return-parameters block itself (#859, #2960): the al8o4l count, its
+# words, then `_RPA_TAIL`. What follows depends on the call: the status, or a
+# server piggyback first -- a session-state change reports its new value in a
+# SYNC piggyback after an empty tail (`encode_session_state_response`).
+_RPA_BLOCK: wire_schema.Schema = (
     ('const', bytes([TTI_RPA])),
     ('n4', 'al8o4l'),
+    ('each', 'words', 'al8o4l', (('n4', 'word'),)),
     *_RPA_TAIL,
+)
+# The per-iteration affected-row counts an array DML answers when the client
+# asked for arraydmlrowcounts (#18/#859): the execute's return-parameters
+# block, all empty here, then the count and one ub4 per iteration. A prefix:
+# the OER that ends the response follows separately.
+_ROWCOUNTS_BLOCK: wire_schema.Schema = (
+    *_RPA_BLOCK,
     ('n4', 'count'),
     ('each', 'counts', 'count', (('n4', 'value'),)),
 )
@@ -1915,29 +1922,6 @@ _IMPLICIT_RESULTS: wire_schema.Schema = (
             ('n4', 'cursor_id'),
         ),
     ),
-)
-# The return-parameters block that reports a session-state change (a new
-# CURRENT_SCHEMA, #973) back to the client: the al8o4l count and its six words
-# (the SCN, the sequence, and four fixed), an eight-byte prefix tail, the single
-# state entry (its count, key and type byte), and the new value as a ub4 length,
-# a ub1 length and the name. The trailing entries (which differ for an edition
-# change) follow separately.
-_SESSION_STATE_RESPONSE: wire_schema.Schema = (
-    ('const', bytes([TTI_RPA])),
-    ('n4', 'al8o4l'),
-    ('n4', 'scn'),
-    ('n4', 'word_1'),
-    ('n4', 'sequence'),
-    ('n4', 'word_2'),
-    ('n4', 'word_3'),
-    ('n4', 'word_4'),
-    ('bytes', 'prefix_tail', 8),
-    ('u8', 'entry_count'),
-    ('u8', 'key'),
-    ('u8', 'entry_type'),
-    ('n4', 'name_length'),
-    ('u8', 'name_byte_length'),
-    ('bytes', 'name', 'name_byte_length'),
 )
 # The TTI_PRO protocol-negotiation reply (PROTOCOL.md 4.1): the server's TTC
 # version byte and a trailing zero, the NUL-terminated banner, the charset id
@@ -3345,7 +3329,10 @@ _OER_TAIL: wire_schema.Schema = (
 _OER_HEAD_FROM_THIN = wire_schema.compile_decoder(_OER_HEAD, _THIN)
 _OER_HEAD_THIN = wire_schema.compile_encoder(_OER_HEAD, _THIN)
 _OER_TAIL_THIN = wire_schema.compile_encoder(_OER_TAIL, _THIN)
-_RPA_TAIL_FROM_THIN = wire_schema.compile_decoder(_RPA_TAIL, _THIN)
+_RPA_BLOCK_THIN = wire_schema.compile_encoder(_RPA_BLOCK, _THIN)
+_RPA_BLOCK_FROM_THIN = wire_schema.compile_decoder(_RPA_BLOCK, _THIN)
+# The row counts after the block (#18, #2960).
+_ROWCOUNTS_FROM_THIN = wire_schema.compile_decoder(_ROWCOUNTS_BLOCK[-2:], _THIN)
 # 9.2's to a thin OALL8 session: the call status, then 9i's short status as it
 # is, with no end-to-end sequence and 9i's widths (#2768).
 _OER_HEAD_92_FROM_THIN = wire_schema.compile_decoder(
@@ -3691,9 +3678,6 @@ _CREATE_TEMP_RESPONSE_FROM_THIN = wire_schema.compile_decoder(
 )
 _IMPLICIT_RESULTS_THIN = wire_schema.compile_encoder(_IMPLICIT_RESULTS, _THIN)
 _IMPLICIT_RESULTS_OCI = wire_schema.compile_encoder(_IMPLICIT_RESULTS, _OCI)
-_SESSION_STATE_RESPONSE_THIN = wire_schema.compile_encoder(
-    _SESSION_STATE_RESPONSE, _THIN
-)
 _PRO_THIN = wire_schema.compile_encoder(_PRO, _THIN)
 _PRO_FROM_THIN = wire_schema.compile_decoder(_PRO, _THIN)
 _SYNC_PAIR_OCI = wire_schema.compile_encoder(_SYNC_PAIR, _OCI)
@@ -4935,6 +4919,7 @@ def encode_rowcounts_block(counts: list[int]) -> bytes:
     return _ROWCOUNTS_BLOCK_THIN(
         {
             'al8o4l': 0,
+            'words': [],
             'transaction_length': 0,
             'transaction': b'',
             'pair_count': 0,
@@ -6543,28 +6528,22 @@ def _encode_out_bind_value(
 # queries for it. Reconstructed from three live 23ai captures taken with schema
 # names of different lengths, which separated the value from its frame.
 #
-# The words below are named for where they sit, not for what they mean: the
-# capture pins their values but not their purpose. They are constant across
-# every capture, including ones that changed a DIFFERENT attribute
-# (nls_date_format, time_zone), which is what makes them frame rather than
-# payload.
-_STATE_AL8O4L_FIELDS = 6  # the leading al8o4l count
-_STATE_LEAD = bytes.fromhex('040000000000010201020000000000')[:0]  # placeholder
-# The frame either side of the entry list, byte for byte from the capture.
-_STATE_PREFIX_TAIL = bytes.fromhex('0000001705010110')
-_STATE_ENTRY_TYPE = 0x16  # the type byte every entry carries
+#
+# It is two messages, each read by the schema the client reads it with (#2960):
+# the return-parameters block (`_RPA_BLOCK`), its six al8o4l words -- the SCN,
+# 0, the sequence, 2, 0, 0, as captured -- and an empty tail; then a SYNC
+# server piggyback (`_SYNC`) with the new value. A CURRENT_SCHEMA change sends
+# the name under keyword 168 and the schema's id, binary, under 169; an
+# EDITION change the name under 172. The id is the capture's: nothing reads it
+# back, but a reply that drops the pair is rejected by the client. The status
+# follows, generated: hardcoding the captured one froze its sequence number
+# and the client waited for a reply that never matched.
 _STATE_KEY_CURRENT_SCHEMA = 0x02
 _STATE_KEY_EDITION = 0x01
-# The two entries that always follow the changed value (keys 0xa8 / 0xa9). Their
-# payloads move with the session -- they look like counters -- but nothing reads
-# them back, and a reply that DROPS them is rejected by the client, so they are
-# carried as captured. Everything after them is the ordinary status, which is
-# generated: hardcoding the captured one froze its sequence number and the
-# client waited for a reply that never matched.
-_STATE_TRAILING_ENTRIES = bytes.fromhex('0001a8000104040000008801a900')
-# An EDITION change carries a different trailing entry (key 0xac) -- captured the
-# same way, by altering that one attribute on a live 23ai.
-_STATE_TRAILING_ENTRIES_EDITION = bytes.fromhex('0001ac00')
+_STATE_KEYWORD_SCHEMA = 168
+_STATE_KEYWORD_SCHEMA_ID = 169
+_STATE_KEYWORD_EDITION = 172
+_STATE_SCHEMA_ID = bytes.fromhex('00000088')
 
 
 def encode_session_state_response(
@@ -6581,35 +6560,49 @@ def encode_session_state_response(
     client updates `connection.current_schema` from it. Answering with a bare
     status leaves the client's attribute stale forever, because it never asks.
 
-    The value rides as a ub4 length followed by a DALC that repeats it -- the
-    same double-length shape the SET_SCHEMA piggyback uses in the other
-    direction (§20.5).
+    The value is a SYNC pair's text, a ub4 length and then the value with its
+    own -- the same double-length shape the SET_SCHEMA piggyback uses in the
+    other direction (§20.5).
     """
     name = schema.strip('"').upper().encode('utf-8')
-    body = _SESSION_STATE_RESPONSE_THIN(
+    words = [scn, 0, seq, 2, 0, 0]
+    block = _RPA_BLOCK_THIN(
         {
-            'al8o4l': _STATE_AL8O4L_FIELDS,
-            'scn': scn,
-            'word_1': 0,
-            'sequence': seq,
-            'word_2': 2,
-            'word_3': 0,
-            'word_4': 0,
-            'prefix_tail': _STATE_PREFIX_TAIL,
-            'entry_count': 1,
-            'key': key,
-            'entry_type': _STATE_ENTRY_TYPE,
-            'name_length': len(name),
-            'name_byte_length': len(name),
-            'name': name,
+            'al8o4l': len(words),
+            'words': [{'word': w} for w in words],
+            'transaction_length': 0,
+            'transaction': b'',
+            'pair_count': 0,
+            'pairs': [],
+            'has_registration': True,
+            'registration_length': 0,
+            'registration': b'',
         }
     )
-    trailing = (
-        _STATE_TRAILING_ENTRIES_EDITION
-        if key == _STATE_KEY_EDITION
-        else _STATE_TRAILING_ENTRIES
+    if key == _STATE_KEY_EDITION:
+        pairs = [(_STATE_KEYWORD_EDITION, name, b'')]
+    else:
+        pairs = [
+            (_STATE_KEYWORD_SCHEMA, name, b''),
+            (_STATE_KEYWORD_SCHEMA_ID, b'', _STATE_SCHEMA_ID),
+        ]
+    sync = _SYNC_THIN(
+        {
+            **_sync_fields([], 'text'),
+            'pair_count': len(pairs),
+            'pairs': [
+                {
+                    'text_length': len(text),
+                    **({'text': text} if text else {}),
+                    'binary_length': len(binary),
+                    **({'binary': binary} if binary else {}),
+                    'keyword': keyword,
+                }
+                for (keyword, text, binary) in pairs
+            ],
+        }
     )
-    return body + trailing
+    return block + sync
 
 
 def encode_returning_response(
@@ -8908,12 +8901,8 @@ def decode_token_rpa_piggyback(Data: bytes, Acc: tuple) -> tuple:
     # fields at all (a changepassword reply is `08 00` and then its OER). The
     # loose walk only lands right while those trailing words are zero, and
     # 11g's reply to ALTER SESSION SET CURRENT_SCHEMA carries two key/value
-    # pairs there (#1141).
-    Rest = Data[1:]
-    try:
-        (Num, Rest) = decode_ub4(Rest)
-    except IndexError:
-        return (True, Acc)
+    # pairs there (#1141). The block is `_RPA_BLOCK`, the Mirror's (#2960).
+    #
     # On fv2 (9i) Num over-counts and the params end at the real status token, so
     # stop early on a known token byte. From fv4 up Num is exact, and a scrollable
     # cursor's position parameter has a value whose length byte (0x04) collides
@@ -8923,6 +8912,17 @@ def decode_token_rpa_piggyback(Data: bytes, Acc: tuple) -> tuple:
     Params = _DECODE_RPA_PARAMS.get()
     if Params is not None:
         Params.clear()
+    Block = None if BreakOnToken else _decode_rpa_block(Data)
+    if Block is not None:
+        (Words, Rest) = Block
+        if Params is not None:
+            Params.extend(Words)
+        return _after_rpa_block(Rest, Acc)
+    Rest = Data[1:]
+    try:
+        (Num, Rest) = decode_ub4(Rest)
+    except IndexError:
+        return (True, Acc)
     for _ in range(max(Num, 0)):
         if not Rest or (BreakOnToken and Rest[0] in _KNOWN_TTI_TOKENS):
             break
@@ -8932,62 +8932,55 @@ def decode_token_rpa_piggyback(Data: bytes, Acc: tuple) -> tuple:
             return (True, Acc)
         if Params is not None:
             Params.append(Param)
-    Exact = None if BreakOnToken else _skip_rpa_tail_fields(Rest)
-    if Exact is not None:
-        Rest = Exact
-    else:
-        while Rest and Rest[0] == 0:
-            Rest = Rest[1:]
+    while Rest and Rest[0] == 0:
+        Rest = Rest[1:]
+    return _after_rpa_block(Rest, Acc)
+
+
+def _after_rpa_block(Rest: bytes, Acc: tuple) -> tuple:
     # Array-DML row counts (#18): when the execute requested arraydmlrowcounts
     # the server appends a `ub4 count | count×ub4` block here, between the RPA
-    # body and the trailing OER — the per-iteration affected-row counts. Without
-    # it the RPA always ends on a known TTI token (the OER), so a non-token byte
-    # at this point is the row-count block. Pull it out and stash it on Acc so
-    # decode_token_oer can fold it into the result; the surrounding RPA fields
-    # stay opaque as before.
+    # body and the trailing OER — the per-iteration affected-row counts
+    # (`_ROWCOUNTS_BLOCK`'s, #2960). Without it the RPA always ends on a known
+    # TTI token (the OER), so a non-token byte at this point is the row-count
+    # block. Pull it out and stash it on Acc so decode_token_oer can fold it
+    # into the result. Then the rest of the response. Counts the buffer doesn't
+    # hold yet raise, Truncated or the schema's IndexError for a count past
+    # the end, and the reader reads on: the reply runs on in a packet not read
+    # yet (#1845).
     if _DECODE_DML_ROWCOUNTS.get() and Rest and Rest[0] not in _KNOWN_TTI_TOKENS:
-        try:
-            (Count, R2) = decode_ub4(Rest)
-            Counts = []
-            for _ in range(Count):
-                (C, R2) = decode_ub4(R2)
-                Counts.append(C)
-        except IndexError:
-            # Speculative decode: if reading the count/values runs off the end of
-            # the buffer this wasn't a row-count block after all — leave Rest/Acc
-            # untouched (the `else` only commits R2 on a clean parse).
-            pass
-        else:
-            Rest = R2
-            Acc = tuple(Acc) + (Counts,)
+        (Tail, Rest) = _ROWCOUNTS_FROM_THIN(Rest)
+        Rest = bytes(Rest)
+        Acc = tuple(Acc) + ([C['value'] for C in Tail['counts']],)
     if Rest:
         return decode_packet(Rest, Acc)
     return (True, Acc)
 
 
-def _skip_rpa_tail_fields(Rest: bytes) -> bytes | None:
-    # The bytes after `_RPA_TAIL`, or None when it is not there to read -- the
-    # parse runs off the end, or does not land on what follows a block (a
-    # token, the end, or an armed row-count tail).
+def _decode_rpa_block(Data: bytes) -> tuple[list[int], bytes] | None:
+    # The block by `_RPA_BLOCK` (#859, #2960): (its al8o4l words, the bytes
+    # after it), or None when it is not there to read -- the parse runs off the
+    # end, or does not land on what follows a block (a token, the end, or an
+    # armed row-count tail).
     Given = {'has_registration': _decode_server_field_version() >= FIELD_VERSION_10_2}
     try:
-        (Tail, Rest) = _RPA_TAIL_FROM_THIN(Rest, Given)
+        (Block, Rest) = _RPA_BLOCK_FROM_THIN(Data, Given)
     except (IndexError, Truncated):
         return None
     # A query registered for change notification (#2460): the registration
     # bytes end with its id, a big-endian low word then high word. A
     # registration cut short gives none.
-    Registration = Tail.get('registration', b'')
+    Registration = Block.get('registration', b'')
     Sink = _DECODE_QUERY_IDS.get()
     if (
         Sink is not None
         and len(Registration) >= 8
-        and len(Registration) == Tail['registration_length']
+        and len(Registration) == Block['registration_length']
     ):
         (Low, High) = struct.unpack_from('>II', Registration, len(Registration) - 8)
         Sink.append(High << 32 | Low)
     if not Rest or Rest[0] in _KNOWN_TTI_TOKENS or _DECODE_DML_ROWCOUNTS.get():
-        return bytes(Rest)
+        return ([W['word'] for W in Block['words']], bytes(Rest))
     return None
 
 
