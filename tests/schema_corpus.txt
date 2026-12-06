@@ -8,7 +8,7 @@
 # came from. Regenerate after a schema or a capture changes. A message
 # the Mirror builds as the test runs carries its time (an OCI describe
 # head's), so that line changes on each regeneration.
-# 3801 messages; left out:
+# 3804 messages; left out:
 #   213 random or cut-short bytes, not messages
 _ACCEPT_FLAGS2	_THIN	6	{}	0000000000	tests/test_server_session.py::test_live_seerdb_login_at_a_higher_field_version[7]
 _ACCEPT_FLAGS2	_THIN	6	{}	0002000000	tests/test_server_session.py::test_live_seerdb_login_at_a_higher_field_version[16]
@@ -1275,6 +1275,9 @@ _FETCH	_THIN	6	{}	03050c01030164	tests/test_sqlite_backend.py::test_batched_fetc
 _FETCH	_THIN	6	{}	03050d01030164	tests/test_sqlite_backend.py::test_batched_fetch_large_row_count
 _FETCH	_THIN	6	{}	03050d01050164	tests/test_sqlite_backend.py::test_thin_lob_read_round_trip
 _FETCH	_THIN	6	{}	03051101040164	tests/test_sqlite_backend.py::test_temp_lob_write_round_trip
+_IMPLICIT_RESULTS	_THIN	6	{"has_annotations":false,"has_domain":false,"has_flags":true,"has_oaccolid":false,"has_position":true,"has_query_key":true,"has_uds":true,"has_vector":false}	1b00	tests/test_server_query.py::test_no_implicit_results_is_an_empty_block_not_a_missing_one
+_IMPLICIT_RESULTS	_THIN	6	{"has_annotations":false,"has_domain":false,"has_flags":true,"has_oaccolid":false,"has_position":true,"has_query_key":true,"has_uds":true,"has_vector":false}	1b010200000101000200000001160000000002036901000100010606494e54434f4c0000010100000000000000010700000101000200000001160000000002036901000100010606494e54434f4c00000101000000000000000108	tests/test_server_query.py::test_implicit_results_round_trip_through_the_client_decoder
+_IMPLICIT_RESULTS	_THIN	16	{"has_annotations":false,"has_domain":false,"has_flags":true,"has_oaccolid":true,"has_position":true,"has_query_key":true,"has_uds":true,"has_vector":false}	1b010100012a01025c0200008101160000000000000000010201020249440000000001800000011400000000020369010114023ffe01040104044e414d450000010100010707601075ef8d7f000101021fe80000000107	tests/test_implicit.py::TestImplicitDecode::test_decode_token_27
 _IOV	_THIN	4	{}	0b050101000101000000	tests/test_tns_decode.py::TestTnsCommandDecoders::test_decode_refcursor_out_10g
 _IOV	_THIN	6	{}	0b000101000101000000	tests/test_dbobject.py::TestObjectVar::test_object_out_bind_round_trips
 _IOV	_THIN	6	{}	0b000102000101000000	tests/test_dbobject.py::TestBareObjectOutBind::test_a_bare_object_out_value_reads_as_the_object_frame
