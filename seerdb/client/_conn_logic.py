@@ -26,7 +26,7 @@ import logging
 import re
 import socket
 import zoneinfo
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 from seerdb.client.dialect import (
@@ -2636,25 +2636,27 @@ class _ConnectionLogic:
 
     def _created_temp_lob(self, Packet: bytes) -> bytes:
         # The new temporary LOB's locator from a CREATE_TEMP's reply, raising
-        # the server's error. Below 12.1 the reply's own form (#2803), its
-        # status checked; from 12.1 the locator the reply leads with.
+        # the server's error: 9.2's, 10.2's and 11.2's form below 12.1 (#2803),
+        # the Mirror's _CREATE_TEMP_RESPONSE from it (#2960), the status after
+        # each checked. An empty locator is no LOB.
         from seerdb.common.exceptions import InternalError
         from seerdb.common.tns import (
             decode_create_temp_reply,
-            decode_lobops_locator,
+            decode_create_temp_response,
             decode_thin92_create_temp,
         )
         from seerdb.common.tns_consts import FIELD_VERSION_12_1
 
+        Decode: Callable[[bytes], tuple[bytes | None, bytes]]
         if self._thin92:
-            (Locator, Status) = decode_thin92_create_temp(Packet)
-            self._raise_lobops_error(Status)
+            Decode = decode_thin92_create_temp
         elif self.field_version >= FIELD_VERSION_12_1:
-            Locator = decode_lobops_locator(Packet)
+            Decode = decode_create_temp_response
         else:
-            (Locator, Status) = decode_create_temp_reply(Packet)
-            self._raise_lobops_error(Status)
-        if Locator is None:
+            Decode = decode_create_temp_reply
+        (Locator, Status) = Decode(Packet)
+        self._raise_lobops_error(Status)
+        if not Locator:
             raise InternalError(
                 f'unexpected CREATE_TEMP response: {Packet[:8].hex() if Packet else None!r}'
             )
