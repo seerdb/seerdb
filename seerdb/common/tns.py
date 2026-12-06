@@ -2580,14 +2580,16 @@ _CREATE_TEMP_REPLY_PRE12: wire_schema.Schema = (
     ('n8', 'amount'),
 )
 # Its reply: the content as LOB_DATA, then the return parameters -- the
-# locator echoed and the amount read, in the LOB's own units -- then the
-# status (#405, #413, #903).
+# locator echoed and the amount read, in the LOB's own units (#405, #413,
+# #903). The locator goes raw, at the length the READ declared, which the
+# reader is given (`locator_length`), not length-prefixed. A prefix: the
+# status follows. The thin client walks the content itself, to resume across
+# packets (`lob_read_reply_step`), and decodes the rest (`[2:]`, #2960).
 _LOB_READ_REPLY: wire_schema.Schema = (
-    ('raw', 'lob_data'),
+    *_LOB_DATA,
     ('const', bytes([TTI_RPA])),
-    ('raw', 'locator'),
+    ('bytes', 'locator', 'locator_length'),
     ('n8', 'amount'),
-    ('raw', 'status'),
 )
 # A login's OSESSKEY or AUTH request (TTI_SESS 118 / TTI_AUTH 115, #2064): a
 # pointer, the user's length, the mode, a pointer, the pair count, two
@@ -3497,6 +3499,11 @@ _LOBOPS_READ_FROM_OCI = wire_schema.compile_decoder(_LOBOPS_READ, _OCI)
 _LOBOPS_READ_FROM_OCI_WIDE = wire_schema.compile_decoder(_LOBOPS_READ, _OCI_WIDE)
 _LOB_READ_REPLY_THIN = wire_schema.compile_encoder(_LOB_READ_REPLY, _THIN)
 _LOB_READ_REPLY_OCI = wire_schema.compile_encoder(_LOB_READ_REPLY, _OCI)
+# Its content and its return parameters, each read when the reply has it, as
+# the native reader reads them; the thin walk decodes the latter (#2960).
+_LOB_READ_CONTENT_FROM_OCI = wire_schema.compile_decoder(_LOB_READ_REPLY[:2], _OCI)
+_LOB_READ_PARAMS_FROM_OCI = wire_schema.compile_decoder(_LOB_READ_REPLY[2:], _OCI)
+_LOB_READ_PARAMS_FROM_THIN = wire_schema.compile_decoder(_LOB_READ_REPLY[2:], _THIN)
 _CLOSE_CURSORS_THIN = wire_schema.compile_encoder(_CLOSE_CURSORS, _THIN)
 _CLOSE_CURSORS_FROM_THIN = wire_schema.compile_decoder(_CLOSE_CURSORS, _THIN)
 _PIGGYBACK_HEAD_THIN = wire_schema.compile_encoder(_PIGGYBACK_HEAD, _THIN)
@@ -5731,7 +5738,7 @@ def encode_lob_read_response_thin(
     echo = _THIN_LOB_LOCATOR if locator is None else locator
     return _LOB_READ_REPLY_THIN(
         {
-            'lob_data': _lob_data_thin(content),
+            'content': content,
             # The locator rides RAW here, not length-prefixed: the client reads
             # back exactly as many bytes as the locator it sent, then the
             # amount. Which is why it has to be the locator the client ACTUALLY
@@ -5740,9 +5747,8 @@ def encode_lob_read_response_thin(
             # what comes back (#826).
             'locator': echo,
             'amount': amount,
-            'status': _encode_oer(1, 0, 0, b''),
         }
-    )
+    ) + _encode_oer(1, 0, 0, b'')
 
 
 def lob_read_reply_step(
@@ -5812,15 +5818,17 @@ def lob_read_reply_step(
             return (Pos, Chunked, True)
         if Token == TTI_RPA:
             # Return parameters: the locator, echoed at the length the request
-            # declared, then the amount read, <ub1 n><n bytes>. Decoded by
-            # length, not scanned for an OER: the call status that opens the
-            # OER is not always one byte wide (0x4001 under implicit pooling).
-            At = Pos + 1 + LocatorLen
-            if At >= End:
+            # declared, then the amount read (_LOB_READ_REPLY[2:], #2960).
+            # Decoded by length, not scanned for an OER: the call status that
+            # opens the OER is not always one byte wide (0x4001 under implicit
+            # pooling).
+            try:
+                Rest = _lob_read_params(
+                    _LOB_READ_PARAMS_FROM_THIN, bytes(Data[Pos:]), LocatorLen
+                )
+            except (IndexError, Truncated):
                 break
-            if At + 1 + Data[At] > End:
-                break
-            Pos = At + 1 + Data[At]
+            Pos = End - len(Rest)
             continue
         raise InterfaceError(
             f'unexpected message 0x{Token:02x} in a LOB read reply at offset {Pos}'
@@ -16175,12 +16183,11 @@ def encode_lob_read_response_oci(
         )
     return encode(
         {
-            'lob_data': _oci_lob_data(content),
+            'content': content,
             'locator': bytes(locator),
             'amount': amount,
-            'status': _oci_lob_read_status(sequence),
         }
-    )
+    ) + _oci_lob_read_status(sequence)
 
 
 def oci_lob_contents(
@@ -24968,20 +24975,32 @@ def decode_oci11_create_temp(Data: bytes) -> tuple[bytes | None, bytes]:
 
 
 def decode_oci11_lob_read(Data: bytes, LocatorLength: int) -> tuple[bytes, bytes]:
-    """A native LOB read's reply: (the content, the status behind it). A reply
-    cut short raises Truncated, for the reader to read on."""
+    """A native LOB read's reply (`_LOB_READ_REPLY` at OCI's widths, as the
+    Mirror writes it to sqlplus, #2960): (the content, the status behind it),
+    the content and the return parameters each read when the reply has them.
+    A reply cut short raises Truncated, for the reader to read on."""
     Content = b''
     Rest = Data
     try:
         if Rest[:1] == bytes([TTI_LOB]):
-            (Value, Rest) = _OCI.read_value(Rest[1:])
-            Content = bytes(Value)
+            (Reply, Rest) = _LOB_READ_CONTENT_FROM_OCI(Rest)
+            Content = bytes(Reply['content'])
         if Rest[:1] == bytes([TTI_RPA]):
-            _oci_fixed(Rest, 1 + LocatorLength + 8, 'LOB read reply')
-            Rest = Rest[1 + LocatorLength + 8 :]
+            Rest = _lob_read_params(_LOB_READ_PARAMS_FROM_OCI, Rest, LocatorLength)
     except IndexError as Exc:
         raise Truncated(f'11g LOB read: {Exc}') from Exc
     return (Content, Rest)
+
+
+def _lob_read_params(Decode: Callable, Data: bytes, LocatorLength: int) -> bytes:
+    """A LOB read reply's return parameters, ``_LOB_READ_REPLY[2:]`` by
+    ``Decode`` (#2960): the bytes after them. The locator echoed at the
+    ``LocatorLength`` the READ declared, then the amount. A reply cut short
+    raises Truncated."""
+    (Params, Rest) = Decode(Data, {'locator_length': LocatorLength})
+    if len(Params['locator']) != LocatorLength:
+        raise Truncated('LOB read: the reply ends inside its locator')
+    return bytes(Rest)
 
 
 _OCI11_OER_GIVEN = {'oci_12c': False, 'oci_pre12c': True}

@@ -47,7 +47,6 @@ FIELD_VERSIONS = (FIELD_VERSION_11_2, FIELD_VERSION_12_1, FIELD_VERSION_23_4)
 # with no length to read them back by. Encode-only by design.
 ONE_WAY = {
     '_OBJECT_FRAME',
-    '_LOB_READ_REPLY',
     # The describe body it carries per result is pre-encoded, a raw field.
     '_IMPLICIT_RESULTS',
     # 9i's SQL length counts characters, not the bytes its text takes (#2275).
