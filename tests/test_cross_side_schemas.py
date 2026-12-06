@@ -339,7 +339,6 @@ ROWS = (
         read=tns.parse_oall8_auth_sesskey,
         expected=_KEY,
         field_versions=_PRE10,
-        mismatch='parse_oall8_auth_sesskey finds AUTH_SESSKEY and reads fixed offsets',
     ),
     Row(
         name="a CREATE_TEMP's reply below 12.1",

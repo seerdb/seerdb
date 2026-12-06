@@ -7983,6 +7983,40 @@ class TestO9iOall8Messages(unittest.TestCase):
             )
         )
 
+    # The 9.2.0.4 bed's OSESSKEY reply to the native login (2026-12-06), its
+    # status cut short: the RPA, one pair, AUTH_SESSKEY, each length its
+    # buffer's (36 and 48) ahead of the chunk holding it.
+    OSESSKEY_REPLY_9204 = bytes.fromhex(
+        '080100240000000c415554485f534553534b4559300000001035334537414345'
+        '3230393431374346370000000004010000000100000000000000'
+    )
+
+    def test_9i_oall8_session_key_read_by_its_schema(self):
+        # _PRE10_AUTH_REPLY at OCI's widths, as the Mirror writes it to sqlplus
+        # 9.2 (#2960): the capture, and the Mirror's own reply.
+        from seerdb.common.tns import (
+            encode_o3logon_sesskey_oci,
+            parse_oall8_auth_sesskey,
+        )
+
+        Key = bytes.fromhex('53E7ACE209417CF7')
+        self.assertEqual(parse_oall8_auth_sesskey(self.OSESSKEY_REPLY_9204), Key)
+        self.assertEqual(
+            parse_oall8_auth_sesskey(encode_o3logon_sesskey_oci(b'53E7ACE209417CF7')),
+            Key,
+        )
+
+    def test_9i_oall8_session_key_cut_short_is_an_interface_error(self):
+        # A reply cut inside its pair carries no session key. Read before at
+        # fixed offsets past the key's name, it raised IndexError or
+        # binascii.Error, or returned the part of the key it had (29).
+        from seerdb.common.exceptions import InterfaceError
+        from seerdb.common.tns import parse_oall8_auth_sesskey
+
+        for Cut in (1, 3, 20, 24, 29, 30, 40):
+            with self.subTest(Cut=Cut), self.assertRaises(InterfaceError):
+                parse_oall8_auth_sesskey(self.OSESSKEY_REPLY_9204[:Cut])
+
     def test_9i_oall8_national_bind_declares_al16utf16(self):
         # The descriptor's charset (ub2 at 29) and form (31): AL16UTF16 / 2 for a
         # national Var, and its value in UTF-16BE (#798). Through the database
