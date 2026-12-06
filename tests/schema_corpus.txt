@@ -8,7 +8,7 @@
 # came from. Regenerate after a schema or a capture changes. A message
 # the Mirror builds as the test runs carries its time (an OCI describe
 # head's), so that line changes on each regeneration.
-# 3786 messages; left out:
+# 3790 messages; left out:
 #   213 random or cut-short bytes, not messages
 _ACCEPT_FLAGS2	_THIN	6	{}	0000000000	tests/test_server_session.py::test_live_seerdb_login_at_a_higher_field_version[7]
 _ACCEPT_FLAGS2	_THIN	6	{}	0002000000	tests/test_server_session.py::test_live_seerdb_login_at_a_higher_field_version[16]
@@ -1094,6 +1094,10 @@ _CREATE_TEMP_REPLY_PRE12	_THIN	6	{}	080026007365657264622d6d6972726f722d74656d70
 _CREATE_TEMP_REPLY_PRE12	_THIN	6	{}	080026007365657264622d6d6972726f722d74656d702d6c6f622d00000001010000000000000000000101000101	tests/test_sqlite_backend.py::test_temp_lob_write_round_trip
 _CREATE_TEMP_REPLY_PRE12	_THIN	6	{}	08002600736565f224622d6d6972726f722d74656d702d6c6f622d0000000000000000000000000000020369000101	tests/test_mirror_pre12_temp_lob.py::TestTheReplyBelow121::test_create_temp_is_answered_in_10gs_form
 _CREATE_TEMP_REPLY_PRE12	_THIN	6	{}	08002600736565f224622d6d6972726f722d74656d702d6c6f622d0000000200000000000000000000020369000101	tests/test_sqlite_backend.py::test_temp_lob_write_round_trip
+_CREATE_TEMP_RESPONSE	_THIN	6	{}	0800260001820880030002d5260000012c000000010369000a000000010000f0bc50a70000000000000203699d	tests/test_10g_temp_lob.py::TestTheCreateTempsReplyFrom121::test_the_locator_and_the_status_behind_its_charset_and_flags
+_CREATE_TEMP_RESPONSE	_THIN	7	{}	080028000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262702036970	tests/test_cross_side_schemas.py::CrossSideTest::test_one_schema
+_CREATE_TEMP_RESPONSE	_THIN	11	{}	0800260001810800010001126800000128000000020000000a000000010000a62b653900000001000002036900	tests/test_10g_temp_lob.py::TestTheCreateTempsReplyFrom121::test_the_locator_and_the_status_behind_its_charset_and_flags
+_CREATE_TEMP_RESPONSE	_THIN	24	{}	080026000184480003000216a6000000f10000000307d0000a0000000100001aab82f10000000100000207d070	tests/test_10g_temp_lob.py::TestTheCreateTempsReplyFrom121::test_the_client_raises_the_servers_error
 _DATA_FLAGS	_THIN	6	{}	0000	tests/test_connect_addresses.py::test_an_ipv6_host_connects[host]
 _DATA_FLAGS	_THIN	6	{}	0020	tests/test_mirror_pre10g_statements.py::test_ojdbc14s_lobs_are_answered_as_11_2_answers_them
 _DATA_FLAGS	_THIN	6	{}	0040	tests/test_session_shutdown.py::SessionShutdownTest::test_a_dialect_call_raises_and_disconnects

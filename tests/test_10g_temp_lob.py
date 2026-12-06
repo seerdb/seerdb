@@ -6,7 +6,8 @@ JDBC thin 11.2's form, which 10.2 and 11.2 take where they refuse
 python-oracledb's 12.1 one, and its reply, which carries the charset, an SCN
 slot and an amount behind the locator. Checked against JDBC thin 11.2
 (ojdbc6) making a temporary CLOB and BLOB on 10.2.0.5 and 11.2.0.2, captured
-through tools/capture_proxy.py."""
+through tools/capture_proxy.py. And the reply from 12.1 on, read alike
+(#2960)."""
 
 import os
 import sys
@@ -14,8 +15,12 @@ import unittest
 from types import SimpleNamespace
 
 from seerdb.client._conn_logic import temp_lobs_available
+from seerdb.client.connection import OracleConnect
+from seerdb.common.exceptions import DatabaseError, Truncated
 from seerdb.common.tns import (
+    _encode_oer,
     decode_create_temp_reply,
+    decode_create_temp_response,
     decode_lobops_oer,
     encode_dictionary_lobops,
 )
@@ -23,6 +28,9 @@ from seerdb.common.tns_consts import (
     FIELD_VERSION_10_2,
     FIELD_VERSION_11_2,
     FIELD_VERSION_12_1,
+    FIELD_VERSION_18_1_EXT_1,
+    FIELD_VERSION_21_1,
+    FIELD_VERSION_23_4,
 )
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -79,6 +87,65 @@ class TestTheCreateTempsReplyBelow121(unittest.TestCase):
     def test_a_failed_call_is_its_status_alone(self):
         status = b'\x04\x01\x01\x00'
         self.assertEqual(decode_create_temp_reply(status), (None, status))
+
+
+# CREATE_TEMP's replies from 18c (a CLOB), 21c (a BLOB) and 23ai (an NCLOB),
+# captured 2026-12-06 at each session's field version: the locator, the
+# charset and the flags byte, which each release sets its own way (0x9d, 0x00,
+# 0x70), then the status.
+_REPLIES_FROM_121 = (
+    (
+        FIELD_VERSION_18_1_EXT_1,
+        '0800260001820880030002d5260000012c000000010369000a000000010000f0bc50a7'
+        '0000000000000203699d04010102d6c40000000000000000000000000000000000000007'
+        '0000000000000000',
+    ),
+    (
+        FIELD_VERSION_21_1,
+        '0800260001810800010001126800000128000000020000000a000000010000a62b6539'
+        '00000001000002036900040101027b4f0000000000000000000000000000000000000008'
+        '00000000000000000000',
+    ),
+    (
+        FIELD_VERSION_23_4,
+        '080026000184480003000216a6000000f10000000307d0000a0000000100001aab82f1'
+        '0000000100000207d0700401010242990000000000000000000000000000000000000009'
+        '000000000000000000001d',
+    ),
+)
+
+
+class TestTheCreateTempsReplyFrom121(unittest.TestCase):
+    def test_the_locator_and_the_status_behind_its_charset_and_flags(self):
+        # _CREATE_TEMP_RESPONSE, the Mirror's (#2960).
+        for fv, reply_hex in _REPLIES_FROM_121:
+            with self.subTest(fv=fv):
+                reply = bytes.fromhex(reply_hex)
+                (locator, status) = decode_create_temp_response(reply)
+                self.assertEqual(locator, reply[3:41])
+                self.assertEqual(status, reply[45:])
+                self.assertEqual(decode_lobops_oer(status, fv), (0, None))
+
+    def test_a_failed_call_is_its_status_alone(self):
+        status = b'\x04\x01\x01\x00'
+        self.assertEqual(decode_create_temp_response(status), (None, status))
+
+    def test_a_reply_cut_short_is_truncated(self):
+        reply = bytes.fromhex(_REPLIES_FROM_121[0][1])
+        for cut in (2, 20, 41, 44):
+            with self.subTest(cut=cut), self.assertRaises(Truncated):
+                decode_create_temp_response(reply[:cut])
+
+    def test_the_client_raises_the_servers_error(self):
+        # From 12.1 the client read the locator alone, so a failed call was
+        # InternalError, its ORA code lost; it reads the status as below 12.1.
+        Conn = OracleConnect()
+        Conn.field_version = FIELD_VERSION_23_4
+        with self.assertRaises(DatabaseError) as Ctx:
+            Conn._created_temp_lob(_encode_oer(1, 1652, 0, b'ORA-01652: no temp'))
+        self.assertEqual(Ctx.exception.code, 1652)
+        reply = bytes.fromhex(_REPLIES_FROM_121[2][1])
+        self.assertEqual(Conn._created_temp_lob(reply), reply[3:41])
 
 
 def _conn(field_version, dialect=None, below_10_2=False):

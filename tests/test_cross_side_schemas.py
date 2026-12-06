@@ -352,10 +352,9 @@ ROWS = (
         name="a CREATE_TEMP's reply from 12.1",
         schema='_CREATE_TEMP_RESPONSE',
         write=lambda: tns.encode_create_temp_response(_LOCATOR),
-        read=tns.decode_lobops_locator,
+        read=lambda reply: tns.decode_create_temp_response(reply)[0],
         expected=_LOCATOR,
         field_versions=_FROM12,
-        mismatch='decode_lobops_locator reads the locator by hand, the rest unread',
     ),
 )
 

@@ -3679,6 +3679,9 @@ _OS_PID_MTS_FROM_THIN = wire_schema.compile_decoder(_OS_PID_MTS, _THIN)
 _SYNC_OCI = wire_schema.compile_encoder(_SYNC, _OCI)
 _ROWCOUNTS_BLOCK_THIN = wire_schema.compile_encoder(_ROWCOUNTS_BLOCK, _THIN)
 _CREATE_TEMP_RESPONSE_THIN = wire_schema.compile_encoder(_CREATE_TEMP_RESPONSE, _THIN)
+_CREATE_TEMP_RESPONSE_FROM_THIN = wire_schema.compile_decoder(
+    _CREATE_TEMP_RESPONSE, _THIN
+)
 _IMPLICIT_RESULTS_THIN = wire_schema.compile_encoder(_IMPLICIT_RESULTS, _THIN)
 _IMPLICIT_RESULTS_OCI = wire_schema.compile_encoder(_IMPLICIT_RESULTS, _OCI)
 _SESSION_STATE_RESPONSE_THIN = wire_schema.compile_encoder(
@@ -8435,10 +8438,24 @@ def decode_create_temp_reply(Packet: bytes) -> tuple[bytes | None, bytes]:
     """A CREATE_TEMP's reply below 12.1 (#2803, _CREATE_TEMP_REPLY_PRE12): (the
     new locator, bare, the status behind it). A failed call's reply is its
     status alone: (None, the status). A reply cut short raises Truncated."""
+    return _decode_create_temp(_CREATE_TEMP_REPLY_PRE12_FROM_THIN, Packet)
+
+
+def decode_create_temp_response(Packet: bytes) -> tuple[bytes | None, bytes]:
+    """A CREATE_TEMP's reply from 12.1 (#2960, _CREATE_TEMP_RESPONSE,
+    :func:`encode_create_temp_response`'s inverse): (the new locator, the
+    status behind its charset and flags), read as
+    :func:`decode_create_temp_reply` reads the reply below 12.1."""
+    return _decode_create_temp(_CREATE_TEMP_RESPONSE_FROM_THIN, Packet)
+
+
+def _decode_create_temp(Decode: Callable, Packet: bytes) -> tuple[bytes | None, bytes]:
+    # A CREATE_TEMP's reply by `Decode`: (the locator, the status behind it),
+    # or (None, the status) for a failed call's, its status alone.
     if Packet[:1] != bytes([TTI_RPA]):
         return (None, Packet)
     try:
-        (Reply, Rest) = _CREATE_TEMP_REPLY_PRE12_FROM_THIN(Packet)
+        (Reply, Rest) = Decode(Packet)
     except IndexError as Exc:
         raise Truncated(f'CREATE_TEMP: {Exc}') from Exc
     if len(Reply['locator']) != Reply['locator_length']:
