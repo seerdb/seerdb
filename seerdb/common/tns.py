@@ -22721,6 +22721,12 @@ def parse_8i_auth_value(Packet: bytes, Key: bytes, O8i: bool = True) -> bytes | 
     Read before by searching for the key's name, a key sent with its NUL
     terminator, as the AUTH_NLS_ ones are, read as empty."""
     Decode = _PRE10_AUTH_REPLY_FROM_O8I if O8i else _PRE10_AUTH_REPLY_FROM_THIN
+    return _pre10_auth_value(Decode, Packet, Key)
+
+
+def _pre10_auth_value(Decode: Callable, Packet: bytes, Key: bytes) -> bytes | None:
+    # One value of a pre-10g login reply `Decode` reads (_PRE10_AUTH_REPLY at
+    # one codec's widths), as parse_8i_auth_value describes it.
     try:
         Reply = Decode(Packet)[0]
     except (IndexError, ValueError, DataError):
@@ -22813,19 +22819,17 @@ def encode_oall8_oauth_phase2(
 def parse_oall8_auth_sesskey(Packet: bytes) -> bytes:
     """Extract the session key from a native 9.2 OSESSKEY response.
 
-    The AUTH_SESSKEY value is a length-prefixed ASCII-hex string in the native
-    DALC coding (``ub4le len``, ``ub1 len``, then the hex) -- the reverse field
-    order of the 8i server's reply (see ``parse_8i_auth_sesskey``)."""
+    The reply is `_PRE10_AUTH_REPLY` at OCI's widths, as the Mirror writes it
+    to sqlplus 9.2 (:func:`encode_o3logon_sesskey_oci`, #2960); its
+    AUTH_SESSKEY value is the key's ASCII hex."""
     from binascii import unhexlify
 
     from seerdb.common.exceptions import InterfaceError
 
-    Idx = Packet.find(b'AUTH_SESSKEY')
-    if Idx < 0:
+    Value = _pre10_auth_value(_AUTH_REPLY_FROM_OCI, Packet, b'AUTH_SESSKEY')
+    if Value is None:
         raise InterfaceError('9i OSESSKEY response carried no AUTH_SESSKEY')
-    After = Packet[Idx + len(b'AUTH_SESSKEY') :]
-    ValLen = After[4]  # ub1 chunk length; the ub4le repeat precedes it in [0:4]
-    return unhexlify(After[5 : 5 + ValLen])
+    return unhexlify(Value)
 
 
 # --- The 11g native login, for a pooled 11g session (#2466) ------------------
