@@ -193,6 +193,31 @@ def _thin_lob_read(reply: bytes) -> bytes:
     return bytes(out)
 
 
+_SCN = 0x01B6FF73
+
+
+def _session_state(name: str, **kwargs: Any) -> bytes:
+    # The reply to ALTER SESSION SET CURRENT_SCHEMA (or EDITION), its status
+    # after it.
+    return (
+        tns.encode_session_state_response(name, scn=_SCN, seq=5, **kwargs)
+        + tns.encode_status()
+    )
+
+
+def _token_loop(reply: bytes, rowcounts: bool = False) -> tuple[list, dict, Any]:
+    # An execute's reply through decode_packet: the return parameters' al8o4l
+    # words, the session keywords a SYNC piggyback reported, and the row
+    # counts an array DML's reply carries.
+    words: list[int] = []
+    keywords: dict[int, str | bytes | None] = {}
+    tns._DECODE_RPA_PARAMS.set(words)
+    tns._DECODE_SESSION_KEYWORDS.set(keywords)
+    tns._DECODE_DML_ROWCOUNTS.set(rowcounts)
+    result = tns.decode_packet(reply, (None, [], [], None))
+    return (words, keywords, result[8])
+
+
 ROWS = (
     Row(
         name='a marker',
@@ -351,6 +376,39 @@ ROWS = (
         read=lambda reply: tns.decode_create_temp_response(reply)[0],
         expected=_LOCATOR,
         field_versions=_FROM12,
+    ),
+    # Read through decode_packet's token loop, as an execute's reply is.
+    Row(
+        name="a CURRENT_SCHEMA change's return parameters",
+        schema='_RPA_BLOCK',
+        write=lambda: _session_state('HR'),
+        read=lambda reply: _token_loop(reply)[:2],
+        expected=([_SCN, 0, 5, 2, 0, 0], {168: 'HR', 169: None}),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="a CURRENT_SCHEMA change's SYNC piggyback",
+        schema='_SYNC',
+        write=lambda: _session_state('HR'),
+        read=lambda reply: _token_loop(reply)[:2],
+        expected=([_SCN, 0, 5, 2, 0, 0], {168: 'HR', 169: None}),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="an EDITION change's SYNC piggyback",
+        schema='_SYNC',
+        write=lambda: _session_state('ED1', key=tns._STATE_KEY_EDITION),
+        read=lambda reply: _token_loop(reply)[:2],
+        expected=([_SCN, 0, 5, 2, 0, 0], {172: 'ED1'}),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="an array DML's row counts",
+        schema='_ROWCOUNTS_BLOCK',
+        write=lambda: tns.encode_rowcounts_block([3, 0, 7]) + tns.encode_status(),
+        read=lambda reply: _token_loop(reply, rowcounts=True)[2],
+        expected=[3, 0, 7],
+        field_versions=(*_PRE12, *_FROM12),
     ),
 )
 

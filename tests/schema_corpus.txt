@@ -8,7 +8,7 @@
 # came from. Regenerate after a schema or a capture changes. A message
 # the Mirror builds as the test runs carries its time (an OCI describe
 # head's), so that line changes on each regeneration.
-# 3790 messages; left out:
+# 3801 messages; left out:
 #   213 random or cut-short bytes, not messages
 _ACCEPT_FLAGS2	_THIN	6	{}	0000000000	tests/test_server_session.py::test_live_seerdb_login_at_a_higher_field_version[7]
 _ACCEPT_FLAGS2	_THIN	6	{}	0002000000	tests/test_server_session.py::test_live_seerdb_login_at_a_higher_field_version[16]
@@ -3729,11 +3729,22 @@ _RESPONSE_TOKEN	_THIN	6	{}	2103011170	tests/test_packet_codec.py::test_the_mirro
 _ROWID_CELL	_THIN	6	{}	0a01740101000203a100	tests/test_server_query.py::test_encode_rowid_value_roundtrips_via_client_reader
 _ROWID_CELL	_THIN	6	{}	0a02ae8901040002218f00	tests/test_server_query.py::test_encode_rowid_value_roundtrips_via_client_reader
 _ROWID_CELL	_THIN	6	{}	0e02ae8901040002218f00	tests/test_tns_types.py::TestRowid::test_read_rowid_column
-_RPA_TAIL	_THIN	4	{"has_registration":false}	0000	tests/test_thin92.py::test_a_dml_reply_reads_its_status_and_rowid
-_RPA_TAIL	_THIN	4	{"has_registration":true}	00000401010103000000010100030000000000000000000000000800010100000000	tests/test_tns_encode.py::Scroll92::test_the_last_row_number_is_read_from_the_return_parameters
-_RPA_TAIL	_THIN	6	{"has_registration":true}	0001010001181800000001000000880000000200000003000000700000002101aa00	tests/test_server_query.py::test_a_vector_reaches_an_11_2_client_as_23ai_sends_it
-_RPA_TAIL	_THIN	6	{"has_registration":true}	00010201060653595354454d0001a8000104040000000501a900	tests/test_capture_replay.py::TestAlterSessionCurrentSchemaReplay::test_the_key_value_pairs_are_consumed_and_the_call_succeeds
-_RPA_TAIL	_THIN	11	{"has_registration":true}	000000	tests/test_capture_replay.py::TestUrowidCaptureDecode::test_decodes_the_urowid_rows
+_RPA_BLOCK	_THIN	4	{"has_registration":true}	0801050000010100010a00000401010103000000010100030000000000000000000000000800010100000000	tests/test_tns_encode.py::Scroll92::test_the_last_row_number_is_read_from_the_return_parameters
+_RPA_BLOCK	_THIN	4	{"has_registration":false}	0801050402c7520d0001030101000000	tests/test_thin92.py::test_a_dml_reply_reads_its_status_and_rowid
+_RPA_BLOCK	_THIN	4	{"has_registration":true}	08010603028e6a000103000000000000	tests/test_tns_decode.py::TestTnsCommandDecoders::test_decode_select_response_10g
+_RPA_BLOCK	_THIN	4	{"has_registration":true}	0801060302ac6900010101020000000000	tests/test_tns_decode.py::TestTnsCommandDecoders::test_decode_refcursor_out_10g
+_RPA_BLOCK	_THIN	6	{"has_registration":true}	08010603c140830001020102000000010201060653595354454d0001a8000104040000000501a900	tests/test_capture_replay.py::TestAlterSessionCurrentSchemaReplay::test_the_key_value_pairs_are_consumed_and_the_call_succeeds
+_RPA_BLOCK	_THIN	6	{"has_registration":true}	08010604016bbb0c00010501010000000000	tests/test_server_query.py::test_a_boolean_reaches_an_older_client_as_23ai_sends_it
+_RPA_BLOCK	_THIN	6	{"has_registration":true}	08010604016bbba900010501010000000000	tests/test_server_query.py::test_a_json_column_reaches_an_older_client_as_23ai_sends_it
+_RPA_BLOCK	_THIN	6	{"has_registration":true}	08010604016bbc980001020000000001010001181800000001000000880000000200000003000000700000002101aa00	tests/test_server_query.py::test_a_vector_reaches_an_11_2_client_as_23ai_sends_it
+_RPA_BLOCK	_THIN	7	{"has_registration":true}	08010604018fe5f7000101000000000000	tests/test_capture_replay.py::TestTwelveOneQueryReplay::test_describe_and_row_decode_at_field_version_7
+_RPA_BLOCK	_THIN	11	{"has_registration":true}	08010604024f3c13000102000000000000	tests/test_capture_replay.py::TestUrowidCaptureDecode::test_decodes_the_urowid_rows
+_RPA_BLOCK	_THIN	16	{"has_registration":true}	08010603284b3a000102000000000000	tests/test_tns_decode.py::TestTnsCommandDecoders::test_decode_select_response_21c
+_RPA_BLOCK	_THIN	16	{"has_registration":true}	080106033b1a6500010401020000000000	tests/test_implicit.py::TestImplicitDecode::test_decode_token_27
+_RPA_BLOCK	_THIN	18	{"has_registration":true}	08010604016ceac0000101000000000000	tests/test_tns_decode.py::TestDcbColumnTailBy23aiFieldVersion::test_each_reply_decodes_at_its_field_version
+_RPA_BLOCK	_THIN	20	{"has_registration":true}	08010604016ceaa9000101000000000000	tests/test_tns_decode.py::TestDcbColumnTailBy23aiFieldVersion::test_each_reply_decodes_at_its_field_version
+_RPA_BLOCK	_THIN	24	{"has_registration":true}	0801060000010700010a04c9710f0c000000	tests/test_tns_decode.py::TestTnsCommandDecoders::test_decode_rxh_bit_vector_reuse
+_RPA_BLOCK	_THIN	24	{"has_registration":true}	08010604016ceab2000101000000000000	tests/test_tns_decode.py::TestDcbColumnTailBy23aiFieldVersion::test_each_reply_decodes_at_its_field_version
 _SESS_RET	_THIN	6	{}	1704000000000000	tests/test_drcp.py::TestPiggyback::test_skips_sess_ret
 _SESS_RET	_THIN	6	{}	1704000000010102090602b799	tests/test_tns_encode.py::TestTheServerPiggybacksReadPast::test_a_pooled_session_with_its_state
 _SESS_RET	_THIN	6	{}	170400000102000101014b010101560000010202563200010102090602b799	tests/test_tns_encode.py::TestTheServerPiggybacksReadPast::test_a_pooled_session_with_its_state
