@@ -6,9 +6,10 @@
 #2064 put every message onto a wire schema, but each side moved its own half:
 the Mirror's encoder and the client's decoder of one reply could each have a
 schema of its own, or one of them none. Each row here names a message both ends
-handle, the Mirror's writer, the client's reader, the field versions the pair
-meets at, and the schema both should compile from. For each field version the
-test checks two things:
+handle, its writer and its reader -- the Mirror's and the client's for a reply,
+the client's and the Mirror's for a request (#2970) -- the field versions the
+pair meets at, and the schema both should compile from. For each field version
+the test checks two things:
 
 - **the values survive:** what the writer was given is what the reader returns.
   A failure is a bug in one end or the other.
@@ -19,6 +20,10 @@ test checks two things:
 A row that doesn't share its schema yet says why in ``mismatch``. Its schema
 check then has to fail, so the row whose reader moves onto the schema has its
 mark removed in the same change.
+
+And every schema compiled both ways is shared by some row, or listed: in
+``ONE_SIDED`` when only one side reaches it, in ``NOT_ROWED_YET`` while its
+row is still to come.
 """
 
 from __future__ import annotations
@@ -29,23 +34,45 @@ import contextvars
 import inspect
 import unittest
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from seerdb.client.connection import Xid
 from seerdb.common import tns, wire_schema
+from seerdb.common.datatypes import TempLob
 from seerdb.common.tns_consts import (
+    AL32UTF8_CHARSET,
     FIELD_VERSION_9_2,
     FIELD_VERSION_10_2,
     FIELD_VERSION_11_2,
     FIELD_VERSION_12_1,
+    FIELD_VERSION_12_2,
     FIELD_VERSION_23_1,
     FIELD_VERSION_23_4,
+    TNS_DATA,
+    TNS_FUNC_ALTER_SESSION,
+    TNS_FUNC_APP_CONTEXT,
+    TNS_FUNC_PIPELINE_BEGIN,
+    TNS_FUNC_SESSION_STATE,
+    TNS_FUNC_SET_END_TO_END_ATTR,
+    TNS_LOB_OP_READ,
     TNS_MARKER_TYPE_RESET,
+    TNS_SESSION_STATE_EXPLICIT_BOUNDARY,
+    TNS_SESSION_STATE_REQUEST_BEGIN,
+    TNS_TPC_TXN_START,
+    TNS_TYPE_CLOB,
     TNS_TYPE_NUMBER,
+    TNS_TYPE_REFCURSOR,
     TNS_TYPE_VARCHAR,
     TNS_VERSION_MIN_LARGE_SDU,
+    TTI_AUTH,
+    TTI_FETCH,
+    TTI_FUN,
+    TTI_OCCA,
 )
+from seerdb.server.auth import make_challenge
 
 
 def _schema_names() -> set[str]:
@@ -107,6 +134,23 @@ def _recording() -> Iterator[set[tuple[str, str]]]:
         return recorded
 
     wrapped = {name: wrap(name, getattr(tns, name)) for name in _COMPILED}
+    # A compiled codec a named tuple holds, as an OCI execute's preamble forms
+    # hold their header's decoder (_OciAll8Form): the tuple was built at
+    # import, so it is rebuilt around the wrapped codec.
+    by_function = {id(getattr(tns, name)): wrapped[name] for name in _COMPILED}
+    for name, value in list(vars(tns).items()):
+        if (
+            isinstance(value, tuple)
+            and hasattr(value, '_fields')
+            and hasattr(value, '_replace')
+        ):
+            swaps = {
+                field: by_function[id(held)]
+                for (field, held) in zip(value._fields, value)
+                if id(held) in by_function
+            }
+            if swaps:
+                wrapped[name] = value._replace(**swaps)
     with mock.patch.dict(tns.__dict__, wrapped):
         yield used
 
@@ -158,6 +202,8 @@ class Row:
 
 _KEY = bytes.fromhex('0123456789abcdef')
 _LOCATOR = bytes(range(40))
+# A 9i LOB locator as a row gives it: its ub2 length, then 84 bytes.
+_O7_LOCATOR = bytes([0, 84]) + bytes(range(84))
 _BANNER = b'Oracle9i Enterprise Edition Release 9.2.0.4.0 - Production'
 _RELEASE_9204 = 0x09204000
 _PRE10 = (FIELD_VERSION_9_2,)
@@ -247,6 +293,112 @@ def _call_status(reply: bytes) -> tuple[Any, list[int]]:
     status: list[int] = []
     tns._DECODE_CALL_STATUS.set(status)
     return (tns.decode_packet(reply, (None, [], [], None)), status)
+
+
+_ENV = {
+    'host': 'h',
+    'port': 1,
+    'user': 'u',
+    'password': 'p',
+    'sid': 'XE',
+    'app_name': 'a',
+}
+
+
+def _dty_head(dty: bytes) -> dict[str, Any]:
+    head = tns.decode_dty_request_head(dty)
+    assert head is not None
+    return head[0]
+
+
+def _fv() -> int:
+    # The session's field version, which a piggyback's writer takes as an
+    # argument.
+    return tns._ENCODE_FIELD_VERSION.get()
+
+
+# The call a piggyback rides in front of: what the Mirror's reader must leave.
+_NEXT = bytes([TTI_FUN, TTI_FETCH])
+_E2E = {
+    'client_identifier': 'id',
+    'module': 'mod',
+    'action': 'act',
+    'client_info': 'info',
+    'dbop': 'op',
+}
+
+
+def _piggyback(body: bytes) -> tuple[int, Any, bytes]:
+    carried = tns._decode_client_piggyback(body)
+    assert carried is not None
+    return carried
+
+
+_SQL = 'select 1 from dual'
+
+
+def _exec_dict(sql: str) -> dict[str, Any]:
+    # An execute's dictionary, as the client's cursor builds it.
+    return {
+        'field_version': _fv(),
+        'seq': 3,
+        'query': {
+            'type': 'select',
+            'auto': 0,
+            'fetch': 100,
+            'server_version': 0,
+            'cursor': 0,
+            'query': sql,
+            'bind': [],
+            'batch': [],
+            'def': [],
+            'batcherrors': False,
+            'arraydmlrowcounts': False,
+            'return_binds': None,
+            'scrollable': False,
+            'scroll': None,
+            'parse_only': False,
+        },
+    }
+
+
+def _auth_dict() -> dict[str, Any]:
+    challenge = make_challenge(b'pyo123')
+    return {
+        'seq': 1,
+        'field_version': _fv(),
+        'req': 'AL32UTF8',
+        'auth': {
+            'sess': challenge.auth_sesskey,
+            'salt': challenge.salt,
+            'derived_salt': None,
+        },
+        'env': {'user': 'PYO', 'password': 'pyo123'},
+    }
+
+
+def _create_temp_dict() -> dict[str, Any]:
+    return {'seq': 3, 'field_version': _fv(), 'create_temp': True, 'is_blob': True}
+
+
+def _oac_fields(walked: tuple) -> tuple:
+    # A bind descriptor's type, size, charset, charset form, and what follows.
+    return (walked[0], walked[3], walked[8], walked[9], walked[-1])
+
+
+def _temp_lob_bind(read: tuple[Any, bytes]) -> tuple[bytes, bool, bytes]:
+    (bound, rest) = read
+    return (bound.locator, bound.is_blob, rest)
+
+
+# A native bind's image: any bytes, as the bind carries them.
+_IMAGE = bytes(range(70))
+
+
+def _oci_read(body: bytes) -> dict[str, Any]:
+    fields = tns._oci_lobops_read(body)
+    assert fields is not None
+    return fields
 
 
 ROWS = (
@@ -477,10 +629,507 @@ ROWS = (
         expected=((True, (None, [], [], None)), [1, 0]),
         field_versions=(*_PRE12, *_FROM12),
     ),
+    # Requests: the client writes, the Mirror reads (#2970).
+    Row(
+        name="a packet's header, large",
+        schema='_PACKET_HEADER_LARGE',
+        write=lambda: tns._packet_header(70000, TNS_DATA, True),
+        read=lambda header: tns.decode_packet_header(header, True),
+        expected={'size': 70000, 'type': TNS_DATA, 'flags': 0, 'header_checksum': 0},
+        field_versions=(FIELD_VERSION_12_1,),
+    ),
+    Row(
+        name="a packet's header, legacy",
+        schema='_PACKET_HEADER_LEGACY',
+        write=lambda: tns._packet_header(8000, TNS_DATA, False),
+        read=lambda header: tns.decode_packet_header(header, False),
+        expected={
+            'size': 8000,
+            'checksum': 0,
+            'type': TNS_DATA,
+            'flags': 0,
+            'header_checksum': 0,
+        },
+        field_versions=(FIELD_VERSION_9_2, FIELD_VERSION_11_2),
+    ),
+    Row(
+        name="a DATA packet's flags",
+        schema='_DATA_FLAGS',
+        write=lambda: bytes(8) + tns.encode_data_flags(0x0840),
+        read=tns.decode_data_flags,
+        expected=0x0840,
+        field_versions=(FIELD_VERSION_11_2,),
+    ),
+    Row(
+        name='a CONNECT',
+        schema='_CONNECT_HEAD',
+        write=lambda: tns.encode_dictionary_login(
+            {'type': 0, 'env': _ENV, 'sdu': 8192}
+        ),
+        read=lambda body: {
+            key: tns.decode_connect_head(body)[key]
+            for key in ('version', 'lowest_version', 'sdu16', 'tdu16')
+        },
+        expected={'version': 319, 'lowest_version': 300, 'sdu16': 8192, 'tdu16': 8192},
+        field_versions=(FIELD_VERSION_11_2,),
+    ),
+    Row(
+        name="a DTY request's head",
+        schema='_DTY_REQUEST_HEAD',
+        write=lambda: tns.encode_dictionary_dty(
+            {'type': 0, 'field_version': FIELD_VERSION_12_1, 'req': 'AL32UTF8'}
+        ),
+        read=lambda dty: _dty_head(dty)['compile_caps'],
+        expected=tns.capability_arrays(FIELD_VERSION_12_1)[0],
+        field_versions=(FIELD_VERSION_12_1,),
+    ),
+    Row(
+        name="a DTY request's runtime capabilities",
+        schema='_DTY_REQUEST_RUNTIME',
+        write=lambda: tns.encode_dictionary_dty(
+            {'type': 0, 'field_version': FIELD_VERSION_12_1, 'req': 'AL32UTF8'}
+        ),
+        read=lambda dty: _dty_head(dty)['runtime_caps'],
+        expected=tns.capability_arrays(FIELD_VERSION_12_1)[1],
+        field_versions=(FIELD_VERSION_12_1,),
+    ),
+    Row(
+        name="a piggyback's head",
+        schema='_PIGGYBACK_HEAD',
+        write=lambda: tns.encode_alter_session_piggyback(3, _fv(), 'HIGH') + _NEXT,
+        read=lambda body: _piggyback(body)[::2],
+        expected=(TNS_FUNC_ALTER_SESSION, _NEXT),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name='a close of cursors, piggybacked',
+        schema='_CLOSE_CURSORS',
+        write=lambda: tns.encode_close_cursors_piggyback(3, _fv(), [5, 6]) + _NEXT,
+        read=_piggyback,
+        expected=(TTI_OCCA, [5, 6], _NEXT),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="native 11g's close of cursors",
+        schema='_CLOSE_CURSORS',
+        write=lambda: tns.encode_oci11_close_cursors(3, [5, 6]) + _NEXT,
+        read=tns.strip_oci_piggyback,
+        expected=_NEXT,
+        field_versions=(FIELD_VERSION_11_2,),
+    ),
+    Row(
+        name="8i's close of cursors",
+        schema='_CLOSE_CURSORS',
+        write=lambda: tns.encode_8i_close_cursors(3, [5, 6]) + _NEXT,
+        read=tns.strip_oci_piggyback,
+        expected=_NEXT,
+        field_versions=_PRE10,
+        o8i=True,
+    ),
+    Row(
+        name='an ALTER SESSION piggyback',
+        schema='_PIG_ALTER_SESSION',
+        write=lambda: tns.encode_alter_session_piggyback(3, _fv(), 'HIGH') + _NEXT,
+        read=_piggyback,
+        expected=(TNS_FUNC_ALTER_SESSION, [('TXN_PRIORITY', 'HIGH')], _NEXT),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name='an application-context piggyback',
+        schema='_PIG_APP_CONTEXT',
+        write=lambda: (
+            tns.encode_app_context_piggyback(
+                3, _fv(), b'NS', [(b'K', b'V'), (b'K2', b'')]
+            )
+            + _NEXT
+        ),
+        read=_piggyback,
+        expected=(TNS_FUNC_APP_CONTEXT, ('NS', {'K': 'V', 'K2': ''}), _NEXT),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name='an end-to-end piggyback from 12.1',
+        schema='_PIG_END_TO_END',
+        write=lambda: tns.encode_end_to_end_piggyback(3, _fv(), _E2E) + _NEXT,
+        read=_piggyback,
+        expected=(TNS_FUNC_SET_END_TO_END_ATTR, _E2E, _NEXT),
+        field_versions=_FROM12,
+    ),
+    Row(
+        name='an end-to-end piggyback below 12.1',
+        schema='_PIG_END_TO_END_10',
+        write=lambda: tns.encode_end_to_end_piggyback(3, _fv(), _E2E) + _NEXT,
+        read=_piggyback,
+        expected=(
+            TNS_FUNC_SET_END_TO_END_ATTR,
+            {key: value for key, value in _E2E.items() if key != 'dbop'},
+            _NEXT,
+        ),
+        field_versions=_PRE12,
+    ),
+    Row(
+        name='a session-state piggyback',
+        schema='_PIG_SESSION_STATE',
+        write=lambda: (
+            tns.encode_session_state_piggyback(
+                3, _fv(), TNS_SESSION_STATE_REQUEST_BEGIN
+            )
+            + _NEXT
+        ),
+        read=_piggyback,
+        expected=(
+            TNS_FUNC_SESSION_STATE,
+            TNS_SESSION_STATE_REQUEST_BEGIN | TNS_SESSION_STATE_EXPLICIT_BOUNDARY,
+            _NEXT,
+        ),
+        field_versions=_FROM12,
+    ),
+    Row(
+        name="a pipeline's begin",
+        schema='_PIG_PIPELINE_BEGIN',
+        write=lambda: tns.encode_pipeline_begin(3, _fv(), 9, 2) + _NEXT,
+        read=_piggyback,
+        expected=(TNS_FUNC_PIPELINE_BEGIN, 2, _NEXT),
+        field_versions=(FIELD_VERSION_23_4,),
+    ),
+    Row(
+        name='an execute',
+        schema='_ALL8',
+        write=lambda: tns.encode_dictionary_exec(_exec_dict(_SQL)),
+        read=lambda payload: tns.parse_exec(payload).sql,
+        expected=_SQL,
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="native 10g's and 11g's execute",
+        schema='_ALL8_HEAD',
+        write=lambda: tns.encode_oci11_execute(3, _SQL.encode(), 3, FieldVersion=_fv()),
+        read=lambda payload: tns.parse_exec_oci(payload).sql,
+        expected=_SQL,
+        field_versions=_PRE12,
+    ),
+    Row(
+        name='a fetch',
+        schema='_FETCH',
+        write=lambda: tns.encode_dictionary_fetch(
+            {'seq': 3, 'cursor': 2, 'fetch': 15, 'field_version': _fv()}
+        ),
+        read=lambda payload: astuple(tns.parse_fetch(payload)),
+        expected=(2, 15),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="native 10g's and 11g's fetch",
+        schema='_FETCH',
+        write=lambda: tns.encode_oci11_fetch(3, 2, 15),
+        read=lambda payload: (
+            tns.fetch_cursor_oci(payload),
+            tns.parse_fetch_oci(payload),
+        ),
+        expected=(2, 15),
+        field_versions=_PRE12,
+    ),
+    Row(
+        name="an AUTH's head",
+        schema='_AUTH_HEAD',
+        write=lambda: tns.encode_dictionary_auth(_auth_dict())[0],
+        read=lambda payload: {
+            key: tns.decode_auth_head(payload, _fv())[0][key]
+            for key in ('subtype', 'seq', 'user')
+        },
+        expected={'subtype': TTI_AUTH, 'seq': 1, 'user': b'PYO'},
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name='a CREATE_TEMP below 12.1',
+        schema='_LOBOPS_CREATE_TEMP',
+        write=lambda: tns.encode_dictionary_lobops(_create_temp_dict()),
+        read=lambda body: astuple(tns.parse_lobops_request(body)),
+        expected=('create_temp', True, b'', b'', 1, 0),
+        field_versions=_PRE12,
+    ),
+    Row(
+        name='a CREATE_TEMP from 12.1',
+        schema='_LOBOPS_REQUEST',
+        write=lambda: tns.encode_dictionary_lobops(_create_temp_dict()),
+        read=lambda body: astuple(tns.parse_lobops_request(body)),
+        expected=('create_temp', True, b'', b'', 1, 0),
+        field_versions=_FROM12,
+    ),
+    Row(
+        name='a LOB READ',
+        schema='_LOBOPS_REQUEST',
+        write=lambda: tns.encode_dictionary_lobops(
+            {
+                'seq': 3,
+                'field_version': _fv(),
+                'locator': _LOCATOR,
+                'operation': TNS_LOB_OP_READ,
+                'source_offset': 5,
+                'amount': 10,
+            }
+        ),
+        read=lambda body: astuple(tns.parse_lobops_request(body)),
+        expected=('read', False, _LOCATOR, b'', 5, 10),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="native 10g's and 11g's LOB READ",
+        schema='_LOBOPS_READ',
+        write=lambda: tns.encode_oci11_lobop(
+            3, _LOCATOR, TNS_LOB_OP_READ, 5, 10, FieldVersion=_fv()
+        ),
+        read=lambda body: {
+            key: _oci_read(body)[key] for key in ('locator', 'source_offset', 'amount')
+        },
+        expected={'locator': _LOCATOR, 'source_offset': 5, 'amount': 10},
+        field_versions=_PRE12,
+    ),
+    Row(
+        name="a two-phase commit's switch",
+        schema='_TPC_SWITCH',
+        write=lambda: tns.encode_tpc_switch(
+            3, _fv(), TNS_TPC_TXN_START, Xid(100, b'gtrid', b'bqual'), 1, 60, None
+        ),
+        read=lambda body: tns.parse_tpc_switch(body, _fv()),
+        expected=(TNS_TPC_TXN_START, 1, 60, b'gtrid'),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="a bind's descriptor",
+        schema='_OAC',
+        write=lambda: tns._thin_bind_oac(
+            TNS_TYPE_VARCHAR,
+            3,
+            4000,
+            Charset=AL32UTF8_CHARSET,
+            Csfrm=1,
+            MaxChars=100,
+            Oaccolid=_fv() >= FIELD_VERSION_12_2,
+        ),
+        read=lambda oac: _oac_fields(
+            tns._decode_oac_walk(oac, oaccolid=_fv() >= FIELD_VERSION_12_2)
+        ),
+        expected=(TNS_TYPE_VARCHAR, 4000, AL32UTF8_CHARSET, 1, b''),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="native 10g's and 11g's bind descriptor",
+        schema='_OAC',
+        write=lambda: tns._native_bind_oac(
+            TNS_TYPE_VARCHAR, 3, 4000, AL32UTF8_CHARSET, 1
+        ),
+        read=lambda oac: tns._oci_bind_descriptors(oac, 1)[0],
+        expected=[(TNS_TYPE_VARCHAR, 4000, b'', 1)],
+        field_versions=_PRE12,
+    ),
+    Row(
+        name='a CLOB bound by its locator',
+        schema='_LOB_BIND',
+        write=lambda: tns.encode_token_rxd(TempLob(_LOCATOR, False)) + _NEXT,
+        read=lambda value: _temp_lob_bind(
+            tns._read_bind_value(TNS_TYPE_CLOB, 1, value)
+        ),
+        expected=(_LOCATOR, False, _NEXT),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="a VECTOR's bind",
+        schema='_NATIVE_BIND',
+        write=lambda: tns._native_lob_bind_value(_IMAGE) + _NEXT,
+        read=tns._read_native_bind,
+        expected=(_IMAGE, _NEXT),
+        field_versions=(FIELD_VERSION_23_4,),
+    ),
+    Row(
+        name="a REF CURSOR's IN bind",
+        schema='_REFCURSOR_BIND',
+        write=lambda: tns._refcursor_bind_value(SimpleNamespace(id=3)) + _NEXT,
+        read=lambda value: tns._read_bind_value(TNS_TYPE_REFCURSOR, 0, value),
+        expected=(3, _NEXT),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    # 9i's calls, as the Mirror reads ojdbc14's.
+    Row(
+        name="9i's describe",
+        schema='_O7_DESCRIBE_CALL',
+        write=lambda: tns.encode_o7_describe(3, 7),
+        read=tns.decode_o7_cursor_call,
+        expected=7,
+        field_versions=_PRE10,
+    ),
+    Row(
+        name="9i's close",
+        schema='_O7_CURSOR_CALL',
+        write=lambda: tns.encode_o7_close(3, 7),
+        read=tns.decode_o7_cursor_call,
+        expected=7,
+        field_versions=_PRE10,
+    ),
+    Row(
+        name="9i's free of a cursor",
+        schema='_O7_CURSOR_CALL',
+        write=lambda: tns.encode_o7_free(3, 7),
+        read=tns.decode_o7_cursor_call,
+        expected=7,
+        field_versions=_PRE10,
+    ),
+    Row(
+        name="9i's LOB READ",
+        schema='_O7_LOBOPS',
+        write=lambda: tns._encode_o7_lobop(3, _O7_LOCATOR, TNS_LOB_OP_READ, 5, 10),
+        read=lambda body: {
+            key: tns.decode_o7_lobops(body)[key]
+            for key in ('operation', 'locator', 'short_source_offset', 'short_amount')
+        },
+        expected={
+            'operation': TNS_LOB_OP_READ,
+            'locator': _O7_LOCATOR,
+            'short_source_offset': 5,
+            'short_amount': 10,
+        },
+        field_versions=_PRE10,
+    ),
+    Row(
+        name="8i's LOB READ",
+        schema='_O7_LOBOPS',
+        write=lambda: tns._encode_o7_lobop(
+            3, _O7_LOCATOR, TNS_LOB_OP_READ, 5, 10, O8i=True
+        ),
+        read=lambda body: {
+            key: _oci_read(body)[key] for key in ('locator', 'source_offset', 'amount')
+        },
+        expected={'locator': _O7_LOCATOR, 'source_offset': 5, 'amount': 10},
+        field_versions=_PRE10,
+        o8i=True,
+    ),
+    Row(
+        name="9i's bind descriptor",
+        schema='_O7_OAC',
+        write=lambda: tns.encode_o7_parse(3, 'select :1 from dual', Binds=['x']),
+        read=lambda body: [
+            (oac['data_type'], oac['csfrm'])
+            for oac in tns.decode_o7_all7(body)['binds']
+        ],
+        expected=[(TNS_TYPE_VARCHAR, 1)],
+        field_versions=_PRE10,
+    ),
 )
+
+# Schemas tns.py compiles both an encoder and a decoder for that only one side
+# reaches, so no row can share them (#2970), from an audit of which codecs
+# each side's code reaches.
+ONE_SIDED = {
+    # The client's alone: what the Mirror doesn't serve -- AQ, CQN, two-phase
+    # commit's state and context, application continuity, the session's
+    # signature -- and messages whose other half only the tests run.
+    '_AC_REPLAY_CONTEXT',
+    '_AQ_ARRAY_CALL',
+    '_AQ_ARRAY_COUNT',
+    '_AQ_ARRAY_ENQ_HEAD',
+    '_AQ_ARRAY_ENQ_ITEM',
+    '_AQ_ARRAY_HEAD',
+    '_AQ_ARRAY_TAIL',
+    '_AQ_DEQ',
+    '_AQ_DEQ_HEAD',
+    '_AQ_ENQ',
+    '_AQ_ENQ_REPLY',
+    '_AQ_MSG_PROPS',
+    '_AQ_PAYLOAD_IMAGE',
+    '_CONNECT_REST',
+    '_CQN_PAYLOAD',
+    '_DCB_COLUMN',
+    '_EXT_SYNC',
+    '_LOB_LOCATOR_REPLY',
+    '_LTXID',
+    '_NOTIFICATION',
+    '_O9I_OBJECT_CELL',
+    '_O9I_STATUS',
+    '_OCI11_APP_CONTEXT',
+    '_OS_PID_MTS',
+    '_PIG_END_USER_SEC',
+    '_SESS_RET',
+    '_SESS_SIGNATURE',
+    '_SUBSCRIBE_REPLY',
+    '_TPC_CHANGE_STATE',
+    '_TPC_CONTEXT_REPLY',
+    '_TPC_STATE_REPLY',
+    # The Mirror's alone: what it reads from clients other than seerdb --
+    # ojdbc14's O3LOGON, python-oracledb's piggybacks, sqlplus's LOB locators
+    # -- and what it writes to sqlplus alone.
+    '_LOBOPS_HEAD',
+    '_O3LOGON_CALL',
+    '_O7_STATUS_SHORT_TAIL',
+    '_OCI_DESC_BLOCK',
+    '_OCI_DESC_HEAD',
+    '_OCI_LOB_LOCATOR',
+    '_PIG_FREE_TEMP_LOBS',
+    '_PIG_SET_SCHEMA',
+}
+# Schemas both sides reach that no row shares yet: their rows come next
+# (#2970). Remove one when a row shares it.
+NOT_ROWED_YET = {
+    '_DESCRIBE_BODY',
+    '_DESCRIBE_TRAILER',
+    '_IOV',
+    '_LONG_CELL',
+    '_O7_DESCRIBE',
+    '_O7_EMPTY_CELL',
+    '_O7_IOV',
+    '_O7_LOB_CELL',
+    '_O7_RXH',
+    '_O7_STATUS_HEAD',
+    '_O7_VECTORS',
+    '_O8I_DESCRIBE',
+    '_O8I_IOV',
+    '_O8I_NULL_CELL',
+    '_O8I_RPA',
+    '_O9I_DESCRIBE',
+    '_O9I_RXH',
+    '_OCI_OER',
+    '_OCI_RXH',
+    '_REFCURSOR_OUT',
+    '_RESPONSE_TOKEN',
+    '_ROWID_CELL',
+    '_UROWID_CELL',
+}
+
+
+def _two_way() -> set[str]:
+    # The schemas tns.py compiles both an encoder and a decoder for.
+    directions: dict[str, set[str]] = {}
+    for schema, direction in _COMPILED.values():
+        directions.setdefault(schema, set()).add(direction)
+    return {schema for schema, found in directions.items() if found == {'enc', 'dec'}}
+
+
+def _shared_by_rows() -> set[str]:
+    # Every schema some row's writer encodes and its reader decodes, not only
+    # the one the row names: an error's OER tail rides in the error's row.
+    shared: set[str] = set()
+    for row in ROWS:
+        for session in _sessions(row.field_versions):
+            with _recording() as written:
+                reply = _at(session, row.o8i, row.write)
+            with _recording() as read:
+                _at(session, row.o8i, lambda: row.read(reply))
+            shared |= {
+                schema
+                for (schema, direction) in written
+                if direction == 'enc' and (schema, 'dec') in read
+            }
+    return shared
 
 
 class CrossSideTest(unittest.TestCase):
+    def test_every_two_way_schema_is_shared_or_listed(self) -> None:
+        (two_way, shared) = (_two_way(), _shared_by_rows())
+        listed = ONE_SIDED | NOT_ROWED_YET
+        self.assertEqual(ONE_SIDED & NOT_ROWED_YET, set())
+        self.assertEqual(two_way - shared - listed, set(), 'no row shares these')
+        self.assertEqual(shared & listed, set(), 'a row shares these: unlist them')
+        self.assertEqual(listed - two_way, set(), 'not compiled both ways')
+
     def test_rows_name_known_schemas(self) -> None:
         schemas = _schema_names()
         for row in ROWS:
