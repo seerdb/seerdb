@@ -284,8 +284,6 @@ ROWS = (
         read=lambda reply: tns.decode_oci11_lob_read(reply, _OCI_BLOB_LOCATOR)[0],
         expected=_BLOB,
         field_versions=_PRE12,
-        mismatch='decode_oci11_lob_read reads the reply by hand; _LOB_READ_REPLY '
-        'carries the locator raw and has no decoder',
     ),
     Row(
         name='a thin READ reply',
@@ -294,8 +292,6 @@ ROWS = (
         read=_thin_lob_read,
         expected=_BLOB,
         field_versions=(*_PRE12, *_FROM12),
-        mismatch='lob_read_reply_step walks the reply by hand, to resume across '
-        'packets; _LOB_READ_REPLY carries the locator raw and has no decoder',
     ),
     Row(
         name='a refusal',
