@@ -1741,11 +1741,9 @@ _STA: wire_schema.Schema = (
     # 10g's: 9.2 ends at the call status, `09 01 05` (#2768).
     ('when', 'has_sequence', (('n2', 'sequence'),)),
 )
-# A logoff's reply: the STA, and in thin the end-of-response marker.
-_LOGOFF_REPLY: wire_schema.Schema = (
-    *_STA,
-    ('only', 'thin', (('const', bytes([TTI_END_OF_RESPONSE])),)),
-)
+# The end-of-response marker a server that negotiated it ends a response with
+# (#155/#132): a logoff's reply is a TTI_STA and this.
+_END_OF_RESPONSE: wire_schema.Schema = (('const', bytes([TTI_END_OF_RESPONSE])),)
 # TTI_LOB: LOB_DATA.
 _LOB_DATA: wire_schema.Schema = (('const', bytes([TTI_LOB])), ('lob', 'content'))
 # The SYNC server piggyback (#1776, #2020): its DTYs, then keyword-value pairs,
@@ -3653,7 +3651,7 @@ _FETCH_FROM_THIN = wire_schema.compile_decoder(_FETCH, _THIN)
 _FETCH_FROM_OCI = wire_schema.compile_decoder(_FETCH, _OCI)
 _EXEC_BY_CURSOR_FROM_THIN = wire_schema.compile_decoder(_EXEC_BY_CURSOR, _THIN)
 _EXEC_BY_CURSOR_FROM_OCI = wire_schema.compile_decoder(_EXEC_BY_CURSOR, _OCI)
-_LOGOFF_REPLY_THIN = wire_schema.compile_encoder(_LOGOFF_REPLY, _THIN)
+_END_OF_RESPONSE_THIN = wire_schema.compile_encoder(_END_OF_RESPONSE, _THIN)
 _LOB_DATA_THIN = wire_schema.compile_encoder(_LOB_DATA, _THIN)
 _LOB_DATA_OCI = wire_schema.compile_encoder(_LOB_DATA, _OCI)
 _SYNC_THIN = wire_schema.compile_encoder(_SYNC, _THIN)
@@ -15937,7 +15935,9 @@ def encode_logoff_status_thin() -> bytes:
     unexpected EOF -- ``DPY-4011``. A ``STATUS`` token does not by itself end a
     response for a client that negotiated end-of-response, so the marker is
     required; byte-identical to a live 23ai's logoff reply (``09 01 01 00 1d``)."""
-    return _LOGOFF_REPLY_THIN({'call_status': 1, 'has_sequence': 1, 'sequence': 0})
+    return _STA_THIN(
+        {'call_status': 1, 'has_sequence': 1, 'sequence': 0}
+    ) + _END_OF_RESPONSE_THIN({})
 
 
 def encode_pipeline_end_status_thin() -> bytes:

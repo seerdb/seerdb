@@ -241,6 +241,14 @@ def _implicit_results(reply: bytes) -> list[tuple[int, list[tuple[bytes, int]]]]
     ]
 
 
+def _call_status(reply: bytes) -> tuple[Any, list[int]]:
+    # A reply through decode_packet with the call-status sink armed, as the
+    # client reads every call's: what it returns, and the status it recorded.
+    status: list[int] = []
+    tns._DECODE_CALL_STATUS.set(status)
+    return (tns.decode_packet(reply, (None, [], [], None)), status)
+
+
 ROWS = (
     Row(
         name='a marker',
@@ -459,6 +467,15 @@ ROWS = (
             (8, [(b'S', TNS_TYPE_VARCHAR)]),
         ],
         field_versions=_FROM12,
+    ),
+    # The end-of-response marker after it ends the response unread.
+    Row(
+        name="a logoff's reply",
+        schema='_STA',
+        write=tns.encode_logoff_status_thin,
+        read=_call_status,
+        expected=((True, (None, [], [], None)), [1, 0]),
+        field_versions=(*_PRE12, *_FROM12),
     ),
 )
 
