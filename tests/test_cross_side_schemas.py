@@ -42,6 +42,8 @@ from seerdb.common.tns_consts import (
     FIELD_VERSION_23_1,
     FIELD_VERSION_23_4,
     TNS_MARKER_TYPE_RESET,
+    TNS_TYPE_NUMBER,
+    TNS_TYPE_VARCHAR,
     TNS_VERSION_MIN_LARGE_SDU,
 )
 
@@ -216,6 +218,27 @@ def _token_loop(reply: bytes, rowcounts: bool = False) -> tuple[list, dict, Any]
     tns._DECODE_DML_ROWCOUNTS.set(rowcounts)
     result = tns.decode_packet(reply, (None, [], [], None))
     return (words, keywords, result[8])
+
+
+# An implicit result's columns: a NUMBER and a VARCHAR2 (#121, #2960).
+_IMPLICIT_COLUMNS = [
+    tns.ColumnMeta(name=b'N', data_type=TNS_TYPE_NUMBER, data_length=22, max_size=0),
+    tns.ColumnMeta(name=b'S', data_type=TNS_TYPE_VARCHAR, data_length=10, max_size=10),
+]
+
+
+def _implicit_results(reply: bytes) -> list[tuple[int, list[tuple[bytes, int]]]]:
+    # A PL/SQL block's implicit results through decode_packet: each cursor id,
+    # with its columns' names and types.
+    result = tns.decode_packet(reply, (None, [], [], None))
+    (record,) = result[4]
+    return [
+        (
+            r['cursor_id'],
+            [(c['column_name'], c['data_type']) for c in r['row_format']],
+        )
+        for r in record['implicit_results']
+    ]
 
 
 ROWS = (
@@ -409,6 +432,33 @@ ROWS = (
         read=lambda reply: _token_loop(reply, rowcounts=True)[2],
         expected=[3, 0, 7],
         field_versions=(*_PRE12, *_FROM12),
+    ),
+    # Implicit results are 12.1's: the Mirror refuses them below.
+    Row(
+        name="a PL/SQL block's implicit result",
+        schema='_IMPLICIT_RESULTS',
+        write=lambda: (
+            tns.encode_implicit_results([(_IMPLICIT_COLUMNS, 7)]) + tns.encode_status()
+        ),
+        read=_implicit_results,
+        expected=[(7, [(b'N', TNS_TYPE_NUMBER), (b'S', TNS_TYPE_VARCHAR)])],
+        field_versions=_FROM12,
+    ),
+    Row(
+        name="a PL/SQL block's two implicit results",
+        schema='_IMPLICIT_RESULTS',
+        write=lambda: (
+            tns.encode_implicit_results(
+                [(_IMPLICIT_COLUMNS, 7), (_IMPLICIT_COLUMNS[1:], 8)]
+            )
+            + tns.encode_status()
+        ),
+        read=_implicit_results,
+        expected=[
+            (7, [(b'N', TNS_TYPE_NUMBER), (b'S', TNS_TYPE_VARCHAR)]),
+            (8, [(b'S', TNS_TYPE_VARCHAR)]),
+        ],
+        field_versions=_FROM12,
     ),
 )
 

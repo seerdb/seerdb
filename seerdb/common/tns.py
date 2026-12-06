@@ -1901,28 +1901,6 @@ _CREATE_TEMP_RESPONSE: wire_schema.Schema = (
     ('n4', 'charset'),
     ('u8', 'flags'),
 )
-# The TTI_IRD block a PL/SQL DBMS_SQL.RETURN_RESULT answers with (#121/#826): a
-# count, then per result a preamble the client skips, the column describe body,
-# and the server cursor id. The describe body is pre-encoded
-# (`_encode_describe_body`), so it rides as a `raw` field and the schema encodes
-# only. OCI puts a zero byte before the describe, where a REF CURSOR OUT value
-# has its lead byte, then the describe and trailer as that value carries them
-# (21c to sqlplus 23.26, with one result and with two, #2431).
-_IMPLICIT_RESULTS: wire_schema.Schema = (
-    ('const', bytes([TTI_IRD])),
-    ('n4', 'count'),
-    (
-        'each',
-        'results',
-        'count',
-        (
-            ('value', 'preamble'),
-            ('only', 'oci', (('u8', 'lead'),)),
-            ('raw', 'describe'),
-            ('n4', 'cursor_id'),
-        ),
-    ),
-)
 # The TTI_PRO protocol-negotiation reply (PROTOCOL.md 4.1): the server's TTC
 # version byte and a trailing zero, the NUL-terminated banner, the charset id
 # and a flags byte, the charset-element array (a count then five bytes each),
@@ -2246,6 +2224,28 @@ _REFCURSOR_OUT: wire_schema.Schema = (
     *_DESCRIBE_BODY,
     ('n4', 'cursor'),
     ('when', 'has_return_code', (('n2', 'return_code'),)),
+)
+# The TTI_IRD block a PL/SQL DBMS_SQL.RETURN_RESULT answers with (#121/#826): a
+# count, then per result a preamble the client skips (a ub1 length and that
+# many bytes), the column describe body and the server cursor id. OCI puts a
+# zero byte before the describe, where a REF CURSOR OUT value has its lead
+# byte, then the describe and trailer as that value carries them (21c to
+# sqlplus 23.26, with one result and with two, #2431).
+_IMPLICIT_RESULTS: wire_schema.Schema = (
+    ('const', bytes([TTI_IRD])),
+    ('n4', 'count'),
+    (
+        'each',
+        'results',
+        'count',
+        (
+            ('u8', 'preamble_length'),
+            ('bytes', 'preamble', 'preamble_length'),
+            ('only', 'oci', (('u8', 'lead'),)),
+            *_DESCRIBE_BODY,
+            ('n4', 'cursor_id'),
+        ),
+    ),
 )
 # A physical ROWID cell (#484, #2017): a lead byte -- thin's present
 # indicator, OCI's length -- then the data object, relative file, block and
@@ -3678,6 +3678,7 @@ _CREATE_TEMP_RESPONSE_FROM_THIN = wire_schema.compile_decoder(
 )
 _IMPLICIT_RESULTS_THIN = wire_schema.compile_encoder(_IMPLICIT_RESULTS, _THIN)
 _IMPLICIT_RESULTS_OCI = wire_schema.compile_encoder(_IMPLICIT_RESULTS, _OCI)
+_IMPLICIT_RESULTS_FROM_THIN = wire_schema.compile_decoder(_IMPLICIT_RESULTS, _THIN)
 _PRO_THIN = wire_schema.compile_encoder(_PRO, _THIN)
 _PRO_FROM_THIN = wire_schema.compile_decoder(_PRO, _THIN)
 _SYNC_PAIR_OCI = wire_schema.compile_encoder(_SYNC_PAIR, _OCI)
@@ -3744,27 +3745,22 @@ def decode_token_dcb(Data: bytes, Acc: tuple) -> tuple:
 
 
 def decode_token_implicit(Data: bytes, Acc: tuple) -> tuple:
-    # Implicit result sets (#121, DBMS_SQL.RETURN_RESULT). Layout (oracledb
-    # base.pyx _process_implicit_result):
-    #   ub4  num_results
-    #   per result:  ub1 len + that many bytes (skip)
-    #                describe body (column metadata, _decode_describe_body)
-    #                ub2 cursor id
-    # Each result is a server cursor (id + row format), fetched on demand like a
-    # REF CURSOR. We surface them as a record the cursor turns into nextset()
+    # Implicit result sets (#121, DBMS_SQL.RETURN_RESULT), _IMPLICIT_RESULTS:
+    # per result a preamble, the describe body and the cursor id. Each result
+    # is a server cursor (id + row format), fetched on demand like a REF
+    # CURSOR. We surface them as a record the cursor turns into nextset()
     # result sets, then continue decoding the block's trailing RPA/OER.
     (Cursor, RowFormat, Rows, *_) = Acc
-    Rest = Data[1:]
-    (NumResults, Rest) = decode_ub4(Rest)
-    Results = []
-    for _ in range(NumResults):
-        PreLen = Rest[0]
-        Rest = Rest[1 + PreLen :]
-        (Columns, Rest) = _decode_describe_body(Rest)
-        (CursorId, Rest) = decode_ub4(Rest)  # ub2 cursor id
-        Results.append({'cursor_id': CursorId, 'row_format': Columns})
+    (Block, Rest) = _IMPLICIT_RESULTS_FROM_THIN(Data, _describe_body_given())
+    Results = [
+        {
+            'cursor_id': R['cursor_id'],
+            'row_format': [_dcb_column_from_fields(F) for F in R['columns']],
+        }
+        for R in Block['results']
+    ]
     Record = {'implicit_results': Results}
-    return decode_packet(Rest, (Cursor, RowFormat, Rows + [Record]))
+    return decode_packet(bytes(Rest), (Cursor, RowFormat, Rows + [Record]))
 
 
 def _decode_describe_body(Rest: bytes) -> tuple[list, bytes]:
@@ -4449,23 +4445,20 @@ def encode_describe(columns: list[ColumnMeta]) -> bytes:
 def encode_implicit_results(results: list[tuple[list[ColumnMeta], int]]) -> bytes:
     """The TTI_IRD block for a PL/SQL block that called ``DBMS_SQL.RETURN_RESULT``.
 
-    The inverse of :func:`decode_token_implicit` (#121, #826)::
-
-        ub4 num_results
-        per result:  ub1 len + that many bytes   (a preamble the client skips)
-                     describe body               (the column metadata)
-                     ub2 cursor id
-
-    Each result is a server cursor the client fetches on demand, exactly like a
-    REF CURSOR, so the caller must have parked its rows under that id first.
+    The inverse of :func:`decode_token_implicit` (#121, #826), both by
+    ``_IMPLICIT_RESULTS``. Each result is a server cursor the client fetches
+    on demand, exactly like a REF CURSOR, so the caller must have parked its
+    rows under that id first.
     """
     return _IMPLICIT_RESULTS_THIN(
         {
             'count': len(results),
             'results': [
                 {
-                    'preamble': b'',  # the length-prefixed preamble the client skips
-                    'describe': _encode_describe_body(columns),
+                    # The preamble the client skips, empty.
+                    'preamble_length': 0,
+                    'preamble': b'',
+                    **_describe_body_values(columns),
                     'cursor_id': cursor_id,
                 }
                 for columns, cursor_id in results
@@ -4486,10 +4479,11 @@ def encode_implicit_results_oci(results: list[tuple[list[ColumnMeta], int]]) -> 
             'count': len(results),
             'results': [
                 {
+                    'preamble_length': 0,
                     'preamble': b'',
                     'lead': 0,
-                    'describe': _oci_describe_body(columns)
-                    + _describe_trailer(oci=True),
+                    **_describe_columns_values_oci(columns),
+                    **_describe_trailer_values(oci=True),
                     'cursor_id': cursor_id,
                 }
                 for columns, cursor_id in results

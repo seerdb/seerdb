@@ -47,8 +47,6 @@ FIELD_VERSIONS = (FIELD_VERSION_11_2, FIELD_VERSION_12_1, FIELD_VERSION_23_4)
 # with no length to read them back by. Encode-only by design.
 ONE_WAY = {
     '_OBJECT_FRAME',
-    # The describe body it carries per result is pre-encoded, a raw field.
-    '_IMPLICIT_RESULTS',
     # 9i's SQL length counts characters, not the bytes its text takes (#2275).
     '_O7_ALL7',
     # A direct path LOAD STREAM's rows, packed into pieces before (#2462).
@@ -276,7 +274,9 @@ def _in_dialect(dialect: str, codec_name: str) -> bool:
 def _given_flags(schema: wire_schema.Schema, codec_name: str) -> set[str]:
     # The names a `when` tests that no field of the schema carries in this
     # codec: what the caller gives. A describe column derives `has_oaccolid` in
-    # OCI and is given it in thin. An `each` inside has its own.
+    # OCI and is given it in thin. A nested `each`'s items are read with the
+    # same given, so what they test is the caller's too: an implicit result's
+    # describe columns (#2960).
     (tested, carried) = (set(), set())
 
     def walk(fields: wire_schema.Schema) -> None:
@@ -287,7 +287,9 @@ def _given_flags(schema: wire_schema.Schema, codec_name: str) -> set[str]:
             elif field[0] == 'only':
                 if _in_dialect(field[1], codec_name):
                     walk(field[2])
-            elif field[0] not in ('const', 'pad', 'each'):
+            elif field[0] == 'each':
+                walk(field[3])
+            elif field[0] not in ('const', 'pad'):
                 carried.add(field[1])
 
     walk(schema)
