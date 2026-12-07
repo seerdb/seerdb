@@ -458,6 +458,10 @@ _RECHUNKED_TEXT = {
     # text in chunks of 64 and a LONG in chunks of 252 (#2983).
     ('_O7_CELL', '_THIN'): ('chr', 'value'),
     ('_O7_LONG_CELL', '_THIN'): ('long', 'value'),
+    # 11.2 sends a login reply's value past 64 bytes -- an AUTH_SESSKEY's 96 --
+    # in thin's chunks of 64, where the pair writes a value up to 252 bytes in
+    # one piece, as python-oracledb writes its AUTH's (#2992).
+    ('_KEY_VALUE_PAIR', '_THIN'): ('when', 'value_length'),
 }
 
 

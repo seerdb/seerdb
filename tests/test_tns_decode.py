@@ -4392,6 +4392,28 @@ class TestTnsBaseDecoders(unittest.TestCase):
         ]
         self.assertEqual(decode_kv(Data, 3, []), (KVs, Remainder))
 
+    def test_decode_kv_a_cut_pair_is_truncated(self):
+        # A pair cut anywhere -- in its value, or before its flags -- is
+        # Truncated. One cut in a value of one chunk came back short, as if
+        # whole (#2992).
+        from seerdb.common.exceptions import Truncated
+        from seerdb.common.tns import encode_kv
+
+        whole = encode_kv(b'AUTH_SESSKEY', b'0123456789ABCDEF', 0)
+        for cut in (len(whole) - 1, len(whole) - 5, 3):
+            with self.subTest(cut=cut), self.assertRaises(Truncated):
+                decode_kv(whole[:cut], 1, [])
+
+    def test_decode_kv_a_one_byte_zero_value_is_kept(self):
+        # A value of one zero byte is that byte; only an empty one is None.
+        # It was taken for the empty value's marker (#2992).
+        from seerdb.common.tns import encode_kv
+
+        self.assertEqual(
+            decode_kv(encode_kv(b'K', b'\x00') + encode_kv(b'L', b''), 2, []),
+            ([(b'K', b'\x00'), (b'L', None)], b''),
+        )
+
     def test_decode_kv_02(self):
         Data = bytes(
             [

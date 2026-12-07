@@ -23444,39 +23444,36 @@ def _sorted_by_key(pairs: list) -> list:
     return sorted(pairs, key=lambda pair: pair[0])
 
 
+_KEY_VALUE_PAIR_FROM_THIN = wire_schema.compile_decoder(_KEY_VALUE_PAIR, _THIN)
+
+
 def decode_kv(
     Data: bytes, Num: int, Acc: list, Flags: dict | None = None
 ) -> tuple[list, bytes]:
-    # Flags (optional) collects each pair's trailing number (its "flag") keyed by
-    # key name — needed for AUTH_VFR_DATA, whose flag names the verifier type
-    # (#311). Left None by default so existing callers are unchanged.
-    if Num <= 0 or not Data:
-        return (_sorted_by_key(Acc), Data)
+    """``Num`` key-value pairs from ``Data``, read with `_KEY_VALUE_PAIR` -- the
+    schema the Mirror writes them with -- in key order (_sorted_by_key) after
+    those in ``Acc``, and what follows them. A pair with an empty value has
+    None. ``Flags``, when given, collects each pair's flags by key: an
+    AUTH_VFR_DATA's names the verifier type (#311).
 
-    def decode_to_bin(D):
-        if D[0] == 0:
-            return (bytes([0]), D[1:])
-        else:
-            (Size, R) = decode_ub4(D)
-            if R[0] == Size:
-                return (R[1 : 1 + Size], R[1 + Size :])
-            elif R[0] == TNS_LONG_LENGTH_INDICATOR:
-                return decode_chr(R)
-            else:
-                return decode_chr(R)
-
-    (Key, R0) = decode_to_bin(Data)
-    (Val, R1) = decode_to_bin(R0)
-    if Flags is not None and R1:
-        (Flag, _) = decode_ub4(R1)  # the per-pair number precedes the next pair
-        Flags[Key] = Flag
-    if Val == bytes([0]):
-        Val = None
-    NewAcc = Acc + [(Key, Val)]
-    if not R1:
-        return (_sorted_by_key(NewAcc), R1)
-    Skip = R1[0] + 1
-    return decode_kv(R1[Skip:], Num - 1, NewAcc, Flags)
+    The pairs were read by hand, and written from the schema (#2992). A pair
+    cut short is Truncated, as a cut chunked value was; the walk that tells a
+    split AUTH from a whole one is AuthWalk's.
+    """
+    Pairs = list(Acc)
+    Rest = Data
+    for _ in range(Num):
+        if not Rest:
+            break
+        try:
+            (Pair, Rest) = _KEY_VALUE_PAIR_FROM_THIN(Rest)
+        except IndexError:
+            raise Truncated('key-value pair cut short') from None
+        Key = Pair.get('key', b'')
+        if Flags is not None:
+            Flags[Key] = Pair['flags']
+        Pairs.append((Key, Pair.get('value')))
+    return (_sorted_by_key(Pairs), Rest)
 
 
 class AuthWalk:
@@ -23600,18 +23597,24 @@ def check_auth_complete(
     AuthWalk(field_version)(payload)
 
 
-def encode_kv(Key: bytes, Val: bytes, Padding: int = 0) -> bytes:
-    def encode_to_bin(Data):
-        Size = len(Data)
-        if Size == 0:
-            return bytes([0])
-        # ub4 total length + the value in write_bytes_with_length form: a 1-byte
-        # length for short values, or the 254 chunked marker for values >= 253
-        # (e.g. an RSA token signature, #125) — the single-byte length prefix the
-        # old code used could not carry a value longer than 255 bytes.
-        return encode_sb4(Size) + _bytes_with_length(Data)
+_KEY_VALUE_PAIR_THIN = wire_schema.compile_encoder(_KEY_VALUE_PAIR, _THIN)
 
-    return encode_to_bin(Key) + encode_to_bin(Val) + encode_sb4(Padding)
+
+def encode_kv(Key: bytes, Val: bytes, Padding: int = 0) -> bytes:
+    """A key-value pair, its flags ``Padding``, written with `_KEY_VALUE_PAIR`,
+    as decode_kv reads it: each of the key and the value a ub4 count, then the
+    bytes with their own length -- chunked past 252 bytes, as an RSA token
+    signature is (#125) -- when there are any (#2992)."""
+    Fields: dict[str, Any] = {
+        'key_length': len(Key),
+        'value_length': len(Val),
+        'flags': Padding,
+    }
+    if Key:
+        Fields['key'] = Key
+    if Val:
+        Fields['value'] = Val
+    return _KEY_VALUE_PAIR_THIN(Fields)
 
 
 def encode_tokens_rxd(Tokens: list, Binary: bytes) -> bytes:
