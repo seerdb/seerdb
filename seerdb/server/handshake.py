@@ -186,9 +186,10 @@ _ACCEPT_CONN_ID_LEN = 16
 # The version a client stamps its ANO container with: sqlplus / OCI's is zero
 # from 10.2 on, a thin client's is its own release, 11.2.0.2 for python-oracledb
 # and 10.2 for JDBC thin 11.2 (#2854). sqlplus 9.2 stamps its own too, 9.2.0.4
-# (`09 20 04 00`), and no thin client that negotiates ANO is older than 10g:
-# JDBC thin 9.2 sends none (#2770). So a stamp's first byte below 10 is OCI's.
+# (`09 20 04 00`), and sqlplus 8.1.7 8.1.6 (`08 10 60 00`, #2770): a stamp's first
+# byte below 10 is OCI's, but for JDBC thin 9.2's, 8.1.5 (`08 10 50 00`, #2977).
 _THIN_ANO_FIRST_RELEASE = 0x0A
+_JDBC_THIN_9I_ANO_VERSION = bytes.fromhex('08105000')
 
 
 def opens_with_oci_ano(first: bytes) -> bool:
@@ -209,13 +210,16 @@ def opens_with_oci_ano(first: bytes) -> bool:
     too, stamped 10.2 (``0a 20 00 00``), and taken for sqlplus it was answered
     sqlplus's type reply and hung (#2854). sqlplus 9.2 stamps its own release,
     9.2.0.4, and taken for a thin client it was answered a thin client's ANO
-    and PRO replies (#2770): a stamp from before 10g is OCI's.
+    and PRO replies (#2770): a stamp from before 10g is OCI's. JDBC thin 9.2's
+    is not: it stamps 8.1.5, and taken for sqlplus its login was read as
+    OCI's and refused (#2977).
     """
     # Zero, OCI's stamp from 10.2 on, is below it too.
     return (
         first[:4] == ano.ANO_MAGIC_BYTES
         and len(first) >= 10
         and first[6] < _THIN_ANO_FIRST_RELEASE
+        and first[6:10] != _JDBC_THIN_9I_ANO_VERSION
     )
 
 

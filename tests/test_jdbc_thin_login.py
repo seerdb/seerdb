@@ -74,6 +74,20 @@ def test_ojdbc6s_ano_is_a_thin_clients() -> None:
     assert not opens_with_oci_ano(oracledb)
 
 
+def test_ojdbc14s_ano_is_a_thin_clients() -> None:
+    # Its container is stamped 8.1.5, below 10 as sqlplus 9.2's 9.2.0.4 and
+    # sqlplus 8.1.7's 8.1.6 are, which are OCI's: taken for sqlplus's, its
+    # O3LOGON call was read as OCI's OSESSKEY and refused (#2977).
+    ano = _capture('jdbc14_ano_request_11g.hexdump')
+    assert ano[6:10] == bytes.fromhex('08105000')
+    assert is_ano_negotiation(ano)
+    assert not opens_with_oci_ano(ano)
+    for stamp in ('09200400', '08106000'):
+        sqlplus = ano[:6] + bytes.fromhex(stamp) + ano[10:]
+        assert opens_with_oci_ano(sqlplus)
+        assert not is_ano_negotiation(sqlplus)
+
+
 def test_the_dty_reply_is_11gs_form_for_ojdbc6() -> None:
     # ojdbc6 sets RCAP_TZ and CCAP_UB2_DTY at field version 11.2: 11.2.0.2
     # answers it with its time-zone block and timezone-file version, then the
