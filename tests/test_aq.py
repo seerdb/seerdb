@@ -697,10 +697,10 @@ class TestDecode(unittest.TestCase):
         return values
 
     def _image(self, payload: bytes) -> bytes:
-        from seerdb.common.tns import _AQ_PAYLOAD_IMAGE_THIN
+        from seerdb.common.tns import _OBJECT_IMAGE_THIN
 
         image = bytes(4) + payload
-        return _AQ_PAYLOAD_IMAGE_THIN(
+        return _OBJECT_IMAGE_THIN(
             {
                 'toid_length': 0,
                 'oid_length': 0,

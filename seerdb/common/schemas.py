@@ -86,7 +86,9 @@ _LOB_DATA: wire_schema.Schema = (('const', bytes([TTI_LOB])), ('lob', 'content')
 
 # The SYNC server piggyback (#1776, #2020): its DTYs, then keyword-value pairs,
 # each a text value and a binary value, either of them empty, and its flags.
-_SYNC_PAIR: wire_schema.Schema = (
+# 8i's RPA (_O8I_RPA) and a queue message's extensions (_AQ_MSG_PROPS) carry
+# the same pairs.
+_KEYWORD_VALUE_PAIR: wire_schema.Schema = (
     ('n4', 'text_length'),
     ('when', 'text_length', (('value', 'text'),)),
     ('n4', 'binary_length'),
@@ -101,7 +103,7 @@ _SYNC: wire_schema.Schema = (
     ('u8', 'dty_length'),
     ('n4', 'pair_count'),
     ('u8', 'pairs_length'),
-    ('each', 'pairs', 'pair_count', _SYNC_PAIR),
+    ('each', 'pairs', 'pair_count', _KEYWORD_VALUE_PAIR),
     ('n4', 'flags'),
 )
 
@@ -1260,7 +1262,12 @@ _O8I_LOB_CELL: wire_schema.Schema = (
 # version; a ub4 image length, zero for a NULL value; ub2 flags; then the packed
 # image. Read from native_9i_objects.pcap: `24000000 24 <ref> 00000000 00000000
 # 0000 0a000000 0100 0a 84010a02c102036f6e65` for PYO_O798_PT(1, 'one').
-_O9I_OBJECT_CELL: wire_schema.Schema = (
+#
+# A queue's payload is the same image (#128): a RAW or JSON queue's, with the
+# three ids empty and an image whose first four bytes are a header, in every
+# form; an object queue's in a native form, as its object binds carry it
+# (#2805).
+_OBJECT_IMAGE: wire_schema.Schema = (
     ('n4', 'toid_length'),
     ('when', 'toid_length', (('value', 'toid'),)),
     ('n4', 'oid_length'),
@@ -1279,7 +1286,7 @@ _O9I_OBJECT_CELL: wire_schema.Schema = (
 # return code. A NULL keeps the framing, with no image and the -1 indicator.
 # Read from sqlplus 9.2 against 8.1.7.
 _O8I_OBJECT_CELL: wire_schema.Schema = (
-    *_O9I_OBJECT_CELL,
+    *_OBJECT_IMAGE,
     ('n2', 'indicator'),
     ('n2', 'return_code'),
 )
@@ -1350,7 +1357,10 @@ _O8I_IOV: wire_schema.Schema = (
 _O8I_OUT_CELL: wire_schema.Schema = (('chr', 'value'), ('n2', 'indicator'))
 
 
-_O8I_OUT_UNASSIGNED: wire_schema.Schema = (
+# An OUT bind the block never assigned, as 8i, 9i and a pooled 11g block
+# write it: `ff` and the indicator, 3105 (`ff 21 0c`, #801). 11g writes it
+# too for a RETURNING that matched no row (#2466).
+_OUT_UNASSIGNED: wire_schema.Schema = (
     ('const', b'\xff'),
     ('n2', 'indicator'),
 )
@@ -1608,7 +1618,7 @@ _O8I_RPA: wire_schema.Schema = (
     ('n2', 'transaction_length'),
     ('bytes', 'transaction', 'transaction_length'),
     ('n2', 'pair_count'),
-    ('each', 'pairs', 'pair_count', _SYNC_PAIR),
+    ('each', 'pairs', 'pair_count', _KEYWORD_VALUE_PAIR),
 )
 
 
@@ -2695,7 +2705,15 @@ _THIN92_CREATE_TEMP_REPLY: wire_schema.Schema = (
 # zero, the locator; then the indicator, -1 for NULL. The value sqlplus 9.2
 # sends 8.1.7 for an OUT one is an empty 86-byte locator: its ub2 length and 84
 # zero bytes, `56000000 56 0054 00...`.
-_O8I_LOB_OUT_CELL: wire_schema.Schema = (
+#
+# A LOB's OUT value is the same cell, on 8i, on a native 9i session and in a
+# pooled 11g block (#2466): the locator's length as a ub4, the locator as a
+# value (none for a NULL, its length 0), then the indicator, a ub2 and no
+# return code. 9.2 sends `00 00` and the next bind's value straight after it
+# (#2839). Read with a return code, the cell ran two bytes into whatever
+# followed -- a NUMBER OUT read as `malformed Oracle NUMBER`, and a block's
+# status was found by its fallback scan alone.
+_LOB_OUT_CELL: wire_schema.Schema = (
     ('n4', 'length'),
     ('when', 'length', (('value', 'locator'),)),
     ('n2', 'indicator'),
@@ -2728,19 +2746,6 @@ _O9I_CREATE_TEMP: wire_schema.Schema = (
     ('n2', 'charset'),
     ('n4', 'duration'),
     ('n4', 'count'),
-)
-
-
-# A LOB's OUT value on a native 9i session: the locator's length as a ub4, the
-# locator as a value (none for a NULL, its length 0), then the indicator, a ub2
-# and no return code: 9.2 sends `00 00` and the next bind's value straight
-# after it (#2839). Read with a return code, the cell ran two bytes into
-# whatever followed -- a NUMBER OUT read as `malformed Oracle NUMBER`, and a
-# block's status was found by its fallback scan alone.
-_O9I_OUT_LOB: wire_schema.Schema = (
-    ('n4', 'length'),
-    ('when', 'length', (('value', 'locator'),)),
-    ('n2', 'indicator'),
 )
 
 
@@ -3401,26 +3406,13 @@ _OCI11_CREATE_TEMP_REPLY: wire_schema.Schema = (
 
 
 # A pooled 11g block's OUT value, each behind TTI_RXD in bind order (#2466): a
-# value and a ub2 indicator or return code; a NULL as a row cell's (a
-# RETURNING that matched no row: `ff 21 0c`) where a NULL assigned is an empty
-# value; a LOB's its locator as a bound one goes, a ub4 length and the
-# locator as a value (none for a NULL, its length 0); a REF CURSOR's the
-# cursor the block opened (_OCI11_CURSOR_CELL), then its indicator.
+# value and a ub2 indicator or return code; a NULL as an unassigned OUT bind
+# (_OUT_UNASSIGNED, a RETURNING that matched no row: `ff 21 0c`) where a NULL
+# assigned is an empty value; a LOB's its locator as a bound one goes
+# (_LOB_OUT_CELL); a REF CURSOR's the cursor the block opened
+# (_OCI11_CURSOR_CELL), then its indicator.
 _OCI11_OUT_VALUE: wire_schema.Schema = (
     ('value', 'value'),
-    ('n2', 'indicator'),
-)
-
-
-_OCI11_OUT_NULL_CELL: wire_schema.Schema = (
-    ('const', b'\xff'),
-    ('n2', 'indicator'),
-)
-
-
-_OCI11_OUT_LOB: wire_schema.Schema = (
-    ('n4', 'length'),
-    ('when', 'length', (('value', 'locator'),)),
     ('n2', 'indicator'),
 )
 
@@ -3491,7 +3483,7 @@ _AQ_MSG_PROPS: wire_schema.Schema = (
                 'each',
                 'extensions',
                 'num_extensions',
-                (*_aq_string('text'), *_aq_string('binary'), ('n2', 'keyword')),
+                _KEYWORD_VALUE_PAIR,
             ),
         ),
     ),
@@ -3541,20 +3533,6 @@ _NOTIFICATION: wire_schema.Schema = (
             ),
         ),
     ),
-)
-
-
-# A RAW or JSON queue's payload: the type's, the object's and the snapshot's
-# ids (empty for these), a version, the image's length and flags, then the
-# image, whose first four bytes are a header.
-_AQ_PAYLOAD_IMAGE: wire_schema.Schema = (
-    *_aq_string('toid'),
-    *_aq_string('oid'),
-    *_aq_string('snapshot'),
-    ('n2', 'version'),
-    ('n4', 'image_length'),
-    ('n2', 'flags'),
-    ('when', 'image_length', (('value', 'image'),)),
 )
 
 

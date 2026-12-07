@@ -63,7 +63,6 @@ from seerdb.common.schemas import (
     _AQ_ENQ,
     _AQ_ENQ_REPLY,
     _AQ_MSG_PROPS,
-    _AQ_PAYLOAD_IMAGE,
     _AUTH_HEAD,
     _AUTH_PAIR,
     _BFILE_BIND,
@@ -95,12 +94,14 @@ from seerdb.common.schemas import (
     _FV2_VERSION_REPLY,
     _IMPLICIT_RESULTS,
     _IOV,
+    _KEYWORD_VALUE_PAIR,
     _LOB_BIND,
     _LOB_CELL,
     _LOB_CELL_PREFETCH,
     _LOB_DATA,
     _LOB_LOCATOR_FIELD,
     _LOB_LOCATOR_REPLY,
+    _LOB_OUT_CELL,
     _LOB_READ_REPLY,
     _LOBOPS_CREATE_TEMP,
     _LOBOPS_HEAD,
@@ -146,12 +147,10 @@ from seerdb.common.schemas import (
     _O8I_EXEC,
     _O8I_IOV,
     _O8I_LOB_CELL,
-    _O8I_LOB_OUT_CELL,
     _O8I_LONG_CELL,
     _O8I_NULL_CELL,
     _O8I_OBJECT_CELL,
     _O8I_OUT_CELL,
-    _O8I_OUT_UNASSIGNED,
     _O8I_PARSE,
     _O8I_REFCURSOR_OUT,
     _O8I_ROWID_CELL,
@@ -170,8 +169,6 @@ from seerdb.common.schemas import (
     _O9I_EXEC_RPA,
     _O9I_IOV,
     _O9I_LOB_CELL,
-    _O9I_OBJECT_CELL,
-    _O9I_OUT_LOB,
     _O9I_PARSE,
     _O9I_REFCURSOR_OUT,
     _O9I_ROWID_CELL,
@@ -184,6 +181,7 @@ from seerdb.common.schemas import (
     _O9I_VERSION_CALL,
     _OAC,
     _OBJECT_FRAME,
+    _OBJECT_IMAGE,
     _OCI11_APP_CONTEXT,
     _OCI11_CREATE_TEMP_REPLY,
     _OCI11_CURSOR_CELL,
@@ -192,8 +190,6 @@ from seerdb.common.schemas import (
     _OCI11_LOBOPS_CREATE_TEMP,
     _OCI11_LOBOPS_REPLY,
     _OCI11_LOBOPS_WRITE,
-    _OCI11_OUT_LOB,
-    _OCI11_OUT_NULL_CELL,
     _OCI11_OUT_VALUE,
     _OCI11_PING,
     _OCI11_RETURN_ITERATION,
@@ -213,6 +209,7 @@ from seerdb.common.schemas import (
     _OER_HEAD,
     _OER_TAIL,
     _OS_PID_MTS,
+    _OUT_UNASSIGNED,
     _PACKET_HEADER_LARGE,
     _PACKET_HEADER_LEGACY,
     _PIG_ALTER_SESSION,
@@ -242,7 +239,6 @@ from seerdb.common.schemas import (
     _SUBSCRIBE,
     _SUBSCRIBE_REPLY,
     _SYNC,
-    _SYNC_PAIR,
     _THIN92_CREATE_TEMP_REPLY,
     _TPC_CHANGE_STATE,
     _TPC_CONTEXT_REPLY,
@@ -2026,7 +2022,7 @@ _O8I_ROWID_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_ROWID_CELL, _O8I)
 _O8I_UROWID_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_UROWID_CELL, _O8I)
 _O8I_IOV_FROM_O8I = wire_schema.compile_decoder(_O8I_IOV, _O8I)
 _O8I_OUT_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_OUT_CELL, _O8I)
-_O8I_OUT_UNASSIGNED_FROM_O8I = wire_schema.compile_decoder(_O8I_OUT_UNASSIGNED, _O8I)
+_OUT_UNASSIGNED_FROM_O8I = wire_schema.compile_decoder(_OUT_UNASSIGNED, _O8I)
 _AUTH_HEAD_FROM_THIN = wire_schema.compile_decoder(_AUTH_HEAD, _THIN)
 _AUTH_HEAD_THIN = wire_schema.compile_encoder(_AUTH_HEAD, _THIN)
 _AUTH_HEAD_FROM_OCI = wire_schema.compile_decoder(_AUTH_HEAD, _OCI)
@@ -2175,7 +2171,7 @@ _O9I_STATUS_HEAD_FROM_O9I = wire_schema.compile_decoder(_O9I_STATUS_HEAD, _O9I)
 # A 9.2 OUT bind's cell is 8i's row cell, its never-assigned one 8i's, and its
 # LONG cell 8i's, at a 9.2 client's widths (#798).
 _O8I_CELL_FROM_O9I = wire_schema.compile_decoder(_O8I_CELL, _O9I)
-_O8I_OUT_UNASSIGNED_FROM_O9I = wire_schema.compile_decoder(_O8I_OUT_UNASSIGNED, _O9I)
+_OUT_UNASSIGNED_FROM_O9I = wire_schema.compile_decoder(_OUT_UNASSIGNED, _O9I)
 _O8I_LONG_CELL_FROM_O9I = wire_schema.compile_decoder(_O8I_LONG_CELL, _O9I)
 _O7_LOBOPS_REPLY_FROM_O9I = wire_schema.compile_decoder(_O7_LOBOPS_REPLY, _O9I)
 # The session-state RPA ahead of a 9.2 status is 8i's (_O8I_RPA): five ub4s, the
@@ -2186,7 +2182,7 @@ _O9I_IOV_FROM_O9I = wire_schema.compile_decoder(_O9I_IOV, _O9I)
 _O9I_RXH_FROM_O9I = wire_schema.compile_decoder(_O9I_RXH, _O9I)
 _O9I_ROWID_CELL_FROM_O9I = wire_schema.compile_decoder(_O9I_ROWID_CELL, _O9I)
 _O9I_LOB_CELL_FROM_O9I = wire_schema.compile_decoder(_O9I_LOB_CELL, _O9I)
-_O9I_OBJECT_CELL_FROM_O9I = wire_schema.compile_decoder(_O9I_OBJECT_CELL, _O9I)
+_OBJECT_IMAGE_FROM_O9I = wire_schema.compile_decoder(_OBJECT_IMAGE, _O9I)
 _O8I_OBJECT_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_OBJECT_CELL, _O8I)
 _O9I_UROWID_CELL_FROM_O9I = wire_schema.compile_decoder(_O9I_UROWID_CELL, _O9I)
 # The describe's columns are the OCI dialect's own fields, read with its codec.
@@ -2320,7 +2316,7 @@ _IMPLICIT_RESULTS_OCI = wire_schema.compile_encoder(_IMPLICIT_RESULTS, _OCI)
 _IMPLICIT_RESULTS_FROM_THIN = wire_schema.compile_decoder(_IMPLICIT_RESULTS, _THIN)
 _PRO_THIN = wire_schema.compile_encoder(_PRO, _THIN)
 _PRO_FROM_THIN = wire_schema.compile_decoder(_PRO, _THIN)
-_SYNC_PAIR_OCI = wire_schema.compile_encoder(_SYNC_PAIR, _OCI)
+_KEYWORD_VALUE_PAIR_OCI = wire_schema.compile_encoder(_KEYWORD_VALUE_PAIR, _OCI)
 
 
 def _sync_pairs(pairs: list[tuple[int, str]], slot: str) -> list[dict[str, Any]]:
@@ -13565,12 +13561,12 @@ _OCI_DDL_SESSION_STATE_OFF = 29
 
 def _oci_session_pairs(pairs: list[tuple[int, str]], *, count_width: int) -> bytes:
     # The pairs as OCI writes them: a count, then each pair of the SYNC
-    # piggyback's (_SYNC_PAIR) with its value as binary, and a ub4 of flags
+    # piggyback's (_KEYWORD_VALUE_PAIR) with its value as binary, and a ub4 of flags
     # last.
     items = _sync_pairs(pairs, 'binary')
     return (
         len(pairs).to_bytes(count_width, 'little')
-        + b''.join([_SYNC_PAIR_OCI(item) for item in items])
+        + b''.join([_KEYWORD_VALUE_PAIR_OCI(item) for item in items])
         + bytes(4)
     )
 
@@ -16124,7 +16120,7 @@ def _encode_pre10_array_value(Value: Any, Element: Callable[[object], bytes]) ->
     )
 
 
-_O8I_LOB_OUT_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_LOB_OUT_CELL, _O8I)
+_LOB_OUT_CELL_FROM_O8I = wire_schema.compile_decoder(_LOB_OUT_CELL, _O8I)
 _O8I_EMPTY_LOCATOR = b'\x00\x54' + bytes(84)
 # The buffer a BFILE's locator is bound in on 8i (#2803), as OCI 9.2 binds one
 # to 8.1.7: the locator, then zeros.
@@ -16160,7 +16156,7 @@ def _encode_8i_bind_value(Value: object) -> bytes:
 
     if _is_oci11_object_bind(Value):
         # An object's cell; an OUT one's that of a NULL object.
-        return _oci11_object_bind_value(Value, _O9I_OBJECT_CELL_O8I)
+        return _oci11_object_bind_value(Value, _OBJECT_IMAGE_O8I)
     if _is_oci11_array_var(Value):
         return _encode_pre10_array_value(Value, _encode_8i_bind_value)
     if isinstance(Value, LOB) and Value.data_type == TNS_TYPE_BFILE:
@@ -16307,7 +16303,7 @@ def _decode_8i_block_values(
         Rest = Rest[1:]
         for i in range(NumOut):
             if Rest[:1] == b'\xff':
-                Rest = _O8I_OUT_UNASSIGNED_FROM_O8I(Rest)[1]
+                Rest = _OUT_UNASSIGNED_FROM_O8I(Rest)[1]
                 OutValues.append(None)
                 continue
             if i in Cursors:
@@ -16319,13 +16315,13 @@ def _decode_8i_block_values(
                 OutValues.append(Array)
                 continue
             if i in Lobs:
-                (LobCell, Rest) = _O8I_LOB_OUT_CELL_FROM_O8I(Rest)
+                (LobCell, Rest) = _LOB_OUT_CELL_FROM_O8I(Rest)
                 OutValues.append(_pre10_lob_out(*Lobs[i], LobCell))
                 continue
             if i in Objects:
                 # The object's cell in the form it went out, as OCI 9.2 reads
                 # one from 8.1.7: its image, none for a NULL object.
-                (ObjCell, Rest) = _O9I_OBJECT_CELL_FROM_O8I(Rest)
+                (ObjCell, Rest) = _OBJECT_IMAGE_FROM_O8I(Rest)
                 OutValues.append(
                     bytes(ObjCell['image']) if ObjCell['image_length'] else None
                 )
@@ -16993,22 +16989,22 @@ _OCI11_CURSOR_BIND_SIZE = 1
 # OCIBindObject (SQLT_NTY) binds one (#2463), measured on a dedicated session:
 # the descriptor an ADT (109) of 2000 bytes carrying the type's 16-byte OID and
 # its version, no charset; the value the native object cell a fetched object
-# column carries (_O9I_OBJECT_CELL at OCI's widths) -- the constructed toid, no
+# column carries (_OBJECT_IMAGE at OCI's widths) -- the constructed toid, no
 # object OID or snapshot, version 0, the image's length, the TOP_LEVEL flags and
 # the packed image, the same toid and image as the 12c+ thin bind.
 _OCI11_OBJECT_BIND_SIZE = 2000
 # The descriptor's flags OCI 11.2 sends for one: 0, where sqlplus 11.2's other
 # binds carry 3 (sqlplus binds no object).
 _OCI11_OBJECT_BIND_FLAGS = 0
-_O9I_OBJECT_CELL_OCI = wire_schema.compile_encoder(_O9I_OBJECT_CELL, _OCI)
+_OBJECT_IMAGE_OCI = wire_schema.compile_encoder(_OBJECT_IMAGE, _OCI)
 # And on 8i, as OCI 9.2 binds one to 8.1.7 (SeerODBC #168/#172): 9i's
 # descriptor at the 8i codec's widths -- a scalar's 25 bytes with the type's OID
 # and version filled in, 42 in all -- with OCI's size and flags; the value the
 # same native cell at those widths, an 8i row's without its indicator and return
 # code. An OUT object comes back in the value's form.
 _O7_OAC_O8I = wire_schema.compile_encoder(_O7_OAC, _O8I)
-_O9I_OBJECT_CELL_O8I = wire_schema.compile_encoder(_O9I_OBJECT_CELL, _O8I)
-_O9I_OBJECT_CELL_FROM_O8I = wire_schema.compile_decoder(_O9I_OBJECT_CELL, _O8I)
+_OBJECT_IMAGE_O8I = wire_schema.compile_encoder(_OBJECT_IMAGE, _O8I)
+_OBJECT_IMAGE_FROM_O8I = wire_schema.compile_decoder(_OBJECT_IMAGE, _O8I)
 
 
 def _is_oci11_object_bind(Value: object) -> bool:
@@ -17053,7 +17049,7 @@ def _oci11_object_bind_oac(Value: object, Flags: int) -> bytes:
     )
 
 
-def _oci11_object_bind_value(Value: object, Cell: Any = _O9I_OBJECT_CELL_OCI) -> bytes:
+def _oci11_object_bind_value(Value: object, Cell: Any = _OBJECT_IMAGE_OCI) -> bytes:
     # A Var's value, or none: an unset one -- the OUT bind -- goes as the cell
     # of a NULL object, as OCI 11.2 binds an atomically NULL instance: the toid,
     # an image length of 0 and no image. `Cell` is the cell's encoder, 8i's
@@ -17714,12 +17710,12 @@ def _o8i_object_cell(Col: dict, Data: bytes) -> tuple[object, bytes]:
 
 
 def _o9i_oall8_object_cell(Col: dict, Data: bytes) -> tuple[object, bytes]:
-    # An object or collection column's cell in a 9i OALL8 row (_O9I_OBJECT_CELL):
+    # An object or collection column's cell in a 9i OALL8 row (_OBJECT_IMAGE):
     # None for a NULL value (no image), else an ObjectImage the cursor turns into
     # a DbObject once it has described the type, as thin's (_read_object_column).
     from seerdb.common.dbobject import ObjectImage
 
-    (Cell, Rest) = _O9I_OBJECT_CELL_FROM_O9I(Data)
+    (Cell, Rest) = _OBJECT_IMAGE_FROM_O9I(Data)
     if not Cell['image_length']:
         return (None, Rest)
     return (
@@ -18122,7 +18118,7 @@ def decode_9i_oall8_block_cursor(
     return decode_9i_oall8_cursor_id(Rest)
 
 
-_O9I_OUT_LOB_FROM_O9I = wire_schema.compile_decoder(_O9I_OUT_LOB, _O9I)
+_LOB_OUT_CELL_FROM_O9I = wire_schema.compile_decoder(_LOB_OUT_CELL, _O9I)
 
 
 def _o9i_oall8_block_parts(
@@ -18147,7 +18143,7 @@ def _o9i_oall8_block_parts(
             if Index in Objects:
                 # An object's or a collection's cell, as it went out: its image,
                 # none for a NULL object.
-                (Cell, Rest) = _O9I_OBJECT_CELL_FROM_O9I(Rest)
+                (Cell, Rest) = _OBJECT_IMAGE_FROM_O9I(Rest)
                 OutValues.append(bytes(Cell['image']) if Cell['image_length'] else None)
                 continue
             if Index in Arrays:
@@ -18156,7 +18152,7 @@ def _o9i_oall8_block_parts(
                 continue
             if Index in Lobs and Length != 0xFF:
                 # A NULL comes back as the empty locator, its body all zero.
-                (Cell, Rest) = _O9I_OUT_LOB_FROM_O9I(Rest)
+                (Cell, Rest) = _LOB_OUT_CELL_FROM_O9I(Rest)
                 Locator = bytes(Cell['locator']) if Cell['length'] else b''
                 OutValues.append(Locator if any(Locator[2:]) else None)
                 continue
@@ -18167,11 +18163,11 @@ def _o9i_oall8_block_parts(
                 continue
             if Length == 0xFF:
                 # An OUT bind the block never assigned (a RETURNING ... INTO that
-                # matched no row): 8i's form (_O8I_OUT_UNASSIGNED), 0xFF and the
+                # matched no row): 8i's form (_OUT_UNASSIGNED), 0xFF and the
                 # indicator 3105 -- `ff 210c`, the compact path's `ff 02 0c 21`
                 # (#801). Reading a length and four bytes after it ran into the
                 # status.
-                (_, Rest) = _O8I_OUT_UNASSIGNED_FROM_O9I(Rest)
+                (_, Rest) = _OUT_UNASSIGNED_FROM_O9I(Rest)
                 OutValues.append(None)
                 continue
             # 8i's row cell (_O8I_CELL): the value -- a ub1 length, or 0xFE and
@@ -22291,8 +22287,8 @@ def _lob_read_params(Decode: Callable, Data: bytes, LocatorLength: int) -> bytes
 _OCI11_OER_GIVEN = {'oci_12c': False, 'oci_pre12c': True}
 
 _OCI11_OUT_VALUE_FROM_OCI = wire_schema.compile_decoder(_OCI11_OUT_VALUE, _OCI)
-_OCI11_OUT_NULL_CELL_FROM_OCI = wire_schema.compile_decoder(_OCI11_OUT_NULL_CELL, _OCI)
-_OCI11_OUT_LOB_FROM_OCI = wire_schema.compile_decoder(_OCI11_OUT_LOB, _OCI)
+_OUT_UNASSIGNED_FROM_OCI = wire_schema.compile_decoder(_OUT_UNASSIGNED, _OCI)
+_LOB_OUT_CELL_FROM_OCI = wire_schema.compile_decoder(_LOB_OUT_CELL, _OCI)
 _OCI11_INDICATOR_FROM_OCI = wire_schema.compile_decoder(_OCI11_INDICATOR, _OCI)
 
 _OCI11_RETURN_ITERATION_FROM_OCI = wire_schema.compile_decoder(
@@ -22313,7 +22309,7 @@ def decode_oci11_block(
     indicator: {'_array': True, 'values': the elements' bytes}, an empty one for
     a NULL, as the thin path hands the cursor. An object's or a collection's value,
     at a position in ``Objects``, is the native object cell it went out in
-    (_O9I_OBJECT_CELL), with no indicator behind it: its image, None for a NULL
+    (_OBJECT_IMAGE), with no indicator behind it: its image, None for a NULL
     object (#2463). The rest, its bind prompt (TTI_IOV, the native
     9.2 form's: a 50-byte head, then one direction mask a bind, 0x10 OUT, 0x20
     IN, 0x30 IN OUT), the OUT and IN OUT values behind TTI_RXD -- each a value
@@ -22342,7 +22338,7 @@ def decode_oci11_block(
                 if not Mask & FV2_BIND_OUT:
                     continue
                 if Position in Objects:
-                    (Cell, Rest) = _O9I_OBJECT_CELL_FROM_O9I(Rest)
+                    (Cell, Rest) = _OBJECT_IMAGE_FROM_O9I(Rest)
                     Values.append(
                         bytes(Cell['image']) if Cell['image_length'] else None
                     )
@@ -22352,7 +22348,7 @@ def decode_oci11_block(
                     Elements = []
                     for _ in range(Count):
                         if Rest[:1] == b'\xff':
-                            (_, Rest) = _OCI11_OUT_NULL_CELL_FROM_OCI(Rest)
+                            (_, Rest) = _OUT_UNASSIGNED_FROM_OCI(Rest)
                             Elements.append(b'')
                         else:
                             (Cell, Rest) = _OCI11_OUT_VALUE_FROM_OCI(Rest)
@@ -22365,10 +22361,10 @@ def decode_oci11_block(
                     Values.append(Opened)
                     continue
                 if Position in Lobs:
-                    (Cell, Rest) = _OCI11_OUT_LOB_FROM_OCI(Rest)
+                    (Cell, Rest) = _LOB_OUT_CELL_FROM_OCI(Rest)
                     Value = Cell.get('locator', b'')
                 elif Rest[:1] == b'\xff':
-                    (_, Rest) = _OCI11_OUT_NULL_CELL_FROM_OCI(Rest)
+                    (_, Rest) = _OUT_UNASSIGNED_FROM_OCI(Rest)
                     Value = b''
                 else:
                     (Cell, Rest) = _OCI11_OUT_VALUE_FROM_OCI(Rest)
@@ -24852,7 +24848,7 @@ def _aq_write_payload(Queue, Props, Form: str = '') -> bytes:
         )
     if Queue.payload_type is not None:
         if Form:
-            return _oci11_object_bind_value(Props.payload, _AQ_OBJECT_CELL_FORM[Form])
+            return _oci11_object_bind_value(Props.payload, _OBJECT_IMAGE_FORM[Form])
         return _encode_object_bind_value(Props.payload)
     Payload = Props.payload if Props.payload is not None else b''
     if isinstance(Payload, str):
@@ -24879,8 +24875,8 @@ _NOTIFICATION_STRINGS = (
     'enq_txn_id',
 )
 
-_AQ_PAYLOAD_IMAGE_THIN = wire_schema.compile_encoder(_AQ_PAYLOAD_IMAGE, _THIN)
-_AQ_PAYLOAD_IMAGE_FROM_THIN = wire_schema.compile_decoder(_AQ_PAYLOAD_IMAGE, _THIN)
+_OBJECT_IMAGE_THIN = wire_schema.compile_encoder(_OBJECT_IMAGE, _THIN)
+_OBJECT_IMAGE_FROM_THIN = wire_schema.compile_decoder(_OBJECT_IMAGE, _THIN)
 
 # The native forms' AQ codecs (#2805), by the form a session speaks: OCI 11.2's
 # to 10g and 11g ('oci'), OCI 9.2's to 9.2 ('o9i') and to 8.1.7 ('o8i'). The
@@ -24892,18 +24888,14 @@ _AQ_FORM_CODEC: dict[str, Any] = {
     'o8i': _O8I,
 }
 _AQ_FORMS = ('oci', 'o9i', 'o8i')
-_AQ_PAYLOAD_IMAGE_FROM_FORM = {
-    Form: wire_schema.compile_decoder(_AQ_PAYLOAD_IMAGE, _AQ_FORM_CODEC[Form])
+# A queue's payload in a native form, a RAW or JSON queue's as an object
+# queue's, is the image an object bind carries, both ways (_OBJECT_IMAGE).
+_OBJECT_IMAGE_FORM = {
+    Form: wire_schema.compile_encoder(_OBJECT_IMAGE, _AQ_FORM_CODEC[Form])
     for Form in _AQ_FORMS
 }
-# An object queue's payload in a native form is the cell its object binds
-# carry, both ways (_O9I_OBJECT_CELL).
-_AQ_OBJECT_CELL_FORM = {
-    Form: wire_schema.compile_encoder(_O9I_OBJECT_CELL, _AQ_FORM_CODEC[Form])
-    for Form in _AQ_FORMS
-}
-_AQ_OBJECT_CELL_FROM_FORM = {
-    Form: wire_schema.compile_decoder(_O9I_OBJECT_CELL, _AQ_FORM_CODEC[Form])
+_OBJECT_IMAGE_FROM_FORM = {
+    Form: wire_schema.compile_decoder(_OBJECT_IMAGE, _AQ_FORM_CODEC[Form])
     for Form in _AQ_FORMS
 }
 
@@ -25070,13 +25062,13 @@ def decode_aq_payload(
     if IsObject and Form:
         from seerdb.common.dbobject import ObjectImage
 
-        (Cell, Rest) = _AQ_OBJECT_CELL_FROM_FORM[Form](Data)
+        (Cell, Rest) = _OBJECT_IMAGE_FROM_FORM[Form](Data)
         if not Cell['image_length']:
             return (None, Rest)
         return (ObjectImage(b'', None, None, None, bytes(Cell['image'])), Rest)
     if IsObject:
         return _read_object_column(Data, {})
-    Decode = _AQ_PAYLOAD_IMAGE_FROM_FORM[Form] if Form else _AQ_PAYLOAD_IMAGE_FROM_THIN
+    Decode = _OBJECT_IMAGE_FROM_FORM[Form] if Form else _OBJECT_IMAGE_FROM_THIN
     (Values, Rest) = Decode(Data)
     if not Values['image_length']:
         return (None, Rest)
