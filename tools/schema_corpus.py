@@ -74,8 +74,23 @@ def _wrap(name, decode):
     return recorded
 
 
+_by_function = {}
 for _name in _DECODERS:
-    setattr(tns, _name, _wrap(_name, getattr(tns, _name)))
+    _original = getattr(tns, _name)
+    _by_function[id(_original)] = _wrap(_name, _original)
+    setattr(tns, _name, _by_function[id(_original)])
+# A decoder a named tuple holds, as an OCI execute's preamble forms hold their
+# header's (_OciAll8Form): the tuple was built at import, so it is rebuilt
+# around the wrapped decoder (#2970).
+for _name, _value in list(vars(tns).items()):
+    if isinstance(_value, tuple) and hasattr(_value, '_fields'):
+        _swaps = {
+            field: _by_function[id(held)]
+            for field, held in zip(_value._fields, _value)
+            if id(held) in _by_function
+        }
+        if _swaps:
+            setattr(tns, _name, _value._replace(**_swaps))
 
 
 @pytest.hookimpl(hookwrapper=True)

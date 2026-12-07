@@ -1186,16 +1186,20 @@ ROWS = (
         field_versions=_PRE12,
     ),
     Row(
-        name="native 10g's and 11g's row header",
-        schema='_OCI_RXH',
+        name="native 10g's and 11g's describe",
+        schema='_DESCRIBE_COLUMNS',
         write=_oci_query,
         read=_oci11_query,
         expected=(_QUERY_NAMES_OCI, _QUERY_ROWS_READ, 0),
         field_versions=_PRE12,
-        mismatch=(
-            'the Mirror writes the header of plain rows with _OCI_RXH, and the '
-            'client reads it with _O9I_RXH: the same 50 bytes'
-        ),
+    ),
+    Row(
+        name="native 10g's and 11g's row header",
+        schema='_O9I_RXH',
+        write=_oci_query,
+        read=_oci11_query,
+        expected=(_QUERY_NAMES_OCI, _QUERY_ROWS_READ, 0),
+        field_versions=_PRE12,
     ),
     Row(
         name="native 9i's query reply",

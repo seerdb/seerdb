@@ -2701,7 +2701,7 @@ def test_sqlplus_10_2_gets_the_narrower_describe() -> None:
     # column's post-name block 9 bytes not 13, and the trailer lacks the zero
     # ub4 ahead of its marker (the LOB describe's trailer too).
     from seerdb.common.tns import (
-        _OCI_RXH_FROM_OCI,
+        _O9I_RXH_FROM_O9I,
         _oci_dcb_tail,
         _oci_lob_describe_tail,
         encode_describe_oci,
@@ -2737,8 +2737,8 @@ def test_sqlplus_10_2_gets_the_narrower_describe() -> None:
     assert [names[1] - names[0], names[2] - names[1]] == [61, 59]
     assert (len(wide_tail), len(tail)) == (83, 79)
     # The row header, carrying the column count, four bytes earlier.
-    (rxh, rest) = _OCI_RXH_FROM_OCI(tail[29:])
-    assert (rxh['unpinned_2'], rxh['unpinned_4'], rest) == (0x22, 3, b'')
+    (rxh, rest) = _O9I_RXH_FROM_O9I(tail[29:])
+    assert (rxh['opaque_2'][0], rxh['columns'], rest) == (0x22, 3, b'')
     assert (len(wide_lob), len(lob)) == (33, 29)
 
 
@@ -4771,12 +4771,13 @@ def test_encode_error_oci_matches_the_captured_ora_error() -> None:
 
 def test_oci_dcb_tail_is_column_aware() -> None:
     # The DCB tail carries the column count; the client reads it to parse each
-    # row, so it is load-bearing for a multi-column result (#265, #346).
-    from seerdb.common.tns import _OCI_RXH_FROM_OCI, _oci_dcb_tail
+    # row, so it is load-bearing for a multi-column result (#265, #346). Past
+    # 255 columns too: the count is a ub4 (#2973).
+    from seerdb.common.tns import _O9I_RXH_FROM_O9I, _oci_dcb_tail
 
-    for count in (1, 3):
-        (rxh, rest) = _OCI_RXH_FROM_OCI(_oci_dcb_tail(count)[33:])
-        assert (rxh['unpinned_4'], rest) == (count, b'')
+    for count in (1, 3, 300):
+        (rxh, rest) = _O9I_RXH_FROM_O9I(_oci_dcb_tail(count)[33:])
+        assert (rxh['columns'], rest) == (count, b'')
     # Its `06 01 22` head, which the client cannot do without.
     assert _oci_dcb_tail(2)[33:36] == bytes.fromhex('060122')
 
