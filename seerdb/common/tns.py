@@ -64,6 +64,7 @@ from seerdb.common.schemas import (
     _AQ_MSG_PROPS,
     _AUTH_HEAD,
     _BFILE_BIND,
+    _BFILE_NAMES,
     _CALL_HEAD,
     _CLOSE_CURSORS,
     _CONNECT_HEAD,
@@ -23146,9 +23147,47 @@ def _encode_temporal(Value: datetime.date | BcDate, DataType: int) -> bytes:
     return _encode_date_prefix(Dt.replace(microsecond=0, tzinfo=None))
 
 
-# The fixed block a BFILE locator carries between its length and the directory
-# name. Captured from 23ai, identical for every BFILE (#1102).
-_BFILE_LOCATOR_FIXED = bytes.fromhex('000108080000000100000000000000')
+# The fixed head a BFILE locator carries between its length and the names.
+# Captured from 23ai, identical for every BFILE (#1102). The zero byte the
+# capture showed after it is the high byte of the directory name's length
+# (#2993).
+_BFILE_LOCATOR_HEAD = bytes.fromhex('0001080800000001000000000000')
+_BFILE_NAMES_THIN = wire_schema.compile_encoder(_BFILE_NAMES, _THIN)
+_BFILE_NAMES_FROM_THIN = wire_schema.compile_decoder(_BFILE_NAMES, _THIN)
+
+
+def encode_bfile_names(Directory: str, Filename: str) -> bytes:
+    """A BFILE locator's names, as _BFILE_NAMES writes them: each after a
+    big-endian ub2 of its length, so up to 65535 bytes (#2993)."""
+    Dir = Directory.encode('ascii')
+    File = Filename.encode('ascii')
+    if len(Dir) > 0xFFFF or len(File) > 0xFFFF:
+        raise DataError('a BFILE directory or file name is too long')
+    return _BFILE_NAMES_THIN(
+        {
+            'directory_length': len(Dir),
+            'directory': Dir,
+            'file_length': len(File),
+            'file': File,
+        }
+    )
+
+
+def decode_bfile_names(Data: bytes) -> tuple[str, str] | None:
+    """The directory and file name at the start of ``Data``, as _BFILE_NAMES
+    reads them, or None when they don't fit in it or aren't ASCII (#2993)."""
+    try:
+        (Names, _) = _BFILE_NAMES_FROM_THIN(Data)
+    except IndexError:
+        return None
+    if len(Names['directory']) < Names['directory_length'] or (
+        len(Names['file']) < Names['file_length']
+    ):
+        return None
+    try:
+        return (Names['directory'].decode('ascii'), Names['file'].decode('ascii'))
+    except UnicodeDecodeError:
+        return None
 
 
 _LOBOPS_FILE_KINDS = {
@@ -23163,23 +23202,12 @@ def encode_bfile_locator(Directory: str, Filename: str) -> bytes:
     """A BFILE locator naming ``Directory`` and ``Filename`` (#1102).
 
     The form 23ai sends, and the inverse of the client's reader: a ub2 of
-    everything after it, the fixed block, then the two names each with a ub1
-    length, separated by a zero byte::
+    everything after it, the fixed head, then the two names, each after a ub2
+    of its length (#2993)::
 
-        00 35 | 000108080000000100000000000000 | 0f 'PYO_MISSING_DIR' | 00 | 14 'pyo_missing_file.txt'
+        00 35 | 0001080800000001000000000000 | 000f 'PYO_MISSING_DIR' | 0014 'pyo_missing_file.txt'
     """
-    Dir = Directory.encode('ascii')
-    File = Filename.encode('ascii')
-    if len(Dir) > 255 or len(File) > 255:
-        raise DataError('a BFILE directory or file name is longer than 255 bytes')
-    Body = (
-        _BFILE_LOCATOR_FIXED
-        + bytes([len(Dir)])
-        + Dir
-        + bytes([0])
-        + bytes([len(File)])
-        + File
-    )
+    Body = _BFILE_LOCATOR_HEAD + encode_bfile_names(Directory, Filename)
     return len(Body).to_bytes(2, 'big') + Body
 
 
@@ -23187,28 +23215,15 @@ def decode_bfile_locator(Locator: bytes) -> tuple[str, str] | None:
     """The directory and file name a BFILE locator carries, or None (#1102).
 
     The Mirror needs no state to answer a FILE_* call: the names travel in the
-    locator the client sends back. They are anchored on the fixed block rather
+    locator the client sends back. They are anchored on the fixed head rather
     than a fixed offset, because a locator arrives in more than one framing --
     as fetched it opens with its own ub2 inner length, while a client's LOBOPS
-    request sends it from the fixed block onward.
+    request sends it from the fixed head onward.
     """
-    at = Locator.find(_BFILE_LOCATOR_FIXED)
+    at = Locator.find(_BFILE_LOCATOR_HEAD)
     if at < 0:
         return None
-    pos = at + len(_BFILE_LOCATOR_FIXED)
-    try:
-        DirLen = Locator[pos]
-        DirEnd = pos + 1 + DirLen
-        FileLen = Locator[DirEnd + 1]
-        FileEnd = DirEnd + 2 + FileLen
-        if FileEnd > len(Locator):
-            return None
-        return (
-            Locator[pos + 1 : DirEnd].decode('ascii'),
-            Locator[DirEnd + 2 : FileEnd].decode('ascii'),
-        )
-    except (IndexError, UnicodeDecodeError):
-        return None
+    return decode_bfile_names(Locator[at + len(_BFILE_LOCATOR_HEAD) :])
 
 
 def encode_value(

@@ -162,34 +162,14 @@ class LOB:
         return parts[1] if parts else None
 
     def _parse_bfile_locator(self) -> tuple[str, str] | None:
-        # BFILE locator wire format (43+ bytes):
-        #   ub2 BE  inner_length      offset 0..1
-        #   16 bytes  flags / metadata
-        #   ub1     dir_name_length   offset 17
-        #   N bytes dir_name (ASCII)
-        #   ub1 0x00
-        #   ub1     filename_length
-        #   M bytes filename (ASCII)
-        # Anchored by parsing the two length-prefixed ASCII strings.
-        if not self.is_file or len(self.raw) < 19:
+        # A BFILE locator: a ub2 of the length of what follows, a fixed head of
+        # 14 bytes, then the directory and the file name, each after a ub2 of
+        # its length, read with the schema the Mirror writes them with (#2993).
+        from seerdb.common.tns import decode_bfile_names
+
+        if not self.is_file:
             return None
-        try:
-            DirLen = self.raw[17]
-            DirStart = 18
-            DirEnd = DirStart + DirLen
-            if DirEnd + 1 >= len(self.raw):
-                return None
-            Directory = self.raw[DirStart:DirEnd].decode('ascii')
-            # next byte is a 0x00 separator, then the filename length
-            FileLen = self.raw[DirEnd + 1]
-            FileStart = DirEnd + 2
-            FileEnd = FileStart + FileLen
-            if FileEnd > len(self.raw):
-                return None
-            Filename = self.raw[FileStart:FileEnd].decode('ascii')
-            return (Directory, Filename)
-        except (UnicodeDecodeError, IndexError):
-            return None
+        return decode_bfile_names(self.raw[_BFILE_NAMES_OFFSET:])
 
     @property
     def content_size(self) -> int:
@@ -315,26 +295,15 @@ class LOB:
         server's own locator header and are kept verbatim: a locator built from
         scratch is answered ``ORA-22275: invalid LOB locator specified``, because
         what makes a locator valid is that the server minted it. Each name rides
-        behind a ub2 length (the same bytes ``_parse_bfile_locator`` reads as a
-        zero separator plus a ub1, which is all a name under 256 bytes needs).
+        behind a ub2 length, as the Mirror writes them (#2993).
         """
-        self._require_file('setfilename()')
-        Dir = directory.encode('ascii')
-        File = filename.encode('ascii')
-        if len(Dir) > 0xFFFF or len(File) > 0xFFFF:
-            from seerdb.common.exceptions import DataError
+        from seerdb.common.tns import encode_bfile_names
 
-            raise DataError('a BFILE directory or file name is too long')
+        self._require_file('setfilename()')
         # `raw` opens with the ub2 length of everything after it, so the header
-        # to keep is that prefix plus the 16 fixed bytes, and the prefix is
-        # recomputed for the new names.
-        Body = (
-            self.raw[2:_BFILE_NAMES_OFFSET]
-            + len(Dir).to_bytes(2, 'big')
-            + Dir
-            + len(File).to_bytes(2, 'big')
-            + File
-        )
+        # to keep is what follows that prefix up to the names, and the prefix
+        # is recomputed for the new names.
+        Body = self.raw[2:_BFILE_NAMES_OFFSET] + encode_bfile_names(directory, filename)
         self.raw = len(Body).to_bytes(2, 'big') + Body
 
     def fileexists(self) -> bool:

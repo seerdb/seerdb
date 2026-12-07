@@ -4935,10 +4935,12 @@ server minted it. Each name rides behind a **ub2** length:
 ^ub2    ^14 fixed bytes -- kept                     ^ub2  dir              ^ub2  file
 ```
 
-(Read the other way round, a ub2 under 256 is a zero byte then a ub1, which is
-how the locator *reader* walks it — the same bytes either way for any name
-shorter than 256.) The names start at offset **16** counted from the start of
-the locator as fetched.
+Both ends read and write the names this way, from one schema (`_BFILE_NAMES`,
+#2993). The readers took each length as a zero byte then a ub1, the same bytes
+only for a name shorter than 256. The names start at offset **16** counted from
+the start of the locator as fetched. The Mirror finds them after the 14 fixed
+bytes instead, because a LOBOPS request sends the locator without its inner
+length.
 
 This replaced an earlier server-side PL/SQL helper
 (`DBMS_LOB.FILEOPEN`/`LOADBLOBFROMFILE`), removing its `CREATE PROCEDURE`

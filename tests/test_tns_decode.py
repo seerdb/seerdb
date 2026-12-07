@@ -9093,3 +9093,51 @@ class Oall8NineLobCellCharsetTest(unittest.TestCase):
         self.assertEqual((Lob.charset, Rest), (AL16UTF16_CHARSET, b'rest'))
         (Plain, _) = _o9i_oall8_lob_cell(TNS_TYPE_CLOB, Cell)
         self.assertIsNone(Plain.charset)
+
+
+class TestBfileLocatorNames(unittest.TestCase):
+    """A BFILE locator's names, each after a ub2 of its length, as the client
+    and the Mirror both write and read them (#2993). The client wrote a ub2 and
+    the Mirror read a byte, so a name of 256 bytes or more was misread."""
+
+    LONG = 'f' * 300 + '.txt'
+
+    def test_the_mirror_reads_a_long_name_the_client_writes(self):
+        from seerdb.common.lob import LOB
+        from seerdb.common.tns import decode_bfile_locator, encode_bfile_locator
+        from seerdb.common.tns_consts import TNS_TYPE_BFILE
+
+        lob = LOB(TNS_TYPE_BFILE, encode_bfile_locator('PYO_DIR', 'f.txt'))
+        lob.setfilename('PYO_DIR', self.LONG)
+        self.assertEqual(decode_bfile_locator(lob.raw), ('PYO_DIR', self.LONG))
+        # And from a LOBOPS request, which sends it from the fixed head on.
+        self.assertEqual(decode_bfile_locator(lob.raw[2:]), ('PYO_DIR', self.LONG))
+
+    def test_the_client_reads_a_long_name_the_mirror_writes(self):
+        from seerdb.common.lob import LOB
+        from seerdb.common.tns import encode_bfile_locator
+        from seerdb.common.tns_consts import TNS_TYPE_BFILE
+
+        lob = LOB(TNS_TYPE_BFILE, encode_bfile_locator('PYO_DIR', self.LONG))
+        self.assertEqual((lob.directory_name, lob.filename), ('PYO_DIR', self.LONG))
+
+    def test_a_short_name_is_written_as_before(self):
+        # Under 256 bytes, the bytes are the ones 23ai sends (#1102).
+        from seerdb.common.tns import encode_bfile_locator
+
+        self.assertEqual(
+            encode_bfile_locator('PYO_MISSING_DIR', 'pyo_missing_file.txt').hex(),
+            '0035000108080000000100000000000000'
+            + '0f'
+            + b'PYO_MISSING_DIR'.hex()
+            + '0014'
+            + b'pyo_missing_file.txt'.hex(),
+        )
+
+    def test_a_locator_cut_short_has_no_names(self):
+        from seerdb.common.tns import decode_bfile_locator, encode_bfile_locator
+
+        whole = encode_bfile_locator('PYO_DIR', 'f.txt')
+        for cut in (len(whole) - 1, len(whole) - 6, 17):
+            with self.subTest(cut=cut):
+                self.assertIsNone(decode_bfile_locator(whole[:cut]))
