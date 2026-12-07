@@ -112,7 +112,6 @@ from seerdb.common.schemas import (
     _LTXID,
     _MARKER,
     _NATIVE_BIND,
-    _NATIVE_REEXECUTE,
     _NOTIFICATION,
     _NOTIFY,
     _O3LOGON_CALL,
@@ -467,6 +466,7 @@ from seerdb.common.tns_consts import (
     TNS_FUNC_END_USER_SECURITY_CTX,
     TNS_FUNC_PIPELINE_BEGIN,
     TNS_FUNC_PIPELINE_END,
+    TNS_FUNC_REEXECUTE,
     TNS_FUNC_SESSION_STATE,
     TNS_FUNC_SET_END_TO_END_ATTR,
     TNS_FUNC_SET_SCHEMA,
@@ -5510,7 +5510,7 @@ def parse_reexecute(
     """
     if len(payload) < 3 or payload[0] != TTI_FUN:
         raise InterfaceError('not a re-execute')
-    (fields, rest) = _EXEC_BY_CURSOR_FROM_THIN(payload)
+    (fields, rest) = _EXEC_BY_CURSOR_FROM_THIN(payload, {'has_options_2': True})
     (cursor, iterations) = (fields['cursor'], fields['iterations'])
     (options, options_2) = (fields['options'], fields['options_2'])
     bind_rows: list = []
@@ -13894,11 +13894,11 @@ def parse_exec_by_cursor_oci(payload: bytes, types: list[int]) -> tuple[int, lis
     entry of ``types`` -- the TNS types of the binds that came in with a value,
     in order. sqlplus fetches SERVEROUTPUT's lines this way, DBMS_OUTPUT.
     GET_LINES re-executed for each batch after the first: the thin execute by
-    cursor's fields (_EXEC_BY_CURSOR) at fixed width, its option words zero,
+    cursor's fields (_EXEC_BY_CURSOR) at fixed width, both option words, zero,
     then an RXD row of the values."""
     if len(payload) < 20 or payload[1] != TTI_EXEC:
         raise InterfaceError('not an OCI TTI_EXEC')
-    (fields, rest) = _EXEC_BY_CURSOR_FROM_OCI(payload)
+    (fields, rest) = _EXEC_BY_CURSOR_FROM_OCI(payload, {'has_options_2': True})
     cursor = fields['cursor']
     if not types:
         return cursor, []
@@ -17321,12 +17321,17 @@ def encode_9i_oall8_dml(
     return _encode_9i_oall8(Seq, Sql, StmtType, Binds or [], Batch, BatchErrors)
 
 
-_NATIVE_REEXECUTE_OCI = wire_schema.compile_encoder(_NATIVE_REEXECUTE, _OCI)
+_EXEC_BY_CURSOR_OCI = wire_schema.compile_encoder(_EXEC_BY_CURSOR, _OCI)
 
 
 def _native_reexecute(Seq: int, Cursor: int, Values: list[bytes], Wide: bool) -> bytes:
-    Head = _NATIVE_REEXECUTE_OCI(
+    # A cached cursor's re-execute on the native form (#2535), as OCI 9.2 and
+    # 11.2 re-execute a statement handle: the call's head, then the bind values
+    # behind TTI_RXD -- no SQL, no bind descriptors, and nothing behind the head
+    # for a statement without binds. ``Wide`` is OCI 11.2's second option word.
+    Head = _EXEC_BY_CURSOR_OCI(
         {
+            'function': TNS_FUNC_REEXECUTE,
             'seq': Seq & 0xFF,
             'token_number': None,
             'cursor': Cursor,
