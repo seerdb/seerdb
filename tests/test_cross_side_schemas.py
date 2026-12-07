@@ -40,7 +40,7 @@ from typing import Any
 from unittest import mock
 
 from seerdb.client.connection import Xid
-from seerdb.common import tns, wire_schema
+from seerdb.common import schemas, tns, wire_schema
 from seerdb.common.datatypes import TempLob
 from seerdb.common.tns_consts import (
     AL32UTF8_CHARSET,
@@ -85,7 +85,7 @@ from seerdb.server.auth import make_challenge
 def _schema_names() -> set[str]:
     return {
         name
-        for (name, annotation) in tns.__annotations__.items()
+        for (name, annotation) in schemas.__annotations__.items()
         if annotation in (wire_schema.Schema, 'wire_schema.Schema')
     }
 

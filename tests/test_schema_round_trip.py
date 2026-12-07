@@ -5,7 +5,7 @@
 
 A schema (seerdb/common/wire_schema.py) says what a message carries once, and
 compile_encoder / compile_decoder build both directions from it with a codec.
-So for every schema in seerdb/common/tns.py, in every codec, encoding a set of
+So for every schema in seerdb/common/schemas.py, in every codec, encoding a set of
 field values and decoding the bytes must give the same values back, at each
 field version where a codec's framing changes. tns.py compiles many schemas in
 one direction only; this compiles both, here.
@@ -25,7 +25,7 @@ import re
 import unittest
 from typing import Any
 
-from seerdb.common import tns, wire_schema
+from seerdb.common import schemas, tns, wire_schema
 from seerdb.common.tns_consts import (
     FIELD_VERSION_11_2,
     FIELD_VERSION_12_1,
@@ -89,10 +89,10 @@ CONTRACTS = {'_AUTH_HEAD': _auth_head, '_O9I_IOV': _o9i_iov, '_ALL8': _all8}
 
 
 def _schemas() -> dict[str, wire_schema.Schema]:
-    # Every module-level `name: wire_schema.Schema = (...)` in tns.py.
+    # Every module-level `name: wire_schema.Schema = (...)` in schemas.py.
     return {
-        name: getattr(tns, name)
-        for name, annotation in tns.__annotations__.items()
+        name: getattr(schemas, name)
+        for name, annotation in schemas.__annotations__.items()
         if annotation in (wire_schema.Schema, 'wire_schema.Schema')
     }
 
@@ -466,7 +466,7 @@ def _given(record: dict) -> dict:
 def round_trip(record: dict) -> tuple[bytes, dict, dict]:
     """A corpus record decoded, encoded again, and the new bytes decoded:
     (bytes again, values, values again)."""
-    schema = getattr(tns, record['schema'])
+    schema = getattr(schemas, record['schema'])
     codec = getattr(tns, record['codec'])
     data = bytes.fromhex(record['consumed'])
     given = _given(record)
@@ -485,7 +485,7 @@ def round_trip(record: dict) -> tuple[bytes, dict, dict]:
 
 def _field_at(record: dict, offset: int) -> tuple:
     # The top-level field whose bytes hold `offset` in the recorded message.
-    schema = getattr(tns, record['schema'])
+    schema = getattr(schemas, record['schema'])
     codec = getattr(tns, record['codec'])
     data = bytes.fromhex(record['consumed'])
     dec = tns._DECODE_FIELD_VERSION.set(record['fv'])
