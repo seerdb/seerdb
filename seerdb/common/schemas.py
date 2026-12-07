@@ -196,20 +196,21 @@ _OS_PID_MTS: wire_schema.Schema = (
 # write_bytes_with_two_lengths: a ub4 count, then the bytes with their own
 # length when there are any), and a ub4 of flags. The client's piggybacks
 # carry them, and so do the server's session-state pairs (`_RPA_TAIL`), where
-# the flags are the keyword, and a 23ai column's annotations
-# (`_DCB_ANNOTATIONS`).
-_PIG_KV_PAIR: wire_schema.Schema = (
+# the flags are the keyword, a 23ai column's annotations
+# (`_DCB_ANNOTATIONS`), and a login's OSESSKEY and AUTH and their pre-10g
+# replies (`_AUTH_HEAD`, `_PRE10_AUTH_REPLY`).
+_KEY_VALUE_PAIR: wire_schema.Schema = (
     ('n4', 'key_length'),
     ('when', 'key_length', (('value', 'key'),)),
     ('n4', 'value_length'),
     ('when', 'value_length', (('value', 'value'),)),
-    ('n4', 'pair_flags'),
+    ('n4', 'flags'),
 )
 
 
 # The return-parameters block's (TTI_RPA) three fields after its al8o4l words
 # (#1141): the transaction id (al8txl), raw bytes behind their length; the
-# session-state pairs, a count and `_PIG_KV_PAIR`s -- 11g reports a
+# session-state pairs, a count and `_KEY_VALUE_PAIR`s -- 11g reports a
 # CURRENT_SCHEMA change as two, the name under keyword 168 and its id under
 # 169; and 10g's change-notification registration, raw bytes behind their
 # length, which 9.2 predates and doesn't send (#2768). The caller passes
@@ -218,7 +219,7 @@ _RPA_TAIL: wire_schema.Schema = (
     ('n4', 'transaction_length'),
     ('bytes', 'transaction', 'transaction_length'),
     ('n4', 'pair_count'),
-    ('each', 'pairs', 'pair_count', _PIG_KV_PAIR),
+    ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR),
     (
         'when',
         'has_registration',
@@ -479,7 +480,7 @@ _LONG_CELL: wire_schema.Schema = (
 
 # A 23ai column's annotation map (fv >= 23.1 EXT 3, #89, #1082): a ub4 that
 # is 1 when the column has annotations and 0 when it has none, which ends the
-# map; then a byte, the number of pairs, a byte, each pair as a `_PIG_KV_PAIR`
+# map; then a byte, the number of pairs, a byte, each pair as a `_KEY_VALUE_PAIR`
 # (the key, the value, a ub4 of flags), and a trailing ub4 of flags. 23ai
 # sends 01, 0x10, the count and 0x16 for one, two and three pairs alike
 # (captured); what the two bytes mean is not known, and python-oracledb skips
@@ -493,7 +494,7 @@ _DCB_ANNOTATIONS: wire_schema.Schema = (
             ('u8', 'annotations_lead'),
             ('n4', 'annotation_count'),
             ('u8', 'annotation_pairs_lead'),
-            ('each', 'annotations', 'annotation_count', _PIG_KV_PAIR),
+            ('each', 'annotations', 'annotation_count', _KEY_VALUE_PAIR),
             ('n4', 'annotation_flags'),
         ),
     ),
@@ -745,7 +746,7 @@ _PIGGYBACK_HEAD: wire_schema.Schema = (
 # writes them and the Mirror reads them (decode_client_piggyback). The head
 # stays out of them: its token is read by the field version, which the value
 # kind's chunking would then follow too, and the encoders write values past 252
-# bytes at the default. Their key-value pairs are `_PIG_KV_PAIR`.
+# bytes at the default. Their key-value pairs are `_KEY_VALUE_PAIR`.
 # SET_END_TO_END_ATTR (135, #183): two pointers no field is sent for, the flags
 # naming the attributes this flush changes, a (changed, length) header per
 # attribute slot, then the value of each one set. The execution context id and
@@ -811,7 +812,7 @@ _PIG_APP_CONTEXT: wire_schema.Schema = (
     ('n4', 'flags'),
     ('when', 'has_namespace_pad', (('pad', 1),)),
     ('value', 'namespace'),
-    ('each', 'entries', 'count', _PIG_KV_PAIR),
+    ('each', 'entries', 'count', _KEY_VALUE_PAIR),
 )
 
 
@@ -821,7 +822,7 @@ _PIG_ALTER_SESSION: wire_schema.Schema = (
     ('n4', 'flags'),
     ('ptr', 'pairs_present'),
     ('n4', 'count'),
-    ('each', 'pairs', 'count', _PIG_KV_PAIR),
+    ('each', 'pairs', 'count', _KEY_VALUE_PAIR),
 )
 
 
@@ -1020,20 +1021,11 @@ _LOB_READ_REPLY: wire_schema.Schema = (
 # part of the count (#2249). Oracle 8i's OSESSKEY and OAUTH (#2284) are this
 # head at the 8i codec's widths, the count a ub4 alone, and their pairs these;
 # the replies an RPA, a ub2 pair count and the pairs (`_PRE10_AUTH_REPLY`).
-# 9i's are this head thin-coded, the user raw (#2342). Not
-# on the wire, so
-# given to the decoder: whether a 23ai OAUTH carries its has-user pointer (thin
-# only, detected by its first byte), and whether the user is length-prefixed
-# (thin from 12.1, OCI always) or raw.
-_AUTH_PAIR: wire_schema.Schema = (
-    ('n4', 'key_length'),
-    ('when', 'key_length', (('value', 'key'),)),
-    ('n4', 'value_length'),
-    ('when', 'value_length', (('value', 'value'),)),
-    ('n4', 'flags'),
-)
-
-
+# 9i's are this head thin-coded, the user raw (#2342). Each pair is a
+# `_KEY_VALUE_PAIR`. Not on the wire, so given to the decoder: whether a
+# 23ai OAUTH carries its has-user pointer (thin only, detected by its first
+# byte), and whether the user is length-prefixed (thin from 12.1, OCI always)
+# or raw.
 _AUTH_HEAD: wire_schema.Schema = (
     ('const', bytes([TTI_FUN])),
     ('u8', 'subtype'),
@@ -1868,7 +1860,7 @@ _OER_TAIL: wire_schema.Schema = (
 _PRE10_AUTH_REPLY: wire_schema.Schema = (
     ('const', bytes([TTI_RPA])),
     ('n2', 'pair_count'),
-    ('each', 'pairs', 'pair_count', _AUTH_PAIR),
+    ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR),
 )
 
 
@@ -3010,9 +3002,12 @@ _O8I_PARSE: wire_schema.Schema = (
 )
 
 
-# TTI_OPEN's reply, `08` and the cursor, and TTI_TXEN's, `08` and a ub4 2,
-# each before the call's end.
-_O9I_RPA_UB4: wire_schema.Schema = (('const', bytes([TTI_RPA])), ('n4', 'value'))
+# Return parameters that are one ub4: TTI_RPA (`08`) and the value. 9i's
+# TTI_OPEN replies with the cursor and TTI_TXEN with 2, each before the
+# call's end; a two-phase commit's change of state with the state the branch
+# is left in (#131); an AQ array operation with its count of messages, the
+# rest of its reply behind it (`_AQ_ARRAY_HEAD`).
+_RPA_UB4: wire_schema.Schema = (('const', bytes([TTI_RPA])), ('n4', 'value'))
 
 
 # The ALL7's RPA: a count, then that many ub4s, the SCN and 0.
@@ -3203,12 +3198,6 @@ _TPC_CONTEXT_REPLY: wire_schema.Schema = (
     ('n4', 'app_value'),
     ('n2', 'context_length'),
     ('bytes', 'context', 'context_length'),
-)
-
-
-_TPC_STATE_REPLY: wire_schema.Schema = (
-    ('const', bytes([TTI_RPA])),
-    ('n4', 'state'),
 )
 
 
@@ -3553,17 +3542,11 @@ _AQ_DEQ_HEAD: wire_schema.Schema = (
 )
 
 
-# An array operation's return: the count of messages, then each one's
-# properties (when present, behind a byte python-oracledb passes over), its
-# recipients, the payload (when present), and its message ids -- an array
+# An array operation's return: the count of messages (`_RPA_UB4`), then each
+# one's properties (when present, behind a byte python-oracledb passes over),
+# its recipients, the payload (when present), and its message ids -- an array
 # enqueue's are every message's, concatenated -- with the extensions' length
 # and the output acknowledgement.
-_AQ_ARRAY_COUNT: wire_schema.Schema = (
-    ('const', bytes([TTI_RPA])),
-    ('n4', 'num_iters'),
-)
-
-
 _AQ_ARRAY_HEAD: wire_schema.Schema = (
     ('n2', 'has_props'),
     ('when', 'has_props', (('u8', 'props_byte'), *_AQ_MSG_PROPS)),

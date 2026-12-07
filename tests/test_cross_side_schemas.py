@@ -1369,7 +1369,6 @@ ONE_SIDED = {
     # signature -- and messages whose other half only the tests run.
     '_AC_REPLAY_CONTEXT',
     '_AQ_ARRAY_CALL',
-    '_AQ_ARRAY_COUNT',
     '_AQ_ARRAY_ENQ_HEAD',
     '_AQ_ARRAY_ENQ_ITEM',
     '_AQ_ARRAY_HEAD',
@@ -1390,12 +1389,12 @@ ONE_SIDED = {
     '_OCI11_APP_CONTEXT',
     '_OS_PID_MTS',
     '_PIG_END_USER_SEC',
+    '_RPA_UB4',
     '_SESS_RET',
     '_SESS_SIGNATURE',
     '_SUBSCRIBE_REPLY',
     '_TPC_CHANGE_STATE',
     '_TPC_CONTEXT_REPLY',
-    '_TPC_STATE_REPLY',
     # The Mirror's alone: what it reads from clients other than seerdb --
     # ojdbc14's O3LOGON, python-oracledb's piggybacks, sqlplus's LOB locators
     # -- and what it writes to them alone: the short status tail Oracle sends

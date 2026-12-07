@@ -716,9 +716,9 @@ class TestDecode(unittest.TestCase):
         # Two messages: one with its properties (and an extension) and a
         # payload, one with neither.
         from seerdb.common.tns import (
-            _AQ_ARRAY_COUNT_THIN,
             _AQ_ARRAY_HEAD_THIN,
             _AQ_ARRAY_TAIL_THIN,
+            _RPA_UB4_THIN,
         )
         from seerdb.common.tns_consts import TNS_AQ_ARRAY_DEQ
 
@@ -735,7 +735,7 @@ class TestDecode(unittest.TestCase):
         first = self._props(has_props=1, props_byte=0, num_recipients=0, has_payload=1)
         second = {'has_props': 0, 'num_recipients': 0, 'has_payload': 0}
         reply = (
-            _AQ_ARRAY_COUNT_THIN({'num_iters': 2})
+            _RPA_UB4_THIN({'value': 2})
             + _AQ_ARRAY_HEAD_THIN(first)
             + self._image(b'one')
             + tail(bytes(range(16)))
@@ -752,15 +752,15 @@ class TestDecode(unittest.TestCase):
     def test_decode_array_enq_msgids(self):
         # An array enqueue's ids come back concatenated, one per message sent.
         from seerdb.common.tns import (
-            _AQ_ARRAY_COUNT_THIN,
             _AQ_ARRAY_HEAD_THIN,
             _AQ_ARRAY_TAIL_THIN,
+            _RPA_UB4_THIN,
         )
         from seerdb.common.tns_consts import TNS_AQ_ARRAY_ENQ
 
         ids = bytes(range(32))
         reply = (
-            _AQ_ARRAY_COUNT_THIN({'num_iters': 1})
+            _RPA_UB4_THIN({'value': 1})
             + _AQ_ARRAY_HEAD_THIN(
                 {'has_props': 0, 'num_recipients': 0, 'has_payload': 0}
             )
