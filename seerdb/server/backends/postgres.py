@@ -6302,9 +6302,16 @@ def _iot_primary_key(sql: str) -> tuple[str, list[str]] | None:
 
 
 def _urowid_expression(pk_columns: list[str]) -> str:
-    """The SQL rendering an IOT row's logical rowid from its primary key."""
+    """The SQL rendering an IOT row's logical rowid from its primary key: '*'
+    and the key's base64, in the form a client renders a UROWID's bytes in --
+    unpadded, on one line. PostgreSQL's base64 pads with '=' and breaks its
+    lines every 76 characters; described as a UROWID (#2986), the value came
+    back without them, and bound back it matched no row."""
     key = ', '.join(pk_columns)
-    return f"('*' || encode(convert_to(ROW({key})::text, 'UTF8'), 'base64'))"
+    return (
+        "('*' || rtrim(replace(encode(convert_to(ROW("
+        f"{key})::text, 'UTF8'), 'base64'), chr(10), ''), '='))"
+    )
 
 
 _IS_CREATE_TABLE = re.compile(
@@ -11453,6 +11460,10 @@ _LOB_CALL_ITEM = re.compile(
 )
 # The ROWID pseudo-column as its rule writes it (_rowid_sub, _DUAL_ROWID).
 _ROWID_CALL_ITEM = re.compile(r'sys\s*\.\s*ora_rowid\s*\(', re.IGNORECASE)
+# An index-organized table's ROWID as _urowid_expression writes it (#2986).
+_UROWID_EXPRESSION_ITEM = re.compile(
+    r"\(\s*'\*'\s*\|\|\s*rtrim\s*\(\s*replace\s*\(\s*encode\s*\(", re.IGNORECASE
+)
 # An IntervalYM bind as the translation writes it (_translate_binds).
 _INTERVALYM_BIND_ITEM = re.compile(r'make_interval\(months => %\(\w+\)s\)')
 # A call that gives a YEAR TO MONTH, which PostgreSQL describes as its base
@@ -11758,6 +11769,13 @@ def _item_type(item: str) -> int | None:
         close = _matching_paren(item, rowid.end() - 1)
         if close < len(item) and _ITEM_ALIAS.fullmatch(item[close + 1 :].strip()):
             return TNS_TYPE_RID
+        return None
+    if _UROWID_EXPRESSION_ITEM.match(item):
+        # An index-organized table's ROWID, as _urowid_expression writes it:
+        # text here, a UROWID to Oracle (#2986).
+        close = _matching_paren(item, 0)
+        if close < len(item) and _ITEM_ALIAS.fullmatch(item[close + 1 :].strip()):
+            return TNS_TYPE_UROWID
         return None
     call = _LOB_CALL_ITEM.match(item)
     if call is None:
@@ -21232,15 +21250,13 @@ class PostgresBackend:
                 'invalid datatype: VECTOR needs the pgvector extension',
                 ora_code=ORA_INVALID_DATATYPE,
             )
-        # Register / forget an index-organized table, and render ROWID on one from
-        # its primary key before the generic rewrite turns ROWID into ctid.
+        # Register / forget an index-organized table.
         iot = _iot_primary_key(sql)
         if iot is not None:
             self._iot_pk[iot[0]] = iot[1]
         dropped = _DROP_TABLE_NAME.match(sql)
         if dropped is not None:
             self._iot_pk.pop(_bare_table(dropped.group(1)), None)
-        sql = _ruled('iot-rowid', self._rewrite_iot_rowid(sql), sql)
         # INVISIBLE / VISIBLE columns (#1195): the attribute comes out of the DDL
         # and goes to the catalog; a MODIFY that only changes it has nothing left
         # to run. An INSERT with no column list and a `SELECT *` name only the
@@ -21266,6 +21282,10 @@ class PostgresBackend:
         # dialect rewrite reshapes it (#532).
         is_ddl = _IS_DDL.match(sql) is not None
         original = sql
+        # ROWID on an index-organized table, from its primary key, before the
+        # generic rewrite turns ROWID into ctid. After `original`, which keeps
+        # the ROWID the describe names the column by (#2986).
+        sql = _ruled('iot-rowid', self._rewrite_iot_rowid(sql), sql)
         self._require_package_owner(sql)
         # Translate Oracle SQL to PostgreSQL's dialect (#500/#502/#503) — DDL
         # column types, CREATE PROCEDURE/FUNCTION → PL/pgSQL, then the function /
@@ -24173,8 +24193,8 @@ class PostgresBackend:
                 columns.append(_intervalym_column_meta(desc.name))
             elif domain == TNS_TYPE_DATE:
                 columns.append(_date_column_meta(desc.name))
-            elif domain == TNS_TYPE_RID:
-                columns.append(_rowid_column_meta(desc.name))
+            elif domain in (TNS_TYPE_RID, TNS_TYPE_UROWID):
+                columns.append(_rowid_column_meta(desc.name, domain))
             elif (
                 vector := self._vector_column(cursor.pgresult, i, desc.type_code)
             ) is not None:
