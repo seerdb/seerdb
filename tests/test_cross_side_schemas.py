@@ -42,6 +42,7 @@ from unittest import mock
 from seerdb.client.connection import Xid
 from seerdb.common import schemas, tns, wire_schema
 from seerdb.common.datatypes import TempLob
+from seerdb.common.lob import LOB
 from seerdb.common.tns_consts import (
     AL32UTF8_CHARSET,
     FIELD_VERSION_9_2,
@@ -65,6 +66,7 @@ from seerdb.common.tns_consts import (
     TNS_SESSION_STATE_EXPLICIT_BOUNDARY,
     TNS_SESSION_STATE_REQUEST_BEGIN,
     TNS_TPC_TXN_START,
+    TNS_TYPE_BFILE,
     TNS_TYPE_BLOB,
     TNS_TYPE_CLOB,
     TNS_TYPE_LONG,
@@ -216,6 +218,21 @@ _RELEASE_9204 = 0x09204000
 _PRE10 = (FIELD_VERSION_9_2,)
 _PRE12 = (FIELD_VERSION_10_2, FIELD_VERSION_11_2)
 _FROM12 = (FIELD_VERSION_12_1, FIELD_VERSION_23_1, FIELD_VERSION_23_4)
+# A BFILE's file name past 255 bytes, which a name's length byte can't count.
+_LONG_FILENAME = 'f' * 300 + '.txt'
+
+
+def _bfile_names(locator: bytes) -> tuple[str | None, str | None]:
+    # The names the client reads from a BFILE locator it was sent.
+    lob = LOB(TNS_TYPE_BFILE, locator)
+    return (lob.directory_name, lob.filename)
+
+
+def _renamed_bfile() -> bytes:
+    # The locator the client sends back once a BFILE points elsewhere.
+    lob = LOB(TNS_TYPE_BFILE, tns.encode_bfile_locator('PYO_DIR', 'f.txt'))
+    lob.setfilename('PYO_OTHER_DIR', _LONG_FILENAME)
+    return lob.raw
 
 
 _BLOB = bytes(range(10)) * 30
@@ -1373,6 +1390,24 @@ ROWS = (
         read=lambda reply: tns.decode_kv(reply, 1, [], {}),
         expected=([(b'AUTH_VFR_DATA', bytes(range(256)) * 2)], b''),
         field_versions=_PRE12 + _FROM12,
+    ),
+    # A BFILE locator's names (#2993): the Mirror mints a locator the client
+    # reads, and the client renames a BFILE whose names the Mirror reads.
+    Row(
+        name='a BFILE locator the Mirror mints',
+        schema='_BFILE_NAMES',
+        write=lambda: tns.encode_bfile_locator('PYO_DIR', _LONG_FILENAME),
+        read=_bfile_names,
+        expected=('PYO_DIR', _LONG_FILENAME),
+        field_versions=(FIELD_VERSION_23_4,),
+    ),
+    Row(
+        name='a BFILE locator the client renames',
+        schema='_BFILE_NAMES',
+        write=_renamed_bfile,
+        read=tns.decode_bfile_locator,
+        expected=('PYO_OTHER_DIR', _LONG_FILENAME),
+        field_versions=(FIELD_VERSION_23_4,),
     ),
 )
 

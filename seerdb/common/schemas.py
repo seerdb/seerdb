@@ -1893,6 +1893,18 @@ _LOB_LOCATOR_FIELD: wire_schema.Schema = (
 )
 
 
+# A BFILE locator's directory and file name, after its fixed head, each after
+# a big-endian ub2 of its length (#2993). Both ends read and write them from
+# here: the client when it points a BFILE elsewhere and reads one's names, the
+# Mirror when it mints one and reads a FILE_* call's.
+_BFILE_NAMES: wire_schema.Schema = (
+    ('be2', 'directory_length'),
+    ('bytes', 'directory', 'directory_length'),
+    ('be2', 'file_length'),
+    ('bytes', 'file', 'file_length'),
+)
+
+
 # What a TTI_LOBOPS reply leads with: the RPA token, then the locator as the
 # server now sees it, as a locator field (§14.4). The same in every dialect.
 _LOB_LOCATOR_REPLY: wire_schema.Schema = (
