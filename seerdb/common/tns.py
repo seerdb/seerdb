@@ -1663,6 +1663,14 @@ class _O8iCodec(_OciCodec):
     chr = staticmethod(_ThinCodec.chr)
 
     @staticmethod
+    def long(data: bytes | None) -> bytes:
+        # A LONG / LONG RAW cell, chunked however short, in 64-byte chunks with
+        # ub1 lengths, as 11.2.0.2 sends sqlplus 8.1.7 one; NULL a bare zero.
+        if data is None:
+            return b'\x00'
+        return _OciCodec._chunked(data, _O8I_LONG_CHUNK)
+
+    @staticmethod
     def read_chr(data: bytes) -> tuple[bytes, bytes]:
         # Text as thin reads it, which 8.1.7 writes as before 12.1: a ub1
         # length, or 0xFE and chunks with ub1 lengths, to a zero one; a
@@ -3373,7 +3381,11 @@ _O8I_NULL_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_NULL_CELL, _O8I)
 # header, its vectors empty, and each cell's trailer.
 _O7_RXH_O8I = wire_schema.compile_encoder(_O7_RXH, _O8I)
 _O7_VECTORS_O8I = wire_schema.compile_encoder(_O7_VECTORS, _O8I)
-_O8I_NULL_CELL_O8I = wire_schema.compile_encoder(_O8I_NULL_CELL, _O8I)
+_O8I_CELL_O8I = wire_schema.compile_encoder(_O8I_CELL, _O8I)
+_O8I_LONG_CELL_O8I = wire_schema.compile_encoder(_O8I_LONG_CELL, _O8I)
+_O8I_LOB_CELL_O8I = wire_schema.compile_encoder(_O8I_LOB_CELL, _O8I)
+_O8I_ROWID_CELL_O8I = wire_schema.compile_encoder(_O8I_ROWID_CELL, _O8I)
+_O8I_UROWID_CELL_O8I = wire_schema.compile_encoder(_O8I_UROWID_CELL, _O8I)
 _O8I_LONG_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_LONG_CELL, _O8I)
 _O8I_LOB_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_LOB_CELL, _O8I)
 _O8I_ROWID_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_ROWID_CELL, _O8I)
@@ -15007,59 +15019,100 @@ _O8I_NULL_INDICATOR = 0xFFFF
 
 
 def _o8i_cell(value: object, col: ColumnMeta, slot: int | None = None) -> bytes:
-    # A row's cell to sqlplus 8.1.7 (_O8I_CELL, #2770): the value as 8i frames
-    # it, then the trailer; NULL an empty value and the indicator -1, as
-    # 11.2.0.2 sends it. A LOB's is 8i's LOB cell (_O8I_LOB_CELL): the
-    # locator's length, a ub4, and the locator, the Mirror's own, then the
-    # trailer; a NULL one the length at zero and the indicator -1.
+    # A row's cell to sqlplus 8.1.7 (#2770), in the schema seerdb's 8i client
+    # reads it with (#2970), each ending on the indicator, -1 for NULL, and
+    # the return code:
+    # - a value as 8i frames it (_O8I_CELL); NULL an empty value, as 11.2.0.2
+    #   sends it;
+    # - a LOB the locator's length, a ub4, and the locator, the Mirror's own
+    #   (_O8I_LOB_CELL); a NULL one the length at zero; a BFILE its locator,
+    #   naming the file;
+    # - a LONG chunked however short (_O8I_LONG_CELL);
+    # - a ROWID and a UROWID in 8i's forms (_O8I_ROWID_CELL, _O8I_UROWID_CELL,
+    #   #2975), as 8.1.7 writes them.
     indicator = _O8I_NULL_INDICATOR if value is None else 0
-    trailer = _O8I_NULL_CELL_O8I({'indicator': indicator, 'return_code': 0})
+    trailer = {'indicator': indicator, 'return_code': 0}
     (carried, carried_col) = _carried_cell(value, col)
     if carried_col.data_type in (TNS_TYPE_CLOB, TNS_TYPE_BLOB):
-        return (
-            encode_lob_locator_oci(
-                carried,
+        locator = (
+            b''
+            if carried is None
+            else _oci_lob_locator_cell(
                 carried_col.data_type == TNS_TYPE_CLOB,
                 carried_col.csfrm == _CSFRM_NCHAR,
-                slot,
+                slot=slot,
+                byte_size=_oci_lob_byte_size(
+                    carried, carried_col.data_type == TNS_TYPE_CLOB
+                ),
             )
-            + trailer
+        )
+        return _O8I_LOB_CELL_O8I(
+            {'length': len(locator), 'locator': locator, **trailer}
         )
     if carried_col.data_type in (TNS_TYPE_LONG, TNS_TYPE_LONGRAW):
         return _o8i_long_cell(carried)
-    if value is None:
-        return b'\x00' + trailer
-    return _o8i_bare_cell(value, col) + trailer
+    if col.data_type == TNS_TYPE_BFILE:
+        bfile = (
+            encode_bfile_locator(value.directory, value.filename)
+            if isinstance(value, BFile)
+            else b''
+        )
+        return _O8I_LOB_CELL_O8I({'length': len(bfile), 'locator': bfile, **trailer})
+    if col.data_type == TNS_TYPE_RID:
+        return _O8I_ROWID_CELL_O8I(_o8i_rowid_fields(value) | trailer)
+    if col.data_type == TNS_TYPE_UROWID:
+        urowid = _urowid_payload(value)
+        return _O8I_UROWID_CELL_O8I(
+            {'length': len(urowid), 'urowid': urowid, **trailer}
+        )
+    payload = (
+        b''
+        if value is None
+        else value_payload(_national_wire_value(value, col), col.data_type)[0]
+    )
+    return _O8I_CELL_O8I({'value': payload, **trailer})
+
+
+# The byte that leads a ROWID cell's rowid, 0 for NULL.
+_O8I_ROWID_PRESENT = 0x0E
+
+
+def _o8i_rowid_fields(value: object) -> dict:
+    # A ROWID's fields at 8i's fixed widths (_O8I_ROWID_FIELDS); NULL none.
+    if value is None or value == '':
+        return {'size': 0}
+    from seerdb.common.types import string_to_rowid
+
+    (obj, file, block, row) = string_to_rowid(str(value))
+    return {
+        'size': _O8I_ROWID_PRESENT,
+        'rowid_object': obj,
+        'rowid_file': file,
+        'rowid_block': block,
+        'rowid_slot': row,
+    }
 
 
 # A LONG or LONG RAW cell to sqlplus 8.1.7 (_O8I_LONG_CELL, #2770), as
 # 11.2.0.2 sends it: the value chunked however short, in 64-byte chunks with
-# ub1 lengths after a 0xFE and up to a zero-length chunk, then the indicator
-# and the return code; NULL a bare zero, the indicator -1 and return code
-# 1405, ORA-01405's (captured).
+# ub1 lengths after a 0xFE and up to a zero-length chunk (the 8i codec's
+# `long`), then the indicator and the return code; NULL a bare zero, the
+# indicator -1 and return code 1405, ORA-01405's (captured).
 _O8I_LONG_CHUNK = 64
 _O8I_NULL_LONG_RETURN_CODE = 1405
 
 
 def _o8i_long_cell(value: object) -> bytes:
     if value is None:
-        return b'\x00' + _O8I_NULL_CELL_O8I(
+        return _O8I_LONG_CELL_O8I(
             {
+                'value': None,
                 'indicator': _O8I_NULL_INDICATOR,
                 'return_code': _O8I_NULL_LONG_RETURN_CODE,
             }
         )
     data = value.encode('utf-8') if isinstance(value, str) else bytes(cast(Any, value))
-    chunks = b''.join(
-        bytes([len(data[at : at + _O8I_LONG_CHUNK])]) + data[at : at + _O8I_LONG_CHUNK]
-        for at in range(0, len(data), _O8I_LONG_CHUNK)
-    )
-    return (
-        bytes([TNS_LONG_LENGTH_INDICATOR])
-        + chunks
-        + b'\x00'
-        + _O8I_NULL_CELL_O8I({'indicator': 0, 'return_code': 0})
-    )
+    return _O8I_LONG_CELL_O8I({'value': data, 'indicator': 0, 'return_code': 0})
 
 
 def _o8i_bare_cell(value: object, col: ColumnMeta, slot: int | None = None) -> bytes:
@@ -25440,30 +25493,33 @@ def encode_urowid_value(Value: object) -> bytes:
     printable rowid: the ``*``-prefixed base64 form of a logical rowid, or the
     18-character form of a physical one held in a UROWID column; ``None`` (or
     empty) is a zero count (NULL)."""
+    # A large UROWID (an index-organized table's rowid) rides chunked, like a
+    # LONG value: a single ub1 length cannot carry 253+ bytes and would collide
+    # with the 0xFE / 0xFF markers (#904, _UROWID_CELL).
+    return _urowid_cell(_urowid_payload(Value))
+
+
+def _urowid_payload(Value: object) -> bytes:
+    # A UROWID's bytes, its type tag and body; empty for NULL.
     if Value is None or Value == '':
-        return _urowid_cell(b'')
+        return b''
     Text = str(Value)
     if Text.startswith('*'):
         Body = Text[1:]  # drop the leading '*'
         Raw = base64.b64decode(Body + '=' * (-len(Body) % 4))
-        Payload = bytes([_UROWID_LOGICAL_TAG]) + Raw
-    else:
-        # A physical rowid: object (ub4), partition / file (ub2), block (ub4),
-        # slot (ub2), big-endian, after its tag (#1087).
-        from seerdb.common.types import string_to_rowid
+        return bytes([_UROWID_LOGICAL_TAG]) + Raw
+    # A physical rowid: object (ub4), partition / file (ub2), block (ub4),
+    # slot (ub2), big-endian, after its tag (#1087).
+    from seerdb.common.types import string_to_rowid
 
-        (Obj, File, Block, Slot) = string_to_rowid(Text)
-        Payload = (
-            bytes([_UROWID_PHYSICAL_TAG])
-            + Obj.to_bytes(4, 'big')
-            + File.to_bytes(2, 'big')
-            + Block.to_bytes(4, 'big')
-            + Slot.to_bytes(2, 'big')
-        )
-    # A large UROWID (an index-organized table's rowid) rides chunked, like a
-    # LONG value: a single ub1 length cannot carry 253+ bytes and would collide
-    # with the 0xFE / 0xFF markers (#904, _UROWID_CELL).
-    return _urowid_cell(Payload)
+    (Obj, File, Block, Slot) = string_to_rowid(Text)
+    return (
+        bytes([_UROWID_PHYSICAL_TAG])
+        + Obj.to_bytes(4, 'big')
+        + File.to_bytes(2, 'big')
+        + Block.to_bytes(4, 'big')
+        + Slot.to_bytes(2, 'big')
+    )
 
 
 def _urowid_cell(Payload: bytes) -> bytes:
@@ -25933,14 +25989,6 @@ def encode_value(
         return encode_long_value_thin(Value)
     if Value is None:
         return bytes([0])
-    if DataType == TNS_TYPE_REF:
-        # An object REF (#119/#494) rides as a plain DALC of its opaque locator
-        # bytes; the type identity travels in the describe, not the value.
-        return Codec.value(getattr(Value, 'bytes', b''))
-    if DataType == TNS_TYPE_INTERVALDS and isinstance(Value, datetime.timedelta):
-        return Codec.value(encode_token_interval_ds(Value))
-    if DataType == TNS_TYPE_INTERVALYM and isinstance(Value, IntervalYM):
-        return Codec.value(encode_token_interval_ym(Value))
     if DataType in (TNS_TYPE_CLOB, TNS_TYPE_BLOB, TNS_TYPE_JSON, TNS_TYPE_VECTOR):
         # A thin CLOB / BLOB / JSON / VECTOR value is delivered as an opaque
         # locator; the content follows over TTI_LOBOPS (#413). JSON content is the
@@ -25959,36 +26007,54 @@ def encode_value(
         # A non-numeric value for this type falls through to the branches below
         # rather than raising -- bind leniency is deliberate here.
         return encode_sb4(int(Value))
+    (Payload, Text) = value_payload(Value, DataType)
+    # Text and RAW are framed as text, chunked past the single-byte length as
+    # the negotiated field version has it; the rest as a value.
+    return Codec.chr(Payload) if Text else Codec.value(cast(bytes, Payload))
+
+
+def value_payload(Value: object, DataType: int) -> tuple[bytes | str, bool]:
+    """A non-NULL value's bytes as a length-framed cell carries them, and
+    whether they are text or RAW: what :func:`encode_value` frames, for a
+    type without framing of its own (#2970). An 8i row's cell writes them
+    with its schema (_O8I_CELL)."""
+    if DataType == TNS_TYPE_REF:
+        # An object REF (#119/#494) rides as a plain DALC of its opaque locator
+        # bytes; the type identity travels in the describe, not the value.
+        return (getattr(Value, 'bytes', b''), False)
+    if DataType == TNS_TYPE_INTERVALDS and isinstance(Value, datetime.timedelta):
+        return (encode_token_interval_ds(Value), False)
+    if DataType == TNS_TYPE_INTERVALYM and isinstance(Value, IntervalYM):
+        return (encode_token_interval_ym(Value), False)
     if DataType == TNS_TYPE_BOOLEAN:
         # Native SQL BOOLEAN (23ai): a one-byte value, 0x01 for TRUE and 0x00 for
         # FALSE, which the client reads by its last byte (Data[-1] != 0). This must
         # come before the bool branch below — a bool encoded as a NUMBER would make
         # FALSE (NUMBER 0 -> 0x80) read back as TRUE.
-        return Codec.value(bytes([1 if Value else 0]))
+        return (bytes([1 if Value else 0]), False)
     if isinstance(Value, bool):
         # No 11g BOOLEAN type; a bool is a NUMBER 0/1 (bool is an int subclass, so
         # match it before the int branch would silently swallow it).
-        return Codec.value(encode_token_num(int(Value)))
+        return (encode_token_num(int(Value)), False)
     if isinstance(Value, (int, float)):
         # A BINARY_FLOAT / BINARY_DOUBLE column carries the IEEE-754 value in
         # Oracle's order-preserving form, not base-100 NUMBER.
         if DataType == TNS_TYPE_BDOUBLE:
-            return Codec.value(encode_token_binary_double(float(Value)))
+            return (encode_token_binary_double(float(Value)), False)
         if DataType == TNS_TYPE_BFLOAT:
-            return Codec.value(encode_token_binary_float(float(Value)))
-        return Codec.value(encode_token_num(Value))
+            return (encode_token_binary_float(float(Value)), False)
+        return (encode_token_num(Value), False)
     if isinstance(Value, Decimal):
         # NUMBER via the exact base-100 Decimal encoder: high-precision values
         # (beyond float's ~15 significant digits) round-trip unchanged.
-        return Codec.value(encode_token_decimal(Value))
+        return (encode_token_decimal(Value), False)
     if isinstance(Value, (datetime.date, BcDate)):
         # datetime is a date subclass, so this covers both; the column's data_type
         # decides DATE / TIMESTAMP / TIMESTAMPTZ width.
-        return Codec.value(_encode_temporal(Value, DataType))
+        return (_encode_temporal(Value, DataType), False)
     if isinstance(Value, (str, bytes)):
-        # A VARCHAR2 / RAW column value: length-prefixed data, chunked when it
-        # exceeds the single-byte length, honouring the negotiated field version.
-        return Codec.chr(Value)
+        # A VARCHAR2 / RAW column value.
+        return (Value, True)
     raise NotSupportedError(
         f'no wire encoding for a column value of type {type(Value).__name__}'
     )
