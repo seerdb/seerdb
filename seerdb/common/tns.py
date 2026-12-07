@@ -3213,13 +3213,18 @@ _O9I_IOV: wire_schema.Schema = (
 # of the rowid after it (a ub2 at 42: SELECT ... FOR UPDATE sends the 13-byte
 # rowid of the row it locks). Its other bytes are kept as they come: pointers and
 # fields no capture has explained. Read from every live 9.2 row stream the decode
-# tests hold.
+# tests hold. The 10g and 11g native form's rows, plain rows and row images alike
+# (#2518, #2466), lead with the same header, the Mirror's to sqlplus too, but
+# 8 is 0 there and a ub2 at 10, 0 from 9i, carries a value of its own: 100 when
+# seerdb's native form asked for 100 rows, 1 to sqlplus's execute, 5 to a fetch;
+# what it counts is unpinned (#2970).
 _O9I_RXH: wire_schema.Schema = (
     ('const', bytes([TTI_RXH])),
     ('u8', 'flags'),
     ('bytes', 'opaque_2', 2),
     ('n4', 'columns'),
-    ('n4', 'rows_asked'),
+    ('n2', 'rows_asked'),
+    ('n2', 'unpinned_10'),
     ('bytes', 'opaque_12', 14),
     ('n2', 'vector_length'),
     ('bytes', 'opaque_28', 14),
@@ -3575,7 +3580,6 @@ _ROWID_CELL_OCI = wire_schema.compile_encoder(_ROWID_CELL, _OCI)
 _ROWID_CELL_FROM_THIN = wire_schema.compile_decoder(_ROWID_CELL, _THIN)
 _DCB_COLUMN_THIN = wire_schema.compile_encoder(_DCB_COLUMN, _THIN)
 _DCB_COLUMN_OCI = wire_schema.compile_encoder(_DCB_COLUMN, _OCI)
-_DCB_COLUMN_FROM_OCI = wire_schema.compile_decoder(_DCB_COLUMN, _OCI)
 _DCB_COLUMN_FROM_THIN = wire_schema.compile_decoder(_DCB_COLUMN, _THIN)
 _LONG_CELL_THIN = wire_schema.compile_encoder(_LONG_CELL, _THIN)
 _LONG_CELL_OCI = wire_schema.compile_encoder(_LONG_CELL, _OCI)
@@ -3597,6 +3601,7 @@ _REFCURSOR_OUT_FROM_THIN = wire_schema.compile_decoder(_REFCURSOR_OUT, _THIN)
 _DESCRIBE_BODY_THIN = wire_schema.compile_encoder(_DESCRIBE_BODY, _THIN)
 _DESCRIBE_BODY_FROM_THIN = wire_schema.compile_decoder(_DESCRIBE_BODY, _THIN)
 _DESCRIBE_COLUMNS_OCI = wire_schema.compile_encoder(_DESCRIBE_COLUMNS, _OCI)
+_DESCRIBE_COLUMNS_FROM_OCI = wire_schema.compile_decoder(_DESCRIBE_COLUMNS, _OCI)
 
 
 def _describe_trailer_values(*, oci: bool, mdbz: int = 0) -> dict:
@@ -12571,59 +12576,34 @@ def _oci_version_trailer(release: int) -> bytes:
     return release.to_bytes(4, 'big')[:3][::-1] + _OCI_VERSION_CAPS
 
 
-# The OCI row header (TTI_RXH) that leads the rows: 50 bytes, the token and its
-# flags then single bytes at fixed offsets, the rest zero. The query describe's
+# The row header (_O9I_RXH) that leads the rows to sqlplus: the query describe's
 # tail, a fetch batch and a LOB-locator fetch each carry one with values of its
-# own. Their meaning is unpinned: offset 4 is the describe's column count, and
-# reads 2 in the fetch's and 1 in the LOB fetch's; the describe's `06 01 22`
-# head is byte-identical in the 11g, 21c and 23ai replies (differential
-# capture, 2026-09-07) and the client draws ORA-03113 if it is zeroed (§36,
-# §39.2). Reduced to these from live replies (#265, #351, #405).
-_OCI_RXH: wire_schema.Schema = (
-    ('const', bytes([TTI_RXH])),
-    ('u8', 'flags'),
-    ('u8', 'unpinned_2'),
-    ('u8', 'unpinned_3'),
-    ('u8', 'unpinned_4'),
-    ('pad', 5),
-    ('u8', 'unpinned_10'),
-    ('pad', 39),
-)
-_OCI_RXH_OCI = wire_schema.compile_encoder(_OCI_RXH, _OCI)
-_OCI_RXH_FROM_OCI = wire_schema.compile_decoder(_OCI_RXH, _OCI)
-
-
-def _oci_rxh_of(
-    unpinned_2: int, unpinned_3: int, unpinned_4: int, unpinned_10: int
-) -> bytes:
-    if _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2:
-        # sqlplus 9.2's (_O9I_RXH, #2770): 11.2.0.2 writes 06 where 10.2 has
-        # 0 behind the 0x22 an execute's rows open with, and the rows asked, 1
-        # as 11.2.0.2 sends them for an execute's first batch.
-        return _O9I_RXH_TO_O9I(
-            {
-                'flags': 0x01,
-                'opaque_2': bytes(
-                    [unpinned_2, _O9I_RXH_EXECUTE if unpinned_2 == 0x22 else 0]
-                ),
-                'columns': unpinned_4,
-                'rows_asked': 1,
-                'opaque_12': bytes(14),
-                'vector_length': 0,
-                'opaque_28': bytes(14),
-                'rowid_length': 0,
-                'opaque_44': bytes(6),
-                'vector': b'',
-                'rowid': b'',
-            }
-        )
-    return _OCI_RXH_OCI(
+# own, the rest zero. Their meaning is unpinned: the columns are the describe's
+# column count, and read 2 in the fetch's and 1 in the LOB fetch's; the
+# describe's `06 01 22` head is byte-identical in the 11g, 21c and 23ai replies
+# (differential capture, 2026-09-07) and the client draws ORA-03113 if it is
+# zeroed (§36, §39.2). Reduced to these from live replies (#265, #351, #405).
+def _oci_rxh_of(opaque_2: int, opaque_3: int, columns: int, unpinned_10: int) -> bytes:
+    nine = _ENCODE_FIELD_VERSION.get() < FIELD_VERSION_10_2
+    if nine:
+        # sqlplus 9.2's (#2770): 11.2.0.2 writes 06 where 10.2 has 0 behind the
+        # 0x22 an execute's rows open with, and the rows asked, 1 as 11.2.0.2
+        # sends them for an execute's first batch.
+        opaque_3 = _O9I_RXH_EXECUTE if opaque_2 == 0x22 else 0
+    return _O9I_RXH_TO_O9I(
         {
             'flags': 0x01,
-            'unpinned_2': unpinned_2,
-            'unpinned_3': unpinned_3,
-            'unpinned_4': unpinned_4,
-            'unpinned_10': unpinned_10,
+            'opaque_2': bytes([opaque_2, opaque_3]),
+            'columns': columns,
+            'rows_asked': 1 if nine else 0,
+            'unpinned_10': 0 if nine else unpinned_10,
+            'opaque_12': bytes(14),
+            'vector_length': 0,
+            'opaque_28': bytes(14),
+            'rowid_length': 0,
+            'opaque_44': bytes(6),
+            'vector': b'',
+            'rowid': b'',
         }
     )
 
@@ -14905,7 +14885,7 @@ def parse_describe_oci(body: bytes) -> str:
 
 def _oci_dcb_tail(numcols: int) -> bytes:
     # The describe's trailer (_DESCRIBE_TRAILER), then the row header the
-    # inline row follows (_OCI_RXH), carrying the column count. sqlplus 9.2's
+    # inline row follows (_O9I_RXH), carrying the column count. sqlplus 9.2's
     # describe ends with its own (_O9I_DESCRIBE, #2770); sqlplus 8.1.7's
     # row header is 8i's, flags 0x22 as an execute's.
     if _OCI_8I_SESSION.get():
@@ -15099,6 +15079,7 @@ def _o9i_fetch_rxh(columns: int) -> bytes:
             'opaque_2': bytes([0x22, _O9I_RXH_EXECUTE]) if by_all8 else b'\x02\x00',
             'columns': columns,
             'rows_asked': 1,
+            'unpinned_10': 0,
             'opaque_12': bytes(14) if by_all8 else b'\x00\x00\x00\x01' + bytes(10),
             'vector_length': 0,
             'opaque_28': bytes(14),
@@ -15980,10 +15961,10 @@ def encode_version_reply(banner: bytes, version_no: int) -> bytes:
 
 def _decode_describe_oci(payload: bytes) -> list[dict]:
     # The describe encode_describe_oci writes, read back by its own schema
-    # (_DCB_COLUMN) at the session's field version: the thin client cannot parse
-    # it, so the tests prove the layout holds together this way, and sqlplus is
-    # the wire conformance check (#265). sqlplus 10.2's preamble length is a
-    # ub1, and its columns carry no uds flags (#1764).
+    # (_DESCRIBE_COLUMNS) at the session's field version: the thin client cannot
+    # parse it, so the tests prove the layout holds together this way, and
+    # sqlplus is the wire conformance check (#265). sqlplus 10.2's preamble
+    # length is a ub1, and its columns carry no uds flags (#1764).
     field_version = _DECODE_FIELD_VERSION.get()
     if payload[:1] != bytes([TTI_DCB]):
         raise DataError('not an OCI describe')
@@ -15991,17 +15972,11 @@ def _decode_describe_oci(payload: bytes) -> list[dict]:
         body = payload[2 + payload[1] :]
     else:
         body = payload[5 + int.from_bytes(payload[1:5], 'little') :]
-    count = int.from_bytes(body[4:8], 'little')
     given = {
         'oci_12c': field_version >= FIELD_VERSION_12_1,
         'has_uds': field_version >= FIELD_VERSION_11_2,
     }
-    rest = body[8:]
-    columns = []
-    for _ in range(count):
-        (column, rest) = _DCB_COLUMN_FROM_OCI(rest, given)
-        columns.append(column)
-    return columns
+    return _DESCRIBE_COLUMNS_FROM_OCI(body, given)[0]['columns']
 
 
 # --- OCI LONG / LONG RAW row value (#407) ---
@@ -24617,13 +24592,10 @@ def decode_oci11_describe(Data: bytes) -> tuple[list[dict], bytes]:
             Body = Data[5 + int.from_bytes(_oci_fixed(Data[1:5], 4, 'n4'), 'little') :]
         else:
             Body = Data[2 + _oci_fixed(Data[1:2], 1, 'u8')[0] :]
-        Count = int.from_bytes(_oci_fixed(Body[4:8], 4, 'n4'), 'little')
-        Rest = Body[8:]
-        Columns = []
-        Given = _OCI11_DESCRIBE_GIVEN if Eleven else _OCI10_DESCRIBE_GIVEN
-        for _ in range(Count):
-            (Column, Rest) = _DCB_COLUMN_FROM_OCI(Rest, Given)
-            Columns.append(Column)
+        (Describe, Rest) = _DESCRIBE_COLUMNS_FROM_OCI(
+            Body, _OCI11_DESCRIBE_GIVEN if Eleven else _OCI10_DESCRIBE_GIVEN
+        )
+        Columns = Describe['columns']
         (_, Rest) = _DESCRIBE_TRAILER_FROM_OCI(
             Rest, {'has_flags': True, 'has_query_key': Eleven}
         )
@@ -24686,7 +24658,7 @@ def decode_oci11_rows(
     Rows: list = []
     Last = PrevRow
     try:
-        (_, Rest) = _OCI_RXH_FROM_OCI(Data)
+        (_, Rest) = _O9I_RXH_FROM_O9I(Data)
         while Rest[:1] == bytes([TTI_RXD]):
             (Image, Rest) = _OCI.read_value(Rest[1:])
             Last = _oci11_row_image(bytes(Image), Columns)

@@ -18,6 +18,7 @@ from seerdb.client._conn_logic import temp_lobs_available
 from seerdb.client.connection import OracleConnect
 from seerdb.common.exceptions import DatabaseError, Truncated
 from seerdb.common.tns import (
+    _ENCODE_FIELD_VERSION,
     _encode_oer,
     decode_create_temp_reply,
     decode_create_temp_response,
@@ -141,8 +142,14 @@ class TestTheCreateTempsReplyFrom121(unittest.TestCase):
         # InternalError, its ORA code lost; it reads the status as below 12.1.
         Conn = OracleConnect()
         Conn.field_version = FIELD_VERSION_23_4
+        # The status as a 23.4 server writes it, with the 12.1 fields.
+        Token = _ENCODE_FIELD_VERSION.set(FIELD_VERSION_23_4)
+        try:
+            Failed = _encode_oer(1, 1652, 0, b'ORA-01652: no temp')
+        finally:
+            _ENCODE_FIELD_VERSION.reset(Token)
         with self.assertRaises(DatabaseError) as Ctx:
-            Conn._created_temp_lob(_encode_oer(1, 1652, 0, b'ORA-01652: no temp'))
+            Conn._created_temp_lob(Failed)
         self.assertEqual(Ctx.exception.code, 1652)
         reply = bytes.fromhex(_REPLIES_FROM_121[2][1])
         self.assertEqual(Conn._created_temp_lob(reply), reply[3:41])
