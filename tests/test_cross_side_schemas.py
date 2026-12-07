@@ -467,6 +467,19 @@ def _o8i_query(reply: bytes) -> tuple[list, list, int]:
     return ([c['column_name'] for c in columns], rows, status['code'])
 
 
+def _o8i_column(data_type: int, values: list) -> Callable[[], bytes]:
+    # A one-column query's reply to sqlplus 8.1.7, a row per value.
+    return lambda: tns.encode_query_response_oci(
+        [_column(b'C', data_type, 4000)], [(value,) for value in values], sequence=1
+    )
+
+
+def _o8i_cells(reply: bytes) -> list:
+    # The one column's cells of an 8i reply, a LOB as True: its locator is the
+    # Mirror's own.
+    return [True if hasattr(cell, 'raw') else cell for (cell,) in _o8i_query(reply)[1]]
+
+
 def _o7_rows(cells: list[list[bytes]]) -> bytes:
     # A 9i fetch's rows and the end of the fetch after them.
     rows = tns.encode_o7_rows(cells, len(cells[0]), len(cells))
@@ -1219,17 +1232,49 @@ ROWS = (
         o8i=True,
     ),
     Row(
-        name="8i's cell trailer",
-        schema='_O8I_NULL_CELL',
-        write=_oci_query,
-        read=_o8i_query,
-        expected=(_QUERY_NAMES, _QUERY_ROWS_READ, 0),
+        name="8i's cells",
+        schema='_O8I_CELL',
+        write=_o8i_column(TNS_TYPE_VARCHAR, ['ab', 'x' * 100, None]),
+        read=_o8i_cells,
+        expected=['ab', 'x' * 100, None],
         field_versions=_PRE10,
         o8i=True,
-        mismatch=(
-            'the Mirror writes a cell as its value, then the indicator and '
-            'return code (_O8I_NULL_CELL); the client reads it whole (_O8I_CELL)'
-        ),
+    ),
+    Row(
+        name="8i's LONG cells",
+        schema='_O8I_LONG_CELL',
+        write=_o8i_column(TNS_TYPE_LONG, [_LONG, None]),
+        read=_o8i_cells,
+        expected=[_LONG, None],
+        field_versions=_PRE10,
+        o8i=True,
+    ),
+    Row(
+        name="8i's LOB cells",
+        schema='_O8I_LOB_CELL',
+        write=_o8i_column(TNS_TYPE_BLOB, [b'ab', None]),
+        read=_o8i_cells,
+        expected=[True, None],
+        field_versions=_PRE10,
+        o8i=True,
+    ),
+    Row(
+        name="8i's ROWID cells",
+        schema='_O8I_ROWID_CELL',
+        write=_o8i_column(TNS_TYPE_RID, [_ROWID, None]),
+        read=_o8i_cells,
+        expected=[_ROWID, None],
+        field_versions=_PRE10,
+        o8i=True,
+    ),
+    Row(
+        name="8i's UROWID cells",
+        schema='_O8I_UROWID_CELL',
+        write=_o8i_column(TNS_TYPE_UROWID, [_UROWID, _ROWID, None]),
+        read=_o8i_cells,
+        expected=[_UROWID, _ROWID, None],
+        field_versions=_PRE10,
+        o8i=True,
     ),
     Row(
         name="8i's bind prompt",
