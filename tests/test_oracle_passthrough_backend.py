@@ -39,6 +39,28 @@ def test_a_release_packs_by_its_own_layout():
     assert pack_release('23.0.0.0.0') == 0x17000000
 
 
+def test_a_column_with_no_declared_size_takes_the_upstream_length():
+    # 11.2 describes an index-organized table's UROWID with its rowids'
+    # longest, 31, and a CLOB with 372; the description has no size for
+    # either, and the Mirror described the defaults, 292 and 4000, so sqlplus
+    # showed the UROWID 389 wide (#2985). A declared size still wins.
+    from seerdb.client.cursor import _column_description
+    from seerdb.server.backends.passthrough import _to_column_meta
+
+    def described(**col: object) -> object:
+        return _to_column_meta(
+            _column_description({'column_name': 'C', 'null_ok': 1, **col})
+        )
+
+    urowid = described(data_type=208, data_length=31)
+    assert (urowid.data_type, urowid.data_length) == (208, 31)
+    assert described(data_type=112, data_length=372).data_length == 372
+    assert described(data_type=1, data_length=40, max_size=10).data_length == 40
+    # A plain 7-tuple carries no length: the Mirror's default stands.
+    plain = ('C', seerdb.DB_TYPE_UROWID, None, None, None, None, True)
+    assert _to_column_meta(plain).data_length == 0
+
+
 def test_a_bfile_binds_upstream_by_the_locator_its_names_make():
     # The Mirror hands a bound-back BFILE over as its names (#2510); upstream it
     # binds as the locator BFILENAME returns for them, the same bytes from 11g

@@ -1599,7 +1599,11 @@ def _to_column_meta(desc: tuple) -> ColumnMeta:
         # A BFILE describes with charset 0 / csfrm 0 too: it carries the two
         # names, not character data (#1102).
         csfrm = 0
-    byte_size = internal_size or display_size or 0
+    # A type with no declared size has no PEP 249 size either; its length is
+    # the upstream describe's, which the description carries aside. Without
+    # it the Mirror described the type's default: a UROWID 292 where 11.2
+    # gave its table's 31, and sqlplus showed the column 389 wide (#2985).
+    byte_size = internal_size or display_size or getattr(desc, '_buffer_size', 0) or 0
     if csfrm == 2:
         # National char (NCHAR / NVARCHAR2): UTF-16BE in AL16UTF16. data_length is
         # the byte buffer (internal_size), max_size the declared character length.
