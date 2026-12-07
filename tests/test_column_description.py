@@ -154,6 +154,14 @@ class TestColumnDescription(unittest.TestCase):
         self.assertIsNone(fi.vector_format)
         self.assertIsNone(fi.vector_dimensions)
 
+    def test_the_buffer_length_is_carried_aside(self):
+        # A UROWID has no declared size, so PEP 249 gives it none; the
+        # describe's buffer length rides on the entry, not in the 7-tuple, for
+        # a passthrough Mirror to describe the column with (#2985).
+        fi = self.d(data_type=208, data_length=31)
+        self.assertEqual(fi, ('C', seerdb.DB_TYPE_UROWID, None, None, None, None, True))
+        self.assertEqual(fi._buffer_size, 31)
+
 
 if __name__ == '__main__':
     unittest.main()

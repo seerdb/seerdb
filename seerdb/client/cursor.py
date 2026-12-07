@@ -1585,6 +1585,7 @@ def _column_description(Col: dict) -> 'FetchInfo':
         domain_name=_text(Col.get('domain_name')),
         annotations=_col_annotations(Col),
         max_size=DeclaredSize,
+        buffer_size=BufferSize,
     )
 
 
@@ -1640,11 +1641,16 @@ class FetchInfo(tuple):
         domain_name=None,
         annotations=None,
         max_size=0,
+        buffer_size=0,
     ):
         self = super().__new__(cls, fields)
         # The declared size, which the older six-argument output type handler
         # form is passed (#2458).
         self._max_size = max_size
+        # The describe's buffer length, which PEP 249 has no place for when
+        # the type has no declared size (a UROWID's is its rowids' longest):
+        # a passthrough Mirror describes the column with it (#2985).
+        self._buffer_size = buffer_size
         self.vector_flags = vector_flags
         # A VECTOR column that allows ANY number of dimensions says so with a
         # flag, not with a count -- the count alongside it is 0 and means
