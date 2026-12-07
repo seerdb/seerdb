@@ -326,6 +326,7 @@ from seerdb.common.tns_consts import (
     TNS_TYPE_NUMBER,
     TNS_TYPE_RAW,
     TNS_TYPE_REFCURSOR,
+    TNS_TYPE_RID,
     TNS_TYPE_TIMESTAMP,
     TNS_TYPE_TIMESTAMPLTZ,
     TNS_TYPE_VARCHAR,
@@ -2068,16 +2069,17 @@ def _serve_pre10g_thin_session(
     asks for -- and PL/SQL blocks; and the LOBs a query's rows carry, their
     lengths and their contents through TTI_LOBOPS. A query's columns and a
     call's binds must be of a type served yet: NUMBER, VARCHAR2, CHAR, DATE,
-    TIMESTAMP or RAW, a column a CLOB, NCLOB or BLOB too, and a statement's
-    bind a NULL of one. Other types and other calls are refused with
-    ORA-03115, and the session stays open.
+    TIMESTAMP or RAW, a column a LONG, LONG RAW, ROWID, CLOB, NCLOB or BLOB
+    too, and a statement's bind a LONG or LONG RAW streamed, or a NULL LOB.
+    Other types and other calls are refused with ORA-03115, and the session
+    stays open.
     """
     return _Pre10gThinSession(stream, backend).serve(user)
 
 
 # The column types a pre-10g thin session's rows carry, each checked byte for
-# byte against 11.2.0.2's rows to ojdbc14 (#2770); a query with another is
-# refused.
+# byte against 11.2.0.2's rows to ojdbc14 (#2770; LONG, LONG RAW and ROWID:
+# #2983); a query with another is refused.
 _PRE10G_SERVED_TYPES = frozenset(
     {
         TNS_TYPE_NUMBER,
@@ -2088,6 +2090,9 @@ _PRE10G_SERVED_TYPES = frozenset(
         TNS_TYPE_RAW,
         TNS_TYPE_CLOB,
         TNS_TYPE_BLOB,
+        TNS_TYPE_LONG,
+        TNS_TYPE_LONGRAW,
+        TNS_TYPE_RID,
     }
 )
 # The bind types a pre-10g thin session reads, each checked against ojdbc14's
@@ -2109,8 +2114,11 @@ _PRE10G_BIND_TYPES = frozenset(
 # a BLOB, a CLOB or BLOB of 3876 bytes with no value (captured). Another's is
 # a locator, which isn't read yet.
 _PRE10G_NULL_BIND_TYPES = frozenset({TNS_TYPE_CLOB, TNS_TYPE_BLOB})
-# The widest bind it reads: past 4000 bytes a statement's bind is LONG-class,
-# its value sent after the others, which no capture has shown ojdbc14 doing.
+# And in a statement, a LONG or LONG RAW ojdbc14 streams (setCharacterStream,
+# setBinaryStream), declared 0x7FFFFFFF: LONG-class, its value chunked after
+# the row's others (captured, #2983).
+_PRE10G_LONG_BIND_TYPES = frozenset({TNS_TYPE_LONG, TNS_TYPE_LONGRAW})
+# The widest bind of another type it reads.
 _PRE10G_BIND_LIMIT = 4000
 # A block's: ojdbc14 declares a string or bytes bound to one at 32767.
 _PRE10G_BLOCK_BIND_LIMIT = 32767
@@ -2332,6 +2340,8 @@ class _Pre10gThinSession:
             if bind['data_type'] in _PRE10G_NULL_BIND_TYPES:
                 if any(row[at] is not None for row in rows):
                     raise _pre10g_refusal('a LOB bind')
+            elif bind['data_type'] in _PRE10G_LONG_BIND_TYPES:
+                continue
             elif bind['data_type'] not in _PRE10G_BIND_TYPES:
                 raise _pre10g_refusal(f'bind type {bind["data_type"]}')
             if bind['max_length'] > _PRE10G_BIND_LIMIT:

@@ -96,7 +96,7 @@ and sqlplus 8.1.7 but for its XMLTYPE columns
 | seerdb | seerdb's integration suite, in CI on every change | over PostgreSQL: 615 passed when presenting 23ai, 570 when presenting 12.1 |
 | sqlplus 10.2 and 23.26 | `tools/sqlplus_survey.py`, compared with sqlplus against Oracle directly | the subset sqlplus uses for real database work |
 | JDBC thin 11.2 (ojdbc6 11.2.0.3) | hand-run Java programs over PostgreSQL, compared with the same programs against 11.2.0.2 (2026-11-28) | login, DDL and DML, queries, LOB columns (CLOB, NCLOB, BLOB, empty and NULL), temporary LOBs and LOB OUT binds, in the clear and under `--encryption requested` (AES-256 with SHA1, the strongest checksum it offers) |
-| JDBC thin 9.2 (ojdbc14), at `--allowed-logon-version 8` | hand-run Java programs over PostgreSQL and through a passthrough over 23ai, compared with the same programs against 11.2.0.2 (2026-11-29, 2026-11-30) | login, DDL, DML and its row counts, queries of NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP and RAW columns, NULLs, binds of those types, batches, PL/SQL blocks with IN, OUT and IN OUT binds, CLOB, NCLOB and BLOB columns read through `getClob` / `getBlob`, NULL LOB binds, commit and rollback, errors; not yet LOBs bound with a value, LOB writes, or other types |
+| JDBC thin 9.2 (ojdbc14), at `--allowed-logon-version 8` | hand-run Java programs over PostgreSQL and through a passthrough over 23ai, compared with the same programs against 11.2.0.2 (2026-11-29, 2026-11-30; LONG, LONG RAW and ROWID over PostgreSQL and through a passthrough over 11.2.0.2, 2026-12-07) | login, DDL, DML and its row counts, queries of NUMBER, VARCHAR2, CHAR, DATE, TIMESTAMP and RAW columns, NULLs, binds of those types, batches, PL/SQL blocks with IN, OUT and IN OUT binds, CLOB, NCLOB and BLOB columns read through `getClob` / `getBlob`, NULL LOB binds, LONG and LONG RAW columns and binds streamed through `setCharacterStream` / `setBinaryStream`, ROWID columns and a ROWID bound back, commit and rollback, errors; not yet LOBs bound with a value, LOB writes, or other types |
 | sqlplus 9.2, at `--allowed-logon-version 8` | sqlplus on the 9i VM over PostgreSQL and through a passthrough over 23ai, compared with the same script against 11.2.0.2 (2026-11-30) | login and a wrong password; queries, a CLOB column, DDL, DESCRIBE, DML, VARIABLE binds, a PL/SQL block with an OUT bind and PRINT, commit, errors; its own startup queries; the same output as against 11.2.0.2 |
 | sqlplus 8.1.7, at `--allowed-logon-version 8` | sqlplus on the 8i VM over PostgreSQL, compared with the same script against 11.2.0.2 (2026-11-30) | login and a wrong password; its startup queries; queries, a CLOB column, DDL, DESCRIBE, DML, VARIABLE binds, a PL/SQL block with an OUT bind and PRINT, COMMIT and errors; the same output as against 11.2.0.2 |
 | the Oracle ODBC driver 8.1.7, at `--allowed-logon-version 8` and `--pre10g-case-insensitive-passwords` | a VBScript program through ADO on the 8i VM, over PostgreSQL (2026-12-01) | login; queries of NUMBER, VARCHAR2 and DATE columns with NULLs; an INSERT; a query with a bound parameter |
@@ -1547,7 +1547,9 @@ statements are served: DDL, DML and queries of NUMBER, VARCHAR2, CHAR, DATE,
 TIMESTAMP and RAW columns, with binds of those types and batches, and PL/SQL
 blocks with IN, OUT and IN OUT binds of those types. A query's CLOB, NCLOB
 and BLOB columns are served too, each LOB's length and content read through
-TTI_LOBOPS, and a statement binds a NULL of one. These are refused with
+TTI_LOBOPS, and a statement binds a NULL of one. So are LONG, LONG RAW and
+ROWID columns, and a statement's LONG or LONG RAW bound as a stream
+(`setCharacterStream`, `setBinaryStream`). These are refused with
 ORA-03115, and the session goes on
 ([#2906](https://github.com/seerdb/seerdb/issues/2906)):
 - a bind or a column of another type;
