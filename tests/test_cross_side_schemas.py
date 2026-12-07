@@ -21,9 +21,9 @@ A row that doesn't share its schema yet says why in ``mismatch``. Its schema
 check then has to fail, so the row whose reader moves onto the schema has its
 mark removed in the same change.
 
-And every schema compiled both ways is shared by some row, or listed: in
-``ONE_SIDED`` when only one side reaches it, in ``NOT_ROWED_YET`` while its
-row is still to come.
+And every schema compiled both ways is shared by some row, named by a row
+marked as a mismatch, or listed in ``ONE_SIDED`` because only one side reaches
+it (#2970).
 """
 
 from __future__ import annotations
@@ -51,6 +51,9 @@ from seerdb.common.tns_consts import (
     FIELD_VERSION_12_2,
     FIELD_VERSION_23_1,
     FIELD_VERSION_23_4,
+    TNS_BIND_DIR_INPUT,
+    TNS_BIND_DIR_INPUT_OUTPUT,
+    TNS_BIND_DIR_OUTPUT,
     TNS_DATA,
     TNS_FUNC_ALTER_SESSION,
     TNS_FUNC_APP_CONTEXT,
@@ -62,9 +65,13 @@ from seerdb.common.tns_consts import (
     TNS_SESSION_STATE_EXPLICIT_BOUNDARY,
     TNS_SESSION_STATE_REQUEST_BEGIN,
     TNS_TPC_TXN_START,
+    TNS_TYPE_BLOB,
     TNS_TYPE_CLOB,
+    TNS_TYPE_LONG,
     TNS_TYPE_NUMBER,
     TNS_TYPE_REFCURSOR,
+    TNS_TYPE_RID,
+    TNS_TYPE_UROWID,
     TNS_TYPE_VARCHAR,
     TNS_VERSION_MIN_LARGE_SDU,
     TTI_AUTH,
@@ -393,6 +400,85 @@ def _temp_lob_bind(read: tuple[Any, bytes]) -> tuple[bytes, bool, bytes]:
 
 # A native bind's image: any bytes, as the bind carries them.
 _IMAGE = bytes(range(70))
+
+
+def _column(name: bytes, data_type: int, length: int) -> tns.ColumnMeta:
+    return tns.ColumnMeta(
+        name=name, data_type=data_type, data_length=length, max_size=length
+    )
+
+
+# A query's result: the implicit result's columns, a row with a NULL in it.
+_QUERY_COLUMNS = _IMPLICIT_COLUMNS
+_QUERY_ROWS = [(1, 'ab'), (2, None)]
+_QUERY_ROWS_READ = [[1, 'ab'], [2, None]]
+_QUERY_NAMES = [b'N', b'S']
+_QUERY_NAMES_OCI = ['N', 'S']
+_ROWID = 'AAAR3sAAEAAAACXAAA'
+_UROWID = '*BAMAAAAAAAAA'
+# Longer than a chunk, so the cell's chunks are read too.
+_LONG = 'x' * 300
+
+
+def _thin_query(reply: bytes) -> tuple[list[bytes], list]:
+    # A query's reply through decode_packet: its columns' names and its rows.
+    result = tns.decode_packet(reply, (None, [], [], None))
+    return ([c['column_name'] for c in result[3][1]], result[4])
+
+
+def _thin_cell_reply(column: tns.ColumnMeta, value: object) -> bytes:
+    return tns.encode_query_response([column], [(value,)])
+
+
+def _thin_cell(reply: bytes) -> Any:
+    (_, ((cell,),)) = _thin_query(reply)
+    return cell
+
+
+def _oci_query() -> bytes:
+    return tns.encode_query_response_oci(_QUERY_COLUMNS, _QUERY_ROWS, sequence=1)
+
+
+def _oci11_query(reply: bytes) -> tuple[list, list, int]:
+    # sqlplus's reply to a query as the client's 11g and 10g native readers
+    # read it: the columns' names, the rows and the status's code.
+    (columns, rest) = tns.decode_oci11_describe(reply)
+    (rows, terminal, _) = tns.decode_oci11_rows(rest, columns)
+    return (
+        [c['column_name'] for c in columns],
+        rows,
+        tns.decode_oci11_status(terminal)['error_code'],
+    )
+
+
+def _o9i_query(reply: bytes) -> tuple[list, list, int]:
+    (columns, rest) = tns.decode_9i_oall8_describe(reply)
+    (rows, terminal, _) = tns.decode_9i_oall8_exec_response(rest, columns)
+    status = tns.decode_9i_oall8_status(terminal)
+    assert status is not None
+    return ([c['column_name'] for c in columns], rows, status['code'])
+
+
+def _o8i_query(reply: bytes) -> tuple[list, list, int]:
+    (columns, rest) = tns.decode_8i_dcb_describe(reply)
+    (rows, terminal, _) = tns.decode_8i_exec_response(rest, columns)
+    status = tns._o8i_status(terminal)
+    assert status is not None
+    return ([c['column_name'] for c in columns], rows, status['code'])
+
+
+def _o7_rows(cells: list[list[bytes]]) -> bytes:
+    # A 9i fetch's rows and the end of the fetch after them.
+    rows = tns.encode_o7_rows(cells, len(cells[0]), len(cells))
+    return rows + tns.encode_fv2_error(1403, '')
+
+
+# The columns a 9i fetch's reader is given, as its describe left them.
+_O7_BLOB_COLUMNS = [{'data_type': TNS_TYPE_BLOB, 'column_name': b'B'}]
+_O7_TEXT_COLUMNS = [
+    {'data_type': TNS_TYPE_VARCHAR, 'column_name': b'S', 'data_length': 10},
+    {'data_type': TNS_TYPE_VARCHAR, 'column_name': b'T', 'data_length': 10},
+]
 
 
 def _oci_read(body: bytes) -> dict[str, Any]:
@@ -1014,6 +1100,208 @@ ROWS = (
         expected=[(TNS_TYPE_VARCHAR, 1)],
         field_versions=_PRE10,
     ),
+    # A query's replies, and the rest of each form's (#2970).
+    Row(
+        name="a query's describe and rows",
+        schema='_DESCRIBE_BODY',
+        write=lambda: tns.encode_query_response(_QUERY_COLUMNS, _QUERY_ROWS),
+        read=_thin_query,
+        expected=(_QUERY_NAMES, _QUERY_ROWS_READ),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name='a ROWID cell',
+        schema='_ROWID_CELL',
+        write=lambda: _thin_cell_reply(_column(b'R', TNS_TYPE_RID, 18), _ROWID),
+        read=_thin_cell,
+        expected=_ROWID,
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name='a UROWID cell',
+        schema='_UROWID_CELL',
+        write=lambda: _thin_cell_reply(_column(b'U', TNS_TYPE_UROWID, 4000), _UROWID),
+        read=_thin_cell,
+        expected=_UROWID,
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name='a LONG cell, past one chunk',
+        schema='_LONG_CELL',
+        write=lambda: _thin_cell_reply(_column(b'L', TNS_TYPE_LONG, 0), _LONG),
+        read=_thin_cell,
+        expected=_LONG,
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name='a CURSOR(...) cell',
+        schema='_REFCURSOR_OUT',
+        write=lambda: _thin_cell_reply(
+            _column(b'C', TNS_TYPE_REFCURSOR, 0),
+            tns.NestedCursor(columns=_QUERY_COLUMNS, cursor_id=7),
+        ),
+        read=lambda reply: (
+            _thin_cell(reply)['cursor_id'],
+            [c['column_name'] for c in _thin_cell(reply)['row_format']],
+        ),
+        expected=(7, _QUERY_NAMES),
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    Row(
+        name="a pipelined call's reply",
+        schema='_RESPONSE_TOKEN',
+        write=lambda: (
+            tns.encode_response_token(5) + tns.encode_status(rowcount=3, cursor_id=4)
+        ),
+        read=lambda reply: _call_status(reply)[0][2:4],
+        expected=(4, (3, [])),
+        field_versions=_FROM12,
+    ),
+    Row(
+        name="a PL/SQL block's OUT binds",
+        schema='_IOV',
+        write=lambda: tns.encode_out_bind_response_thin(
+            [
+                tns.ScalarOutBind(7, TNS_TYPE_NUMBER),
+                tns.ScalarOutBind('x', TNS_TYPE_VARCHAR),
+            ],
+            directions=[TNS_BIND_DIR_OUTPUT, TNS_BIND_DIR_INPUT_OUTPUT],
+            cursor_id=3,
+        ),
+        read=lambda reply: tns.decode_packet(reply, (None, [], [], None))[4][0][
+            'directions'
+        ],
+        expected=[TNS_BIND_DIR_OUTPUT, TNS_BIND_DIR_INPUT_OUTPUT],
+        field_versions=(*_PRE12, *_FROM12),
+    ),
+    # The native forms': sqlplus's replies, as the client's 11g and 10g, 9i
+    # and 8i native readers read them. A row shares the status's schemas too
+    # (_OCI_OER, _O8I_RPA), and the row header's.
+    Row(
+        name="native 10g's and 11g's query reply",
+        schema='_DESCRIBE_TRAILER',
+        write=_oci_query,
+        read=_oci11_query,
+        expected=(_QUERY_NAMES_OCI, _QUERY_ROWS_READ, 0),
+        field_versions=_PRE12,
+    ),
+    Row(
+        name="native 10g's and 11g's row header",
+        schema='_OCI_RXH',
+        write=_oci_query,
+        read=_oci11_query,
+        expected=(_QUERY_NAMES_OCI, _QUERY_ROWS_READ, 0),
+        field_versions=_PRE12,
+        mismatch=(
+            'the Mirror writes the header of plain rows with _OCI_RXH, and the '
+            'client reads it with _O9I_RXH: the same 50 bytes'
+        ),
+    ),
+    Row(
+        name="native 9i's query reply",
+        schema='_O9I_DESCRIBE',
+        write=_oci_query,
+        read=_o9i_query,
+        expected=(_QUERY_NAMES_OCI, _QUERY_ROWS_READ, 0),
+        field_versions=_PRE10,
+    ),
+    Row(
+        name="8i's query reply",
+        schema='_O8I_DESCRIBE',
+        write=_oci_query,
+        read=_o8i_query,
+        expected=(_QUERY_NAMES, _QUERY_ROWS_READ, 0),
+        field_versions=_PRE10,
+        o8i=True,
+    ),
+    Row(
+        name="8i's cell trailer",
+        schema='_O8I_NULL_CELL',
+        write=_oci_query,
+        read=_o8i_query,
+        expected=(_QUERY_NAMES, _QUERY_ROWS_READ, 0),
+        field_versions=_PRE10,
+        o8i=True,
+        mismatch=(
+            'the Mirror writes a cell as its value, then the indicator and '
+            'return code (_O8I_NULL_CELL); the client reads it whole (_O8I_CELL)'
+        ),
+    ),
+    Row(
+        name="8i's bind prompt",
+        schema='_O8I_IOV',
+        write=lambda: tns.encode_o8i_bind_request(2),
+        read=lambda reply: tns.decode_fv2_bind_directions(reply, O8i=True),
+        expected=[TNS_BIND_DIR_INPUT, TNS_BIND_DIR_INPUT],
+        field_versions=_PRE10,
+        o8i=True,
+    ),
+    # 9i's, as the Mirror writes ojdbc14's and the client's 9i reader reads them.
+    Row(
+        name="9i's describe reply",
+        schema='_O7_DESCRIBE',
+        write=lambda: tns.encode_o7_describe_reply(_QUERY_COLUMNS),
+        read=lambda reply: [
+            (c['column_name'], c['data_type']) for c in tns.decode_fv2_describe(reply)
+        ],
+        expected=[(b'N', TNS_TYPE_NUMBER), (b'S', TNS_TYPE_VARCHAR)],
+        field_versions=_PRE10,
+    ),
+    Row(
+        name="9i's bind prompt",
+        schema='_O7_IOV',
+        write=lambda: tns.encode_o7_iov(['OUT', 'IN', 'IN OUT']),
+        read=tns.decode_fv2_bind_directions,
+        expected=[
+            TNS_BIND_DIR_OUTPUT,
+            TNS_BIND_DIR_INPUT,
+            TNS_BIND_DIR_INPUT_OUTPUT,
+        ],
+        field_versions=_PRE10,
+    ),
+    Row(
+        name="9i's LOB cells",
+        schema='_O7_LOB_CELL',
+        write=lambda: _o7_rows(
+            [[tns.encode_o7_lob_cell(_O7_LOCATOR)], [tns.encode_o7_lob_cell(None)]]
+        ),
+        read=lambda reply: (
+            [
+                None if cell is None else cell.raw
+                for (cell,) in tns.decode_fv2_exec_status(reply, _O7_BLOB_COLUMNS)[0]
+            ],
+            tns.decode_fv2_exec_status(reply, _O7_BLOB_COLUMNS)[1],
+        ),
+        expected=([_O7_LOCATOR, None], 1403),
+        field_versions=_PRE10,
+    ),
+    Row(
+        name="9i's cells",
+        schema='_O7_EMPTY_CELL',
+        write=lambda: _o7_rows(
+            [
+                [
+                    tns.encode_o7_cell(tns.encode_value('ab', TNS_TYPE_VARCHAR)),
+                    tns.encode_o7_cell(None),
+                ]
+            ]
+        ),
+        read=lambda reply: tns.decode_fv2_exec_status(reply, _O7_TEXT_COLUMNS)[:2],
+        expected=([['ab', None]], 1403),
+        field_versions=_PRE10,
+        mismatch=(
+            'the Mirror writes a cell as its value, then the indicator '
+            '(_O7_EMPTY_CELL); the client reads it whole (_O7_CELL)'
+        ),
+    ),
+    Row(
+        name="9i's DML status",
+        schema='_O7_STATUS_HEAD',
+        write=lambda: tns.encode_fv2_status(rows=3, sql_type=2),
+        read=tns.decode_fv2_dml_response,
+        expected=(3, 0),
+        field_versions=_PRE10,
+    ),
 )
 
 # Schemas tns.py compiles both an encoder and a decoder for that only one side
@@ -1044,7 +1332,6 @@ ONE_SIDED = {
     '_LTXID',
     '_NOTIFICATION',
     '_O9I_OBJECT_CELL',
-    '_O9I_STATUS',
     '_OCI11_APP_CONTEXT',
     '_OS_PID_MTS',
     '_PIG_END_USER_SEC',
@@ -1056,7 +1343,8 @@ ONE_SIDED = {
     '_TPC_STATE_REPLY',
     # The Mirror's alone: what it reads from clients other than seerdb --
     # ojdbc14's O3LOGON, python-oracledb's piggybacks, sqlplus's LOB locators
-    # -- and what it writes to sqlplus alone.
+    # -- and what it writes to them alone: the short status tail Oracle sends
+    # ojdbc14, not seerdb's client, is one.
     '_LOBOPS_HEAD',
     '_O3LOGON_CALL',
     '_O7_STATUS_SHORT_TAIL',
@@ -1065,33 +1353,6 @@ ONE_SIDED = {
     '_OCI_LOB_LOCATOR',
     '_PIG_FREE_TEMP_LOBS',
     '_PIG_SET_SCHEMA',
-}
-# Schemas both sides reach that no row shares yet: their rows come next
-# (#2970). Remove one when a row shares it.
-NOT_ROWED_YET = {
-    '_DESCRIBE_BODY',
-    '_DESCRIBE_TRAILER',
-    '_IOV',
-    '_LONG_CELL',
-    '_O7_DESCRIBE',
-    '_O7_EMPTY_CELL',
-    '_O7_IOV',
-    '_O7_LOB_CELL',
-    '_O7_RXH',
-    '_O7_STATUS_HEAD',
-    '_O7_VECTORS',
-    '_O8I_DESCRIBE',
-    '_O8I_IOV',
-    '_O8I_NULL_CELL',
-    '_O8I_RPA',
-    '_O9I_DESCRIBE',
-    '_O9I_RXH',
-    '_OCI_OER',
-    '_OCI_RXH',
-    '_REFCURSOR_OUT',
-    '_RESPONSE_TOKEN',
-    '_ROWID_CELL',
-    '_UROWID_CELL',
 }
 
 
@@ -1124,11 +1385,16 @@ def _shared_by_rows() -> set[str]:
 class CrossSideTest(unittest.TestCase):
     def test_every_two_way_schema_is_shared_or_listed(self) -> None:
         (two_way, shared) = (_two_way(), _shared_by_rows())
-        listed = ONE_SIDED | NOT_ROWED_YET
-        self.assertEqual(ONE_SIDED & NOT_ROWED_YET, set())
-        self.assertEqual(two_way - shared - listed, set(), 'no row shares these')
-        self.assertEqual(shared & listed, set(), 'a row shares these: unlist them')
-        self.assertEqual(listed - two_way, set(), 'not compiled both ways')
+        # A row marked as a mismatch fails its schema check until both ends
+        # share the schema, so it holds the schema's place.
+        marked = {row.schema for row in ROWS if row.mismatch is not None}
+        self.assertEqual(
+            two_way - shared - marked - ONE_SIDED, set(), 'no row shares these'
+        )
+        self.assertEqual(
+            (shared | marked) & ONE_SIDED, set(), 'a row has these: unlist them'
+        )
+        self.assertEqual(ONE_SIDED - two_way, set(), 'not compiled both ways')
 
     def test_rows_name_known_schemas(self) -> None:
         schemas = _schema_names()
