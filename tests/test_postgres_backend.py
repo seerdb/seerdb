@@ -1155,7 +1155,7 @@ def test_iot_rowid_renders_a_star_prefixed_logical_rowid() -> None:
     backend = PostgresBackend.__new__(PostgresBackend)
     backend._iot_pk = {'T': ['id']}
     expr = _urowid_expression(['id'])
-    assert expr.startswith("('*' || encode(")
+    assert expr.startswith("('*' || rtrim(replace(encode(")
     assert (
         backend._rewrite_iot_rowid('SELECT ROWID, id FROM t')
         == f'SELECT {expr}, id FROM t'
@@ -1172,6 +1172,52 @@ def test_iot_rowid_renders_a_star_prefixed_logical_rowid() -> None:
         backend._rewrite_iot_rowid('SELECT CAST(NULL AS ROWID), ROWID FROM t')
         == f'SELECT CAST(NULL AS ROWID), {expr} FROM t'
     )
+
+
+def test_an_iot_rowid_is_read_as_a_urowid() -> None:
+    # The logical-rowid expression an IOT's ROWID becomes is a UROWID item,
+    # as the ROWID pseudo-column's call is a ROWID one (#2986).
+    from seerdb.common.tns_consts import TNS_TYPE_UROWID
+    from seerdb.server.backends.postgres import _column_reading
+
+    expr = _urowid_expression(['id'])
+    assert _column_reading(f'SELECT {expr}, id FROM t')[0] == {0: TNS_TYPE_UROWID}
+    assert _column_reading(f'SELECT {expr} r FROM t')[0] == {0: TNS_TYPE_UROWID}
+    assert _column_reading(f"SELECT {expr} || 'x' FROM t")[0] == {}
+
+
+def test_an_iot_rowid_is_named_rowid_and_described_as_a_urowid() -> None:
+    # 11.2.0.2 names an index-organized table's ROWID `ROWID` and describes it
+    # as a UROWID; it was named by the expression it becomes and described as
+    # a VARCHAR2 (#2986). Its text is unpadded base64 on one line, as a client
+    # renders a UROWID's bytes, so the text a client reads still finds its row:
+    # a 99-character key takes both padding and a line break in PostgreSQL's.
+    from seerdb.common.tns_consts import TNS_TYPE_UROWID
+
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        backend.execute(
+            'CREATE TABLE t_2986 (k VARCHAR2(200) PRIMARY KEY, id NUMBER) '
+            'ORGANIZATION INDEX'
+        )
+        try:
+            backend.execute('INSERT INTO t_2986 VALUES (:1, 1)', ['k' * 99])
+            result = backend.execute('SELECT ROWID, id, ROWID r FROM t_2986')
+            assert [(c.name, c.data_type) for c in result.columns[::2]] == [
+                (b'ROWID', TNS_TYPE_UROWID),
+                (b'R', TNS_TYPE_UROWID),
+            ]
+            rowid = result.rows[0][0]
+            assert rowid.startswith('*')
+            assert '=' not in rowid and '\n' not in rowid
+            found = backend.execute('SELECT id FROM t_2986 WHERE ROWID = :1', [rowid])
+            assert found.rows == [(1,)]
+        finally:
+            backend.execute('DROP TABLE t_2986 PURGE')
+    finally:
+        backend.close()
 
 
 def test_a_bare_call_statement_is_made_one_plpgsql_runs() -> None:
