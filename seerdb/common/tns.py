@@ -53,7 +53,6 @@ from seerdb.common.schemas import (
     _ALL8,
     _ALL8_HEAD,
     _AQ_ARRAY_CALL,
-    _AQ_ARRAY_COUNT,
     _AQ_ARRAY_ENQ_HEAD,
     _AQ_ARRAY_ENQ_ITEM,
     _AQ_ARRAY_HEAD,
@@ -64,7 +63,6 @@ from seerdb.common.schemas import (
     _AQ_ENQ_REPLY,
     _AQ_MSG_PROPS,
     _AUTH_HEAD,
-    _AUTH_PAIR,
     _BFILE_BIND,
     _CALL_HEAD,
     _CLOSE_CURSORS,
@@ -94,6 +92,7 @@ from seerdb.common.schemas import (
     _FV2_VERSION_REPLY,
     _IMPLICIT_RESULTS,
     _IOV,
+    _KEY_VALUE_PAIR,
     _KEYWORD_VALUE_PAIR,
     _LOB_BIND,
     _LOB_CELL,
@@ -172,7 +171,6 @@ from seerdb.common.schemas import (
     _O9I_PARSE,
     _O9I_REFCURSOR_OUT,
     _O9I_ROWID_CELL,
-    _O9I_RPA_UB4,
     _O9I_RXH,
     _O9I_SESSION_REPLY,
     _O9I_STATUS,
@@ -231,6 +229,7 @@ from seerdb.common.schemas import (
     _ROWCOUNTS_BLOCK,
     _ROWID_CELL,
     _RPA_BLOCK,
+    _RPA_UB4,
     _SESS_RET,
     _SESS_SIGNATURE,
     _SESSION_RELEASE,
@@ -242,7 +241,6 @@ from seerdb.common.schemas import (
     _THIN92_CREATE_TEMP_REPLY,
     _TPC_CHANGE_STATE,
     _TPC_CONTEXT_REPLY,
-    _TPC_STATE_REPLY,
     _TPC_SWITCH,
     _UROWID_CELL,
     _VERSION_REPLY,
@@ -2026,20 +2024,20 @@ _OUT_UNASSIGNED_FROM_O8I = wire_schema.compile_decoder(_OUT_UNASSIGNED, _O8I)
 _AUTH_HEAD_FROM_THIN = wire_schema.compile_decoder(_AUTH_HEAD, _THIN)
 _AUTH_HEAD_THIN = wire_schema.compile_encoder(_AUTH_HEAD, _THIN)
 _AUTH_HEAD_FROM_OCI = wire_schema.compile_decoder(_AUTH_HEAD, _OCI)
-_AUTH_PAIR_OCI = wire_schema.compile_encoder(_AUTH_PAIR, _OCI)
+_KEY_VALUE_PAIR_OCI = wire_schema.compile_encoder(_KEY_VALUE_PAIR, _OCI)
 _AUTH_FROM_OCI = wire_schema.compile_decoder(
-    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _AUTH_PAIR)), _OCI
+    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR)), _OCI
 )
 _AUTH_O8I = wire_schema.compile_encoder(
-    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _AUTH_PAIR)), _O8I
+    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR)), _O8I
 )
 # The Mirror reads sqlplus 8.1.7's the same way (#2770).
 _AUTH_HEAD_FROM_O8I = wire_schema.compile_decoder(_AUTH_HEAD, _O8I)
 _AUTH_FROM_O8I = wire_schema.compile_decoder(
-    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _AUTH_PAIR)), _O8I
+    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR)), _O8I
 )
 _AUTH_THIN = wire_schema.compile_encoder(
-    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _AUTH_PAIR)), _THIN
+    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR)), _THIN
 )
 _PRE10_AUTH_REPLY_FROM_O8I = wire_schema.compile_decoder(_PRE10_AUTH_REPLY, _O8I)
 _PRE10_AUTH_REPLY_FROM_THIN = wire_schema.compile_decoder(_PRE10_AUTH_REPLY, _THIN)
@@ -2067,8 +2065,8 @@ def decode_auth_head(
 
 def encode_auth_pair_oci(key: bytes, value: bytes, flags: int = 0) -> bytes:
     """One key-value pair as the OCI login's request and reply carry it
-    (_AUTH_PAIR), each length as long as its bytes."""
-    return _AUTH_PAIR_OCI(
+    (_KEY_VALUE_PAIR), each length as long as its bytes."""
+    return _KEY_VALUE_PAIR_OCI(
         {
             'key_length': len(key),
             'key': key,
@@ -2097,7 +2095,7 @@ def decode_auth_oci_head(payload: bytes) -> dict[str, Any]:
 
 
 def decode_auth_oci(payload: bytes) -> dict[str, Any]:
-    """An OCI OSESSKEY or AUTH's fields and pairs (_AUTH_HEAD, _AUTH_PAIR);
+    """An OCI OSESSKEY or AUTH's fields and pairs (_AUTH_HEAD, _KEY_VALUE_PAIR);
     at 8i's widths from sqlplus 8.1.7 (:data:`_OCI_8I_SESSION`), as seerdb
     writes it to an 8i server."""
     Decode = _AUTH_FROM_O8I if _OCI_8I_SESSION.get() else _AUTH_FROM_OCI
@@ -8831,18 +8829,18 @@ def encode_end_user_sec_piggyback(
 
 
 def _pig_kv_pair(Key: bytes, Value: bytes, Flags: int = 0) -> dict[str, Any]:
-    # A _PIG_KV_PAIR's fields.
+    # A _KEY_VALUE_PAIR's fields.
     return {
         'key_length': len(Key),
         'key': Key,
         'value_length': len(Value),
         'value': Value,
-        'pair_flags': Flags,
+        'flags': Flags,
     }
 
 
 def _pig_kv_text(Pair: dict[str, Any]) -> tuple[str, str]:
-    # A decoded _PIG_KV_PAIR's key and value as text, empty when not sent.
+    # A decoded _KEY_VALUE_PAIR's key and value as text, empty when not sent.
     return (
         Pair.get('key', b'').decode('utf-8'),
         Pair.get('value', b'').decode('utf-8'),
@@ -20113,7 +20111,7 @@ def _encode_dictionary_sess(Dictionary: dict) -> bytes:
 # OSESSKEY (0x76) / OAUTH (0x73) function envelope with key-value AUTH_ pairs,
 # as it does for 9i (#2342). 8i takes ojdbc14's positional TTI_3LOGA/TTI_3LOGON
 # too; the TTI_OER seerdb once drew came from its own attempt at them (PROTOCOL.md
-# §19.8, §19.8.1). The envelope is the 10g login's head and pairs (`_AUTH_HEAD`, `_AUTH_PAIR`) at the
+# §19.8, §19.8.1). The envelope is the 10g login's head and pairs (`_AUTH_HEAD`, `_KEY_VALUE_PAIR`) at the
 # 8i codec's fixed little-endian widths (#2284): what read before as a ub1
 # length and a big-endian ub4 repeat of it is a ub4 length and a value, a ub1
 # length and the bytes. Reproduced byte for byte from a live 9.2-client -> 8.1.7
@@ -20157,7 +20155,7 @@ def _pre10_login(
     Pairs: list[tuple[bytes, bytes]],
     O8i: bool = True,
 ) -> bytes:
-    # A pre-10g OSESSKEY or OAUTH call (`_AUTH_HEAD` and `_AUTH_PAIR`): 8i's at
+    # A pre-10g OSESSKEY or OAUTH call (`_AUTH_HEAD` and `_KEY_VALUE_PAIR`): 8i's at
     # the 8i codec's widths, the user as a value; 9i's thin-coded, the user raw,
     # as a 10g client below 12.1 sends it (#2342). An empty value is a zero
     # length and no value, as 8.1.7 writes one; written as one zero byte, the
@@ -20454,7 +20452,7 @@ def _pre10_auth_value(Decode: Callable, Packet: bytes, Key: bytes) -> bytes | No
 
 # --- 9i native OALL8 O3LOGON via the OSESSKEY/OAUTH envelope (#790) ----------
 # The native 9.2 OALL8 ("thick") client marshals OSESSKEY (0x76) / OAUTH (0x73)
-# as the OCI login call -- the shared _AUTH_HEAD and _AUTH_PAIR at OCI's widths
+# as the OCI login call -- the shared _AUTH_HEAD and _KEY_VALUE_PAIR at OCI's widths
 # (#798), as 8i's are at 8i's -- NOT 9i's positional thin-coded form (that is
 # the compact path, which the 9.2 server stops accepting once the native
 # data-type negotiation has run). What the hand-built frame called "a fixed
@@ -20466,7 +20464,7 @@ def _pre10_auth_value(Decode: Callable, Packet: bytes, Key: bytes) -> bytes | No
 # o3logon). Byte-reproduced from a live 9.2 sqlplus -> 9.2 capture apart from
 # those. See also [[oall8-pro-banner-gate]].
 _AUTH_OCI = wire_schema.compile_encoder(
-    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _AUTH_PAIR)), _OCI
+    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR)), _OCI
 )
 
 
@@ -20962,7 +20960,7 @@ _O9I_PARSE_FROM_OCI = wire_schema.compile_decoder(_O9I_PARSE, _OCI)
 _O9I_ALL7_HEAD_FROM_OCI = wire_schema.compile_decoder(_O9I_ALL7_HEAD, _OCI)
 _O9I_CLOSE_FROM_OCI = wire_schema.compile_decoder(_O9I_CLOSE, _OCI)
 _O8I_PARSE_FROM_O8I = wire_schema.compile_decoder(_O8I_PARSE, _O8I)
-_O9I_RPA_UB4_TO_OCI = wire_schema.compile_encoder(_O9I_RPA_UB4, _OCI)
+_RPA_UB4_OCI = wire_schema.compile_encoder(_RPA_UB4, _OCI)
 _O9I_EXEC_RPA_TO_OCI = wire_schema.compile_encoder(_O9I_EXEC_RPA, _OCI)
 # TTI_TXEN answered as 11.2.0.2 answers it: what the call asks and what the
 # reply's 2 and status word 5 mean aren't known.
@@ -21014,9 +21012,7 @@ def _o9i_call_status() -> int:
 
 def encode_o9i_opened(Cursor: int) -> bytes:
     """TTI_OPEN answered: `08`, the cursor, then the call's end."""
-    return _O9I_RPA_UB4_TO_OCI({'value': Cursor}) + encode_o9i_call_end(
-        _o9i_call_status()
-    )
+    return _RPA_UB4_OCI({'value': Cursor}) + encode_o9i_call_end(_o9i_call_status())
 
 
 def encode_o9i_parsed(Seq: int, Cursor: int, CommandType: int, Ran: bool) -> bytes:
@@ -21128,7 +21124,7 @@ def decode_o8i_bind_row(
 
 def encode_o9i_txen_reply() -> bytes:
     """TTI_TXEN answered as 11.2.0.2 answers it."""
-    return _O9I_RPA_UB4_TO_OCI({'value': _O9I_TXEN_VALUE}) + encode_o9i_call_end(
+    return _RPA_UB4_OCI({'value': _O9I_TXEN_VALUE}) + encode_o9i_call_end(
         _O9I_TXEN_STATUS
     )
 
@@ -21751,10 +21747,9 @@ _TPC_CONTEXT_REPLY_THIN = wire_schema.compile_encoder(_TPC_CONTEXT_REPLY, _THIN)
 _TPC_CONTEXT_REPLY_OCI = wire_schema.compile_encoder(_TPC_CONTEXT_REPLY, _OCI)
 _TPC_CONTEXT_REPLY_FROM_THIN = wire_schema.compile_decoder(_TPC_CONTEXT_REPLY, _THIN)
 _TPC_CONTEXT_REPLY_FROM_OCI = wire_schema.compile_decoder(_TPC_CONTEXT_REPLY, _OCI)
-_TPC_STATE_REPLY_THIN = wire_schema.compile_encoder(_TPC_STATE_REPLY, _THIN)
-_TPC_STATE_REPLY_OCI = wire_schema.compile_encoder(_TPC_STATE_REPLY, _OCI)
-_TPC_STATE_REPLY_FROM_THIN = wire_schema.compile_decoder(_TPC_STATE_REPLY, _THIN)
-_TPC_STATE_REPLY_FROM_OCI = wire_schema.compile_decoder(_TPC_STATE_REPLY, _OCI)
+_RPA_UB4_THIN = wire_schema.compile_encoder(_RPA_UB4, _THIN)
+_RPA_UB4_FROM_THIN = wire_schema.compile_decoder(_RPA_UB4, _THIN)
+_RPA_UB4_FROM_OCI = wire_schema.compile_decoder(_RPA_UB4, _OCI)
 
 
 def decode_tpc_context(Data: bytes) -> tuple[bytes | None, bytes]:
@@ -21771,8 +21766,8 @@ def decode_tpc_state(Data: bytes) -> tuple[int | None, bytes]:
     it; (None, Data) for a reply that is a status alone."""
     if Data[:1] != bytes([TTI_RPA]):
         return (None, Data)
-    (Values, Rest) = _TPC_STATE_REPLY_FROM_THIN(Data)
-    return (Values['state'], Rest)
+    (Values, Rest) = _RPA_UB4_FROM_THIN(Data)
+    return (Values['value'], Rest)
 
 
 def decode_oci11_tpc_context(Data: bytes) -> tuple[bytes | None, bytes]:
@@ -21789,8 +21784,8 @@ def decode_oci11_tpc_state(Data: bytes) -> tuple[int | None, bytes]:
     it; (None, Data) for a reply that is a status alone."""
     if Data[:1] != bytes([TTI_RPA]):
         return (None, Data)
-    (Values, Rest) = _TPC_STATE_REPLY_FROM_OCI(Data)
-    return (Values['state'], Rest)
+    (Values, Rest) = _RPA_UB4_FROM_OCI(Data)
+    return (Values['value'], Rest)
 
 
 # An application context's change (func 154, #1775), as OCI 11.2's
@@ -24909,8 +24904,6 @@ _AQ_DEQ_HEAD_FROM_FORM = {
     for Form in _AQ_FORMS
 }
 
-_AQ_ARRAY_COUNT_THIN = wire_schema.compile_encoder(_AQ_ARRAY_COUNT, _THIN)
-_AQ_ARRAY_COUNT_FROM_THIN = wire_schema.compile_decoder(_AQ_ARRAY_COUNT, _THIN)
 _AQ_ARRAY_HEAD_THIN = wire_schema.compile_encoder(_AQ_ARRAY_HEAD, _THIN)
 _AQ_ARRAY_HEAD_FROM_THIN = wire_schema.compile_decoder(_AQ_ARRAY_HEAD, _THIN)
 _AQ_ARRAY_TAIL_THIN = wire_schema.compile_encoder(_AQ_ARRAY_TAIL, _THIN)
@@ -25108,9 +25101,9 @@ def decode_aq_array_reply(Data: bytes, FieldVersion: int, IsObject: bool) -> lis
     properties when they came (``has_props``), its ``payload`` when it came
     (``has_payload``), and its ``msgid``."""
     Given = {'has_shard': FieldVersion >= FIELD_VERSION_21_1, **_aq_pre_10_2(False)}
-    (Count, Rest) = _AQ_ARRAY_COUNT_FROM_THIN(Data)
+    (Count, Rest) = _RPA_UB4_FROM_THIN(Data)
     Out = []
-    for _ in range(Count['num_iters']):
+    for _ in range(Count['value']):
         (Message, Rest) = _AQ_ARRAY_HEAD_FROM_THIN(Rest, Given)
         if Message['has_payload']:
             (Message['payload'], Rest) = decode_aq_payload(Rest, IsObject)

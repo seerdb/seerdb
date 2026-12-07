@@ -101,11 +101,11 @@ def test_sta_decodes_back_in_both_dialects() -> None:
 
 def test_tpc_replies_decode_back_in_both_dialects() -> None:
     context = {'app_value': 0, 'context_length': 3, 'context': b'ctx'}
-    state = {'state': 4}
+    state = {'value': 4}
     for codec in CODECS:
         for schema, values in (
             (tns._TPC_CONTEXT_REPLY, context),
-            (tns._TPC_STATE_REPLY, state),
+            (tns._RPA_UB4, state),
         ):
             wire = wire_schema.compile_encoder(schema, codec)(values)
             assert wire_schema.compile_decoder(schema, codec)(wire + b'\x09') == (

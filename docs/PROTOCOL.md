@@ -1656,7 +1656,7 @@ envelope 8i wraps it in, 8.1.7 (§19.8).
 
 9i takes O3LOGON in the key-value **OSESSKEY / OAUTH** envelope, thin-coded
 (`encode_o7_osesskey`, `encode_o7_oauth`, #2342): the 10g login's head and pairs
-(`_AUTH_HEAD`, `_AUTH_PAIR`) with the user raw, as a 10g client below 12.1 sends
+(`_AUTH_HEAD`, `_KEY_VALUE_PAIR`) with the user raw, as a 10g client below 12.1 sends
 them; mode 1 and then 0x101; the session pairs such a client sends, program,
 machine, pid and osuser (`AUTH_SID`), and at phase two `AUTH_PASSWORD` (the hex of
 the DES blocks and the pad count, as 8i's) and `AUTH_ACL`. Each reply is the RPA,
@@ -6844,7 +6844,7 @@ seerdb detects 8i from the PRO banner (major version 8) and pins field version 2
 default and wrongly takes the fv24 fast-auth path).
 
 **The envelope is 10g's at fixed widths.** Both calls are the 10g login's head
-and pairs (`_AUTH_HEAD`, `_AUTH_PAIR`, #2284) at the 8i codec's little-endian
+and pairs (`_AUTH_HEAD`, `_KEY_VALUE_PAIR`, #2284) at the 8i codec's little-endian
 widths: a pointer, the user's `ub4` length, the `ub4` mode (1 for OSESSKEY, 0x101
 for OAUTH), a pointer, the `ub4` pair count, two pointers and the user as a value
 (a `ub1` length and the bytes); then each pair, a `ub4` key length, the key as a
@@ -7416,7 +7416,7 @@ container is stamped 8.1.6.0 (`08 10 60 00`), below 10, so it is OCI's
 (§19.8d): 0x76, then 0x73 with O3LOGON inside, then 0x54, VERSION and 0x54.
 Every call and reply is in 8i's forms (`_O8I`):
 - **widths:** fixed little-endian ub4 / ub2 counts and one-byte pointers;
-  the AUTH calls read with `_AUTH_HEAD` and `_AUTH_PAIR`, as seerdb writes
+  the AUTH calls read with `_AUTH_HEAD` and `_KEY_VALUE_PAIR`, as seerdb writes
   them to an 8i server;
 - **the session key:** 8 bytes, the size the Mirror's O3LOGON already sends.
   11.2.0.2 gives sqlplus 9.2 16;
