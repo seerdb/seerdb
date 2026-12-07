@@ -453,6 +453,11 @@ _RECHUNKED_TEXT = {
     # value, where thin's codec writes one past 64 in its chunks; ojdbc14
     # reads either (#2770).
     ('_O7_STATUS_SHORT_TAIL', '_THIN'): ('when', 'code'),
+    # And a row's value past 252 bytes in chunks of 255, and a LONG's at any
+    # length, as the Mirror writes them (_THIN92), where thin's codec writes
+    # text in chunks of 64 and a LONG in chunks of 252 (#2983).
+    ('_O7_CELL', '_THIN'): ('chr', 'value'),
+    ('_O7_LONG_CELL', '_THIN'): ('long', 'value'),
 }
 
 

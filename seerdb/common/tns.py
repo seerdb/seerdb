@@ -1934,11 +1934,33 @@ class _O9iCodec(_OciWideCodec):
     read_chr = staticmethod(_O8iCodec.read_chr)
 
 
+class _Thin92Codec(_ThinCodec):
+    """What a server writes JDBC thin 9.2 (ojdbc14) in a row or a block's OUT
+    values (#2983): thin's primitives, but text a ub1 length up to 252 bytes
+    and past them 0xFE and chunks of up to 255 bytes, and a LONG's content
+    always so chunked. 11.2.0.2 sends a 253-byte VARCHAR2 as one chunk of 253
+    and a 300-byte one as 255 and 45, where thin's own chunks of 64 before
+    12.1 are what a client writes; a 6000-character LONG as 23 chunks of 255
+    and one of 135 (captured). ojdbc14 reads both forms."""
+
+    @staticmethod
+    def chr(data: str | bytes) -> bytes:
+        raw = data.encode('utf-8') if isinstance(data, str) else data
+        if len(raw) > TNS_MAX_SHORT_LENGTH:
+            return _OciCodec._chunked(raw)
+        return bytes([len(raw)]) + raw
+
+    @staticmethod
+    def long(data: bytes | None) -> bytes:
+        return b'\x00' if data is None else _OciCodec._chunked(data)
+
+
 _THIN = _ThinCodec()
 _OCI = _OciCodec()
 _OCI_WIDE = _OciWideCodec()
 _O8I = _O8iCodec()
 _O9I = _O9iCodec()
+_THIN92 = _Thin92Codec()
 _bytes_with_length = _THIN.value
 _oci_value_bytes = _OCI.value
 
@@ -18725,6 +18747,11 @@ def decode_o7_all7(Body: bytes) -> dict[str, Any]:
     }
 
 
+# The widest bind a 9i statement carries in place; one declared wider is
+# LONG-class.
+_O7_MAX_STRING_SIZE = 4000
+
+
 def decode_o7_bind_rows(
     Data: bytes, Binds: list[dict[str, Any]], Count: int
 ) -> list[list]:
@@ -18732,8 +18759,11 @@ def decode_o7_bind_rows(
     (``Binds``): each a TTI_RXD and a value per bind, read as the 10g+ server
     reads them -- one row for an execute, one per row of an array DML
     (captured, ojdbc14 to 11.2.0.2, #2770). A VARNUM, which ojdbc14 binds a
-    number as, carries a NUMBER's bytes. Raises :class:`Truncated` on fewer
-    rows, or a row cut short: the rest is in the packets after."""
+    number as, carries a NUMBER's bytes. A bind declared past 4000 bytes, a
+    LONG or LONG RAW ojdbc14 streams (declared 0x7FFFFFFF), is LONG-class: its
+    value comes after the row's others, chunked, wherever it is bound
+    (captured, #2983), as the 10g+ form's do. Raises :class:`Truncated` on
+    fewer rows, or a row cut short: the rest is in the packets after."""
     Types = [
         (
             TNS_TYPE_NUMBER if B['data_type'] == TNS_TYPE_VARNUM else B['data_type'],
@@ -18743,10 +18773,10 @@ def decode_o7_bind_rows(
         )
         for B in Binds
     ]
+    Long = [I for I, B in enumerate(Binds) if B['max_length'] > _O7_MAX_STRING_SIZE]
+    Order = [I for I in range(len(Binds)) if I not in Long] + Long
     try:
-        (Rows, _) = _read_bind_rows(
-            Data, Types, [0] * len(Types), list(range(len(Types)))
-        )
+        (Rows, _) = _read_bind_rows(Data, Types, [0] * len(Types), Order)
     except IndexError:
         raise Truncated('TTI_ALL7: its bind values cut short') from None
     if len(Rows) < Count:
@@ -18771,8 +18801,8 @@ _O7_OPENED_TO_THIN = wire_schema.compile_encoder(_O7_OPENED, _THIN)
 _O7_OPENED_HEAD_FROM_THIN = wire_schema.compile_decoder(_O7_OPENED[:-1], _THIN)
 _O7_EXEC_RPA_TO_THIN = wire_schema.compile_encoder(_O7_EXEC_RPA, _THIN)
 _O7_DESCRIBE_TO_THIN = wire_schema.compile_encoder(_O7_DESCRIBE, _THIN)
-_O7_CELL_TO_THIN = wire_schema.compile_encoder(_O7_CELL, _THIN)
-_O7_LONG_CELL_TO_THIN = wire_schema.compile_encoder(_O7_LONG_CELL, _THIN)
+_O7_CELL_TO_THIN92 = wire_schema.compile_encoder(_O7_CELL, _THIN92)
+_O7_LONG_CELL_TO_THIN92 = wire_schema.compile_encoder(_O7_LONG_CELL, _THIN92)
 
 
 def encode_o7_opened(Cursor: int) -> bytes:
@@ -18786,8 +18816,9 @@ def encode_o7_exec_rpa(Scn: int = 0) -> bytes:
 
 
 # The types a 9i describe names with the character set and form, and flag
-# 0x80, as 11.2.0.2 describes VARCHAR2 and CHAR columns to ojdbc14.
-_O7_CHARACTER_TYPES = frozenset({TNS_TYPE_VARCHAR, TNS_TYPE_CHAR})
+# 0x80, as 11.2.0.2 describes VARCHAR2, CHAR and LONG columns to ojdbc14
+# (LONG: #2983).
+_O7_CHARACTER_TYPES = frozenset({TNS_TYPE_VARCHAR, TNS_TYPE_CHAR, TNS_TYPE_LONG})
 
 
 def _o7_describe_column(Col: ColumnMeta) -> dict[str, Any]:
@@ -18795,9 +18826,14 @@ def _o7_describe_column(Col: ColumnMeta) -> dict[str, Any]:
     Character = Col.data_type in _O7_CHARACTER_TYPES
     (Charset, Csfrm) = (Col.charset, Col.csfrm) if Character else (0, 0)
     MaxLength = describe_wire_length(Col)
-    if Col.data_type == TNS_TYPE_DATE:
-        # 11.2.0.2 describes a DATE to ojdbc14 with a length of 1 (captured).
+    if Col.data_type in (TNS_TYPE_DATE, TNS_TYPE_RID):
+        # 11.2.0.2 describes a DATE and a ROWID to ojdbc14 with a length of 1
+        # (captured; the ROWID: #2983).
         MaxLength = 1
+    elif Col.data_type in _LONG_DATA_TYPES:
+        # A LONG and a LONG RAW with none, however long a row's value
+        # (captured, #2983).
+        MaxLength = 0
     elif Col.data_type in (TNS_TYPE_CLOB, TNS_TYPE_BLOB):
         # And a LOB with 4000, a CLOB as text of the database's character
         # set, an NCLOB of the national one (captured).
@@ -18895,9 +18931,9 @@ def encode_o7_cell(Value: object, DataType: int) -> bytes:
     Oracle keeps one: 11.2.0.2 sends ojdbc14 ``07 78 64 01 01 01 01 01`` for
     2000-01-01 00:00:00.0 (captured, #2770)."""
     if Value is None:
-        return _O7_CELL_TO_THIN({'value': b'', 'indicator': -1})
+        return _O7_CELL_TO_THIN92({'value': b'', 'indicator': -1})
     if DataType in _LONG_DATA_TYPES:
-        return _O7_LONG_CELL_TO_THIN({'value': _long_content(Value), 'indicator': 0})
+        return _O7_LONG_CELL_TO_THIN92({'value': _long_content(Value), 'indicator': 0})
     if (
         DataType == TNS_TYPE_TIMESTAMP
         and isinstance(Value, datetime.datetime)
@@ -18905,7 +18941,7 @@ def encode_o7_cell(Value: object, DataType: int) -> bytes:
     ):
         DataType = TNS_TYPE_DATE
     (Payload, _Text) = value_payload(Value, DataType)
-    return _O7_CELL_TO_THIN({'value': Payload, 'indicator': 0})
+    return _O7_CELL_TO_THIN92({'value': Payload, 'indicator': 0})
 
 
 # --- JDBC thin 9.2's PL/SQL blocks, the server's half (#2770) ---------------

@@ -43,6 +43,7 @@ from seerdb.common.tns import (
     decode_marker_type,
     encode_fv2_status,
     encode_marker_body,
+    encode_o7_cell,
 )
 from seerdb.common.tns_consts import (
     ORA_INVALID_CURSOR,
@@ -56,8 +57,11 @@ from seerdb.common.tns_consts import (
     TNS_TYPE_CHAR,
     TNS_TYPE_CLOB,
     TNS_TYPE_DATE,
+    TNS_TYPE_LONG,
+    TNS_TYPE_LONGRAW,
     TNS_TYPE_NUMBER,
     TNS_TYPE_RAW,
+    TNS_TYPE_RID,
     TNS_TYPE_TIMESTAMP,
     TNS_TYPE_VARCHAR,
 )
@@ -432,6 +436,59 @@ _L14_RESULTS: dict[str, _Answer] = {
 }
 
 
+# --- ... and for each of the LONG, LONG RAW and ROWID values' (#2983) --------
+_RL14L_ROWID = (386473, 4, 926)
+_RL14R_ROWID = (386474, 4, 934)
+_RL14_ID = ColumnMeta(b'ID', TNS_TYPE_NUMBER, 22, 0, precision=0, scale=-127)
+_RL14_AFTER = ColumnMeta(b'AFTER', TNS_TYPE_VARCHAR, 10, 0)
+_RL14_LONG = 'x' + 'y' * 5998 + 'z'
+_RL14_LONG_RAW = bytes(i % 256 for i in range(5000))
+
+
+def _rl14_insert(table: tuple[int, int, int]) -> Callable[[list], Result]:
+    return lambda binds: Result(rowcount=1, last_rowid=_rowid(binds[0] - 1, table))
+
+
+_RL14_RESULTS: dict[str, _Answer] = {
+    **_NLS_RESULTS,
+    'drop table': Result(),
+    'create table': Result(),
+    'insert into pyoracle_rl14l': _rl14_insert(_RL14L_ROWID),
+    'insert into pyoracle_rl14r': _rl14_insert(_RL14R_ROWID),
+    'select id, l, after': Result(
+        columns=[_RL14_ID, ColumnMeta(b'L', TNS_TYPE_LONG, 0, 0), _RL14_AFTER],
+        rows=[(1, 'short', 'after'), (2, None, 'after'), (3, _RL14_LONG, 'after')],
+    ),
+    'select id, r, after': Result(
+        columns=[
+            _RL14_ID,
+            ColumnMeta(b'R', TNS_TYPE_LONGRAW, 0, 0, charset=0, csfrm=0),
+            _RL14_AFTER,
+        ],
+        rows=[
+            (1, b'\x01\x02\xff', 'after'),
+            (2, None, 'after'),
+            (3, _RL14_LONG_RAW, 'after'),
+        ],
+    ),
+    'select rowid, id, after': Result(
+        columns=[
+            ColumnMeta(b'ROWID', TNS_TYPE_RID, 0, 0, charset=0, csfrm=0, null_ok=0),
+            _RL14_ID,
+            _RL14_AFTER,
+        ],
+        rows=[(_rowid(i, _RL14L_ROWID), i + 1, 'after') for i in range(3)],
+    ),
+    'select rowid from': Result(
+        columns=[
+            ColumnMeta(b'ROWID', TNS_TYPE_RID, 0, 0, charset=0, csfrm=0, null_ok=0)
+        ],
+        rows=[(_rowid(2, _RL14L_ROWID),)],
+    ),
+    'select id, after': Result(columns=[_RL14_ID, _RL14_AFTER], rows=[(3, 'after')]),
+}
+
+
 class _BlocksBackend(_Backend):
     # One that parses a statement without running it, as the passthrough
     # does: a block that doesn't compile fails at its call.
@@ -748,6 +805,33 @@ def test_ojdbc14s_lobs_are_answered_as_11_2_answers_them() -> None:
     assert bound == [[5, 'bound text', b'\t\x08\x07'], [6, None, None]]
 
 
+def test_ojdbc14s_longs_and_rowids_are_answered_as_11_2_answers_them() -> None:
+    # A LONG or LONG RAW bound as a stream, its value after the others, and
+    # LONG, LONG RAW and ROWID columns read; a value past 252 bytes in chunks
+    # of 255 (#2983).
+    backend = _Backend(_RL14_RESULTS)
+    session = _Session(backend)
+    try:
+        checked = _replay(session, _exchange('jdbc14_longs_11g.txt'))
+    finally:
+        user = session.close()
+    assert user == 'pyo'
+    assert checked == 56
+    bound = [
+        binds for sql, binds in backend.bound if sql.startswith('insert') and binds
+    ]
+    assert bound == [
+        [1, 'short'],
+        [2, None],
+        [3, _RL14_LONG],
+        [1, b'\x01\x02\xff'],
+        [2, None],
+        [3, _RL14_LONG_RAW],
+    ]
+    # The ROWID read back, bound as its text.
+    assert backend.bound[-3][1] == [_rowid(2, _RL14L_ROWID)]
+
+
 def test_a_lob_bind_with_a_value_is_refused() -> None:
     # A CLOB bound with a locator, which isn't read yet.
     session = _Session(_Backend({'SELECT 1': Result(columns=_ID, rows=[(1,)])}))
@@ -918,6 +1002,19 @@ def test_a_column_type_not_served_yet_is_refused() -> None:
         session.close()
     assert status['code'] == ORA_UNSUPPORTED_NETWORK_DATATYPE
     assert f'column type {TNS_TYPE_BFILE}' in bytes(status['message']).decode()
+
+
+def test_text_past_252_bytes_is_chunked_as_11_2_chunks_it() -> None:
+    # 11.2.0.2 sends ojdbc14 a 252-byte VARCHAR2 with a length byte, a 253-byte
+    # one as a chunk of 253 and a 300-byte one as 255 and 45, each chunked
+    # value ended with a chunk of 0, then the indicator (captured, #2983).
+    assert encode_o7_cell('w' * 252, TNS_TYPE_VARCHAR) == b'\xfc' + b'w' * 252 + b'\x00'
+    assert encode_o7_cell('x' * 253, TNS_TYPE_VARCHAR) == (
+        b'\xfe\xfd' + b'x' * 253 + b'\x00\x00'
+    )
+    assert encode_o7_cell('v' * 300, TNS_TYPE_VARCHAR) == (
+        b'\xfe\xff' + b'v' * 255 + b'\x2d' + b'v' * 45 + b'\x00\x00'
+    )
 
 
 def test_a_cursor_never_opened_is_an_invalid_cursor() -> None:

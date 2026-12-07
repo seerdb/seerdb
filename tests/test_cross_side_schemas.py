@@ -491,6 +491,9 @@ _O7_BLOB_COLUMNS = [{'data_type': TNS_TYPE_BLOB, 'column_name': b'B'}]
 _O7_TEXT_COLUMNS = [
     {'data_type': TNS_TYPE_VARCHAR, 'column_name': b'S', 'data_length': 10},
     {'data_type': TNS_TYPE_VARCHAR, 'column_name': b'T', 'data_length': 10},
+    # Past 252 bytes, in chunks of 255 (#2983).
+    {'data_type': TNS_TYPE_VARCHAR, 'column_name': b'U', 'data_length': 300},
+    {'data_type': TNS_TYPE_VARCHAR, 'column_name': b'V', 'data_length': 300},
 ]
 _O7_LONG_COLUMNS = [{'data_type': TNS_TYPE_LONG, 'column_name': b'L'}]
 
@@ -1333,11 +1336,13 @@ ROWS = (
                 [
                     tns.encode_o7_cell('ab', TNS_TYPE_VARCHAR),
                     tns.encode_o7_cell(None, TNS_TYPE_VARCHAR),
+                    tns.encode_o7_cell('u' * 253, TNS_TYPE_VARCHAR),
+                    tns.encode_o7_cell('v' * 300, TNS_TYPE_VARCHAR),
                 ]
             ]
         ),
         read=lambda reply: tns.decode_fv2_exec_status(reply, _O7_TEXT_COLUMNS)[:2],
-        expected=([['ab', None]], 1403),
+        expected=([['ab', None, 'u' * 253, 'v' * 300]], 1403),
         field_versions=_PRE10,
     ),
     Row(

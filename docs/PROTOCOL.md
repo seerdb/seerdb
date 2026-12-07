@@ -7048,7 +7048,13 @@ its calls to 11.2.0.2, captured on 2026-11-29 and 2026-11-30:
   | a `Date` | DATE (12) | 7 |
   | a `Timestamp` | TIMESTAMP (180) | 11 |
   | a `byte[]` | RAW (23) | 2000 |
+  | a `Reader` (`setCharacterStream`) | LONG (8) | `7fffffff` |
+  | an `InputStream` (`setBinaryStream`) | LONG RAW (24) | `7fffffff` |
 
+  A LONG or LONG RAW so bound is LONG-class: its value comes after the row's
+  other values wherever it is bound, chunked (§19.3.1), as the 10g+ form's
+  do (#2983). ojdbc14 refuses a stream in a batch itself ("streams type
+  cannot be used in batching"), so a row of binds holds one at most per call.
   A batch (`executeBatch`) is one call. Its head's count is the batch's rows,
   and the rows follow one after another. A query run again on its cursor sends
   `0x8068` with the new binds, no SQL and no define entries. Its rows, as many
@@ -7056,7 +7062,12 @@ its calls to 11.2.0.2, captured on 2026-11-29 and 2026-11-30:
 - **A batch** is the row header (`06 02 <columns> 00 <asked> 00`, the 9i
   `_O7_RXH`) and each row: `07`, then each cell, the value as the 10g+ row
   carries it and an indicator, `00`, or `81 01` (-1) for a NULL with an empty
-  value. A full batch ends `08 01 02 00 00` and a status with code 0 and the
+  value. A value up to 252 bytes comes with a length byte. Past 252 it is
+  `fe`, then chunks of up to 255 bytes each behind its length, then `00`: a
+  253-byte VARCHAR2 is one chunk of 253, a 300-byte one 255 and 45, a LONG
+  of 6000 characters 23 of 255 and one of 135. A LONG or LONG RAW is chunked
+  so at any length: `fe 05 'short' 00` (#2983). Not thin's 64-byte chunks,
+  which are what a client writes before 12.1. A full batch ends `08 01 02 00 00` and a status with code 0 and the
   rows fetched so far. A batch shorter than asked, or none, ends with
   ORA-01403 in the status, with the same count.
 - **The status** is the short one of §19.4, with:
@@ -7096,7 +7107,13 @@ its calls to 11.2.0.2, captured on 2026-11-29 and 2026-11-30:
   a NUMBER literal its own (`SELECT 1 FROM dual`: 2), and a NUMBER of no
   precision scale -127 (`81 7f`). A column's length is its bytes: 5 for the
   literal `'café'`, and the name's two lengths both count bytes, 7 and 7 for
-  `'CAFÉ'`.
+  `'CAFÉ'`. A LONG is described as a VARCHAR2 is, flag `0x80`, the
+  database's charset and form 1, a LONG RAW with 0s, each with a length of
+  0; a ROWID as type 11 with a length of 1. A ROWID's cell is its 18
+  characters' text, a VARCHAR2's cell (#2983).
+- **A query with a LONG or LONG RAW column** is fetched a row at a time:
+  ojdbc14 asks for 1 where it asks for 10 otherwise, and its fetch past the
+  last row ends with ORA-01403.
 - **A TIMESTAMP with no fraction of a second** comes in 7 bytes, as a DATE:
   `07 78 64 01 01 01 01 01` for 2000-01-01 00:00:00.
 
