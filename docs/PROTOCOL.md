@@ -1098,7 +1098,7 @@ fetches, DDL, DML, `COMMIT`, `ROLLBACK` and a failing statement.
   (`SQLT_NTY`) binds one (#2463), measured on a dedicated session: the
   descriptor an ADT (109) of 2000 bytes carrying the type's 16-byte OID and its
   version, flags 0 and no charset; the value the native object cell a fetched
-  object column carries (`_O9I_OBJECT_CELL`): the constructed 36-byte toid, no
+  object column carries (`_OBJECT_IMAGE`): the constructed 36-byte toid, no
   object OID or snapshot, version 0, the image's length, the TOP_LEVEL flags and
   the packed image -- the toid and image the 12c+ thin bind sends, byte for
   byte. Bound OUT, an unset object Var goes as OCI's atomically NULL instance:
@@ -1110,7 +1110,7 @@ fetches, DDL, DML, `COMMIT`, `ROLLBACK` and a failing statement.
   process (`ORA-03137 [3146]`).
 - **An object or collection column** (XMLType among them) is described as
   type 109 with its type's schema and name, and its row cell is the native 9.2
-  form's image (`_O9I_OBJECT_CELL`): the 9i native dialect's reader takes it as
+  form's image (`_OBJECT_IMAGE`): the 9i native dialect's reader takes it as
   it is, and the cursor decodes the image against the type the dictionary
   describes, as on every tier. sqlplus 11.2 fetches each type's descriptor
   first, with a run of `TTI_KOD` (`0x5c`) calls; seerdb needs none of them.
@@ -7969,7 +7969,7 @@ value and an `sb2` indicator, with no return code (`_O8I_OUT_CELL`: `02 c1 33 00
 00` = 50, `08 proc-out 00 00`, `03 c2 02 08 00 00` = 107; a NULL is an empty
 value and `ff ff`), then the RPA + OER. An OUT bind the block never assigned is
 `ff` where the value would be and the indicator 3105, `ff 21 0c`
-(`_O8I_OUT_UNASSIGNED`), as 9i marks one (§19.7, #801). A reply carrying long
+(`_OUT_UNASSIGNED`), as 9i marks one (§19.7, #801). A reply carrying long
 OUT values spans packets — a 4000-character value's is 2009, 2009 and 105
 bytes — none marked last, so the reader reads on until the vector, every value
 the vector marks OUT and a whole status are there (`o8i_block_complete`, #2334);
@@ -8277,7 +8277,7 @@ VARCHAR2(10))` and `seerdb_va9` a `VARRAY(5) OF NUMBER`:
   NULL indicator.
 
 9i's native form (§19.18) carries the same image in fixed-width fields
-(`_O9I_OBJECT_CELL`).
+(`_OBJECT_IMAGE`).
 
 **Binding an object or a collection** (SeerODBC #172), measured with ojdbc14
 on 9.2.0.4. It binds `seerdb_pt9(7, 'seven')` and a VARRAY into an INSERT,
