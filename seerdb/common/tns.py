@@ -21024,7 +21024,8 @@ _O7_EXEC_RPA: wire_schema.Schema = (
 )
 _O7_EXEC_RPA_TO_THIN = wire_schema.compile_encoder(_O7_EXEC_RPA, _THIN)
 _O7_DESCRIBE_TO_THIN = wire_schema.compile_encoder(_O7_DESCRIBE, _THIN)
-_O7_EMPTY_CELL_TO_THIN = wire_schema.compile_encoder(_O7_EMPTY_CELL, _THIN)
+_O7_CELL_TO_THIN = wire_schema.compile_encoder(_O7_CELL, _THIN)
+_O7_LONG_CELL_TO_THIN = wire_schema.compile_encoder(_O7_LONG_CELL, _THIN)
 
 
 def encode_o7_opened(Cursor: int) -> bytes:
@@ -21139,26 +21140,25 @@ def encode_o7_rows(Cells: list[list[bytes]], Columns: int, Asked: int) -> bytes:
     return b''.join(Out)
 
 
-def encode_o7_cell(Framed: bytes | None) -> bytes:
-    """A 9i row's cell (``_O7_CELL``): a value as :func:`encode_value` frames
-    it and the indicator 0, or for ``None``, NULL: an empty value and -1."""
-    if Framed is None:
-        return bytes([0]) + _O7_EMPTY_CELL_TO_THIN({'indicator': -1})
-    return Framed + _O7_EMPTY_CELL_TO_THIN({'indicator': 0})
-
-
-def encode_o7_value(Value: object, DataType: int) -> bytes:
-    """A 9i row's value as :func:`encode_value` frames it, but a TIMESTAMP
-    with no fraction of a second in 7 bytes, a DATE's, as Oracle keeps one:
-    11.2.0.2 sends ojdbc14 ``07 78 64 01 01 01 01 01`` for 2000-01-01
-    00:00:00.0 (captured, #2770)."""
+def encode_o7_cell(Value: object, DataType: int) -> bytes:
+    """A 9i row's cell, in the schema the client reads it with (#2970): the
+    value and the indicator 0 (``_O7_CELL``), a LONG's chunked
+    (``_O7_LONG_CELL``), or for ``None``, NULL: an empty value and -1. A
+    TIMESTAMP with no fraction of a second comes in 7 bytes, a DATE's, as
+    Oracle keeps one: 11.2.0.2 sends ojdbc14 ``07 78 64 01 01 01 01 01`` for
+    2000-01-01 00:00:00.0 (captured, #2770)."""
+    if Value is None:
+        return _O7_CELL_TO_THIN({'value': b'', 'indicator': -1})
+    if DataType in _LONG_DATA_TYPES:
+        return _O7_LONG_CELL_TO_THIN({'value': _long_content(Value), 'indicator': 0})
     if (
         DataType == TNS_TYPE_TIMESTAMP
         and isinstance(Value, datetime.datetime)
         and not Value.microsecond
     ):
-        return encode_value(Value, TNS_TYPE_DATE)
-    return encode_value(Value, DataType)
+        DataType = TNS_TYPE_DATE
+    (Payload, _Text) = value_payload(Value, DataType)
+    return _O7_CELL_TO_THIN({'value': Payload, 'indicator': 0})
 
 
 # --- JDBC thin 9.2's PL/SQL blocks, the server's half (#2770) ---------------
