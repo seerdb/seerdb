@@ -1363,6 +1363,17 @@ ROWS = (
         expected=(3, 0),
         field_versions=_PRE10,
     ),
+    # A login's key-value pair (#2992), one past 252 bytes as a long verifier
+    # value is: the client writes the AUTH's pairs and reads the server's, the
+    # Mirror reads the AUTH's and writes its replies'.
+    Row(
+        name='a login key-value pair',
+        schema='_KEY_VALUE_PAIR',
+        write=lambda: tns.encode_kv(b'AUTH_VFR_DATA', bytes(range(256)) * 2, 6949),
+        read=lambda reply: tns.decode_kv(reply, 1, [], {}),
+        expected=([(b'AUTH_VFR_DATA', bytes(range(256)) * 2)], b''),
+        field_versions=_PRE12 + _FROM12,
+    ),
 )
 
 # Schemas tns.py compiles both an encoder and a decoder for that only one side
