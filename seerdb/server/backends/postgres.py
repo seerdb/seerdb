@@ -9452,6 +9452,34 @@ _FROM_DUAL_ONLY = re.compile(
 )
 
 
+# A cast's target ROWID or UROWID[(n)], as `CAST(x AS ROWID)` names one: the
+# type ends the call. Without the rule the name reached PostgreSQL, which has no
+# such type, or the ROWID rewrites took it for the pseudo-column (#2987).
+_ROWID_CAST_TARGET = re.compile(
+    r'\bAS\s+(UROWID|ROWID)\b(?:\s*\(\s*(\d+)\s*\))?(?=\s*\))', re.IGNORECASE
+)
+
+
+def _rowid_cast_target_sub(match: 're.Match[str]') -> str:
+    if match.group(1).upper() == 'ROWID':
+        return 'AS ora_rowid'
+    return f'AS varchar({match.group(2) or _LOCATOR_LENGTHS["UROWID"]})'
+
+
+def _translate_rowid_casts(sql: str) -> str:
+    """`sql` with a CAST to ROWID made one to the ora_rowid domain, which
+    refuses text that is no rowid with ORA-01410 as Oracle does, and one to
+    UROWID[(n)] to varchar(n), 4000 by default: the types a ROWID and a
+    UROWID column take (#2987). The describe says ROWID and UROWID again
+    (_computed_rowid_columns)."""
+    (masked, contents) = _mask_quoted(sql)
+    if _ROWID_CAST_TARGET.search(masked) is None:
+        return sql
+    return _unmask_quoted(
+        _ROWID_CAST_TARGET.sub(_rowid_cast_target_sub, masked), contents
+    )
+
+
 def _rowid_of_dual(sql: str) -> str:
     """`sql` with a ROWID read from DUAL as DUAL's fixed one (#2059), where the
     statement reads DUAL and nothing else."""
@@ -11593,6 +11621,44 @@ def _computed_national_columns(sql: str) -> dict[int, int]:
         target = _NATIONAL_CAST_TARGET.search(item, cast.end(), close)
         if target is not None:
             found[index] = int(target.group(1) or target.group(2) or 1)
+    return found
+
+
+# The target of a cast that ends there, ROWID or UROWID[(n)] (#2987).
+_ROWID_CAST_ITEM_TARGET = re.compile(
+    r'\bAS\s+(UROWID|ROWID)\b(?:\s*\(\s*\d+\s*\))?\s*\Z', re.IGNORECASE
+)
+
+
+@_kept_per_text
+def _computed_rowid_columns(sql: str) -> dict[int, int]:
+    """The select-list positions of an Oracle query that CAST a value to ROWID
+    or UROWID, each with the type, TNS_TYPE_RID or TNS_TYPE_UROWID (#2987).
+
+    The translation makes the target the ora_rowid domain or a varchar, which
+    PostgreSQL describes as its text; Oracle describes the ROWID or the UROWID.
+    Only an item that is the whole cast is recognised.
+    """
+    words, _rownums = _top_level_words(sql)
+    if not words or words[0][1] != 'SELECT':
+        return {}
+    start = words[0][0] + len('SELECT')
+    end = next((pos for pos, word in words if word == 'FROM'), len(sql))
+    items = [sql[s:e].strip() for s, e in _top_level_items(sql, start, end)]
+    if any(item == '*' or item.endswith('.*') for item in items):
+        return {}  # the positions are the expanded columns', not the items'
+    found = {}
+    for index, item in enumerate(items):
+        cast = _CAST_ITEM.match(item)
+        if cast is None:
+            continue
+        close = _matching_paren(item, cast.end() - 1)
+        if close >= len(item) or not _ITEM_ALIAS.fullmatch(item[close + 1 :].strip()):
+            continue
+        target = _ROWID_CAST_ITEM_TARGET.search(item, cast.end(), close)
+        if target is not None:
+            urowid = target.group(1).upper() == 'UROWID'
+            found[index] = TNS_TYPE_UROWID if urowid else TNS_TYPE_RID
     return found
 
 
@@ -13861,6 +13927,7 @@ def _rewritten_idiom_text(sql: str) -> str:
         'json-constructor-values', _translate_json_constructor_values(sql), sql
     )
     sql = _ruled('vector-functions', _translate_vector_functions(sql), sql)
+    sql = _ruled('rowid-casts', _translate_rowid_casts(sql), sql)
     sql = _ruled('rowid-of-dual', _rowid_of_dual(sql), sql)
     # The rewrites change Oracle words into PostgreSQL ones, and a string
     # literal or a quoted identifier holding such a word is data, not SQL:
@@ -21839,7 +21906,17 @@ class PostgresBackend:
         pk = self._iot_pk.get(_bare_table(table.group(1)))
         if pk is None:
             return sql
-        return _ROWID_WORD.sub(_urowid_expression(pk), sql)
+        expression = _urowid_expression(pk)
+
+        def rowid(match: 're.Match[str]') -> str:
+            # A cast's target, `CAST(x AS ROWID)`, is the type, which the
+            # translation maps (_translate_rowid_casts, #2987).
+            before = _AS_BEFORE.search(sql, 0, match.start())
+            if before is not None and _ROWID_CAST_TARGET.match(sql, before.start()):
+                return match.group(0)
+            return expression
+
+        return _ROWID_WORD.sub(rowid, sql)
 
     def _forget_raw_targets(self) -> None:
         self._has_raw_targets_cache = None
@@ -24436,6 +24513,15 @@ class PostgresBackend:
                         charset=AL16UTF16_CHARSET,
                         data_length=2 * length,
                         max_size=length,
+                    )
+            # And a CAST to ROWID / UROWID, its ora_rowid / varchar the text
+            # (#2987).
+            for i, kind in _computed_rowid_columns(original).items():
+                if i < len(columns) and columns[i].data_type == TNS_TYPE_VARCHAR:
+                    columns[i] = replace(
+                        _rowid_column_meta(cursor.description[i].name, kind),
+                        name=columns[i].name,
+                        null_ok=columns[i].null_ok,
                     )
         tstz = [
             i for i, col in enumerate(columns) if col.data_type == TNS_TYPE_TIMESTAMPTZ
