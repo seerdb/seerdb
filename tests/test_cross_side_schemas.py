@@ -492,6 +492,7 @@ _O7_TEXT_COLUMNS = [
     {'data_type': TNS_TYPE_VARCHAR, 'column_name': b'S', 'data_length': 10},
     {'data_type': TNS_TYPE_VARCHAR, 'column_name': b'T', 'data_length': 10},
 ]
+_O7_LONG_COLUMNS = [{'data_type': TNS_TYPE_LONG, 'column_name': b'L'}]
 
 
 def _oci_read(body: bytes) -> dict[str, Any]:
@@ -1326,22 +1327,28 @@ ROWS = (
     ),
     Row(
         name="9i's cells",
-        schema='_O7_EMPTY_CELL',
+        schema='_O7_CELL',
         write=lambda: _o7_rows(
             [
                 [
-                    tns.encode_o7_cell(tns.encode_value('ab', TNS_TYPE_VARCHAR)),
-                    tns.encode_o7_cell(None),
+                    tns.encode_o7_cell('ab', TNS_TYPE_VARCHAR),
+                    tns.encode_o7_cell(None, TNS_TYPE_VARCHAR),
                 ]
             ]
         ),
         read=lambda reply: tns.decode_fv2_exec_status(reply, _O7_TEXT_COLUMNS)[:2],
         expected=([['ab', None]], 1403),
         field_versions=_PRE10,
-        mismatch=(
-            'the Mirror writes a cell as its value, then the indicator '
-            '(_O7_EMPTY_CELL); the client reads it whole (_O7_CELL)'
+    ),
+    Row(
+        name="9i's LONG cells",
+        schema='_O7_LONG_CELL',
+        write=lambda: _o7_rows(
+            [[tns.encode_o7_cell(_LONG, TNS_TYPE_LONG)]],
         ),
+        read=lambda reply: tns.decode_fv2_exec_status(reply, _O7_LONG_COLUMNS)[:2],
+        expected=([[_LONG]], 1403),
+        field_versions=_PRE10,
     ),
     Row(
         name="9i's DML status",

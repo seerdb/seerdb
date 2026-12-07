@@ -184,7 +184,6 @@ from seerdb.common.tns import (
     encode_o7_opened,
     encode_o7_out_row,
     encode_o7_rows,
-    encode_o7_value,
     encode_o8i_bind_request,
     encode_o8i_direct_path_refusal,
     encode_o8i_exec_reply,
@@ -2696,9 +2695,7 @@ class _Pre10gThinSession:
 
 def _pre10g_cell(value: object, column: ColumnMeta) -> bytes:
     value, column = _carried_cell(value, column)
-    if value is None:
-        return encode_o7_cell(None)
-    return encode_o7_cell(encode_o7_value(value, column.data_type))
+    return encode_o7_cell(value, column.data_type)
 
 
 def _pre10g_bind_type(bind: dict) -> int:
@@ -2713,7 +2710,7 @@ def _pre10g_out_cell(value: object, data_type: int) -> bytes:
     # value need not be: a number into a string, text into a NUMBER or RAW, a
     # date into a TIMESTAMP. An empty string is NULL, as in Oracle.
     if value is None or value == '':
-        return encode_o7_cell(None)
+        return encode_o7_cell(None, data_type)
     value = as_declared_type(value, data_type)
     if data_type in (TNS_TYPE_VARCHAR, TNS_TYPE_CHAR) and not isinstance(value, str):
         value = str(value)
@@ -2722,7 +2719,7 @@ def _pre10g_out_cell(value: object, data_type: int) -> bytes:
     ):
         if isinstance(value, datetime.date):
             value = datetime.datetime.combine(value, datetime.time())
-    return encode_o7_cell(encode_o7_value(value, data_type))
+    return encode_o7_cell(value, data_type)
 
 
 def _pre10g_unsupported(what: str) -> bytes:
