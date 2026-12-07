@@ -1167,6 +1167,11 @@ def test_iot_rowid_renders_a_star_prefixed_logical_rowid() -> None:
     assert (
         backend._rewrite_iot_rowid('SELECT ROWID FROM heap') == 'SELECT ROWID FROM heap'
     )
+    # A cast's target ROWID is the type, which the translation maps (#2987).
+    assert (
+        backend._rewrite_iot_rowid('SELECT CAST(NULL AS ROWID), ROWID FROM t')
+        == f'SELECT CAST(NULL AS ROWID), {expr} FROM t'
+    )
 
 
 def test_a_bare_call_statement_is_made_one_plpgsql_runs() -> None:
@@ -1490,6 +1495,41 @@ def test_a_national_cast_is_found_in_the_select_list() -> None:
     assert _computed_national_columns(
         "SELECT n'xyz', 'abc', N'it''s' AS q, N'a' || 'b' FROM dual"
     ) == {0: 3, 2: 4}
+
+
+def test_a_rowid_cast_is_found_in_the_select_list() -> None:
+    # The select-list casts to ROWID and UROWID[(n)], from the Oracle
+    # statement (#2987); one inside an expression, or the inner one of a
+    # nested cast, is not the item.
+    from seerdb.common.tns_consts import TNS_TYPE_RID, TNS_TYPE_UROWID
+    from seerdb.server.backends.postgres import _computed_rowid_columns
+
+    assert _computed_rowid_columns(
+        'SELECT CAST(NULL AS ROWID) r, a, cast(b as urowid), '
+        'CAST(c AS UROWID(100)) AS d, CAST(CAST(e AS ROWID) AS VARCHAR2(18)) FROM t'
+    ) == {0: TNS_TYPE_RID, 2: TNS_TYPE_UROWID, 3: TNS_TYPE_UROWID}
+    assert _computed_rowid_columns("SELECT CAST(a AS ROWID) || 'x' FROM t") == {}
+    assert _computed_rowid_columns('SELECT * FROM t') == {}
+
+
+def test_a_rowid_cast_takes_the_type_a_rowid_column_takes() -> None:
+    # A cast's target ROWID is the ora_rowid domain and UROWID[(n)] a
+    # varchar(n), 4000 by default, as their columns are (#2987); the ROWID
+    # pseudo-column inside the cast is rewritten as anywhere, and a quoted one
+    # is left alone.
+    rowid = 'sys.ora_rowid(tableoid, ctid)'
+    assert _translate_idioms('SELECT CAST(NULL AS ROWID) FROM t') == (
+        'SELECT CAST(NULL AS ora_rowid) FROM t'
+    )
+    assert _translate_idioms('SELECT CAST(ROWID AS UROWID) FROM t') == (
+        f'SELECT CAST({rowid} AS varchar(4000)) FROM t'
+    )
+    assert _translate_idioms('SELECT cast(x as urowid ( 100 )) FROM t') == (
+        'SELECT cast(x AS varchar(100)) FROM t'
+    )
+    assert _translate_idioms("SELECT a FROM t WHERE b = 'AS ROWID)'") == (
+        "SELECT a FROM t WHERE b = 'AS ROWID)'"
+    )
 
 
 def test_an_unaliased_expression_is_named_by_its_text() -> None:
@@ -4130,6 +4170,51 @@ def test_a_rowid_describes_as_a_rowid() -> None:
             backend.execute('DROP TABLE t_2083 PURGE')
         dual = backend.execute('SELECT ROWID FROM dual')
         assert dual.columns[0].data_type == TNS_TYPE_RID
+    finally:
+        backend.close()
+
+
+def test_a_cast_to_rowid_or_urowid_runs_and_describes_as_itself() -> None:
+    # CAST(... AS ROWID) and CAST(... AS UROWID[(n)]) were refused with
+    # ORA-00902, PostgreSQL having no such type; they run on the types a ROWID
+    # and a UROWID column take, and describe as 11.2.0.2 describes them. Text
+    # that is no rowid is ORA-01410, as Oracle's is (#2987).
+    from seerdb.common.tns_consts import (
+        ORA_INVALID_ROWID,
+        TNS_TYPE_RID,
+        TNS_TYPE_UROWID,
+    )
+    from seerdb.server.backend import BackendError
+
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        result = backend.execute(
+            "SELECT CAST(NULL AS ROWID) r, CAST('AAAAB0AABAAAAOhAAA' AS ROWID), "
+            'CAST(NULL AS UROWID) u, CAST(NULL AS UROWID(100)) FROM dual'
+        )
+        assert [c.data_type for c in result.columns] == [
+            TNS_TYPE_RID,
+            TNS_TYPE_RID,
+            TNS_TYPE_UROWID,
+            TNS_TYPE_UROWID,
+        ]
+        assert result.columns[0].name == b'R'
+        assert result.rows == [(None, 'AAAAB0AABAAAAOhAAA', None, None)]
+        with pytest.raises(BackendError) as raised:
+            backend.execute("SELECT CAST('xyz' AS ROWID) FROM dual")
+        assert raised.value.ora_code == ORA_INVALID_ROWID
+        backend.execute(
+            'CREATE TABLE t_2987 (id NUMBER PRIMARY KEY) ORGANIZATION INDEX'
+        )
+        try:
+            backend.execute('INSERT INTO t_2987 VALUES (1)')
+            on_iot = backend.execute('SELECT CAST(NULL AS ROWID) r, id FROM t_2987')
+            assert on_iot.columns[0].data_type == TNS_TYPE_RID
+            assert on_iot.rows == [(None, 1)]
+        finally:
+            backend.execute('DROP TABLE t_2987 PURGE')
     finally:
         backend.close()
 
