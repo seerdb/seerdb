@@ -1267,17 +1267,22 @@ class OracleConnect(_ConnectionLogic):
             if len(Caps) > CCAP_FIELD_VERSION:
                 ServerFv = Caps[CCAP_FIELD_VERSION]
                 self.field_version = min(self.field_version, ServerFv)
-            # Oracle 8i (8.1.x) carries no caps in its PRO, so the field version
+            # Oracle 8i (8.1.x) carries no field version in its PRO's caps, so it
             # can't be negotiated down from the client default — pin it to 2 (as
             # 9i) so the O3LOGON path runs, not the 23ai fast-auth path. 8i reads
             # its OSESSKEY-envelope O3LOGON at fixed widths, where 9i reads it
-            # thin-coded, so flag it for the login state machine.
+            # thin-coded, so flag it for the login state machine. The banner
+            # alone doesn't tell 8i: Oracle's Windows port says
+            # IBMPC/WIN_NT-8.1.0 through 11.1, whose caps carry field version 5.
+            # The O8iDialect that _select_dialect creates is thereafter the
+            # single dialect discriminator.
             Banner = Pro.get('banner') or b''
             VerMatch = _re.search(rb'(\d+)\.\d+\.\d+', Banner)
-            # 8i (banner "8.x") pins the field version to 2 (as 9i) so the O3LOGON
-            # path runs, not the 23ai fast-auth path; the O8iDialect that
-            # _select_dialect creates is thereafter the single dialect discriminator.
-            is_8i = bool(VerMatch and VerMatch.group(1) == b'8')
+            is_8i = bool(
+                VerMatch
+                and VerMatch.group(1) == b'8'
+                and len(Caps) <= CCAP_FIELD_VERSION
+            )
             if is_8i:
                 self.field_version = FIELD_VERSION_9_2
             logger.debug(

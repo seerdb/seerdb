@@ -517,12 +517,14 @@ TNS_MSG_TYPE_RENEGOTIATE = 28  # server asks the client to renegotiate (TLS / ca
 # wire formats. Kept here in the leaf constants module (rather than seerdb.common.tns)
 # so seerdb.client.cursor can import the 12.1 threshold from a lightweight leaf
 # without dragging in the whole encoder.
-# Every field version, an extension always spelled _EXT_<n>; the two below 11.2
-# serve the 9i / 10g paths (#1487).
+# Every field version, an extension always spelled _EXT_<n>; the three below
+# 11.2 serve the 9i / 10g / 11.1 paths (#1487).
 # Oracle 9i (pre-10g O3LOGON thin auth, #90).
 FIELD_VERSION_9_2 = 2
 # Oracle 10g -- the oldest tier using the O5LOGON path.
 FIELD_VERSION_10_2 = 4
+# Oracle 11.1: 10g's describe column, 11g's describe trailer (the query key).
+FIELD_VERSION_11_1 = 5
 FIELD_VERSION_11_2 = 6
 FIELD_VERSION_12_1 = 7
 FIELD_VERSION_12_2 = 8
