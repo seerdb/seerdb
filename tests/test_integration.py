@@ -5359,9 +5359,15 @@ class CursorIntegration(_IntegrationBase):
         errs = self.cur.getbatcherrors()
         self.assertEqual([(e.offset, e.code) for e in errs], [(2, 1), (4, 1)])
         self.assertIn('ORA-00001', str(errs[0]))
-        # The non-violating rows were committed.
+        # The non-violating rows were applied. 11.1 reports the same errors
+        # but keeps none of a batch's rows once one fails, and Oracle's own
+        # OCI 11.2 client, with OCI_BATCH_ERRORS, gets the same from it
+        # (#3011).
         self.cur.execute(f'SELECT id FROM {self.TABLE} ORDER BY id')
-        self.assertEqual([r[0] for r in self.cur.fetchall()], [1, 2, 3])
+        self.assertEqual(
+            [r[0] for r in self.cur.fetchall()],
+            [] if (self.conn.server_version >> 20) == 0xB1 else [1, 2, 3],
+        )
 
     def test_executemany_many_batch_errors(self):
         # 100 failed rows: past two, the server sends the codes and offsets
@@ -5416,8 +5422,14 @@ class CursorIntegration(_IntegrationBase):
         self.cur.executemany(sql, [(4,), (5,)], batcherrors=True)
         self.assertEqual(self.cur.getbatcherrors(), [])
         self.cur.execute(sql, [6])
+        # 11.1 keeps none of the failed batch's rows, 3 included (#3011).
         self.cur.execute(f'SELECT id FROM {self.TABLE} ORDER BY id')
-        self.assertEqual([r[0] for r in self.cur.fetchall()], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(
+            [r[0] for r in self.cur.fetchall()],
+            [1, 2, 4, 5, 6]
+            if (self.conn.server_version >> 20) == 0xB1
+            else [1, 2, 3, 4, 5, 6],
+        )
 
     # ----- executemany arraydmlrowcounts (12c+) -----
 
@@ -16953,8 +16965,12 @@ class AsyncConnectionIntegration(_ThrottleRetry, unittest.IsolatedAsyncioTestCas
                     self.assertEqual(
                         [(e.offset, e.code) for e in errs], [(2, 1), (4, 1)]
                     )
+                    # 11.1 keeps none of a failed batch's rows (#3011).
                     await Cur.execute('SELECT id FROM PYORACLE_ASYNC_BE ORDER BY id')
-                    self.assertEqual([r[0] for r in await Cur.fetchall()], [1, 2, 3])
+                    self.assertEqual(
+                        [r[0] for r in await Cur.fetchall()],
+                        [] if (Conn.server_version >> 20) == 0xB1 else [1, 2, 3],
+                    )
                 finally:
                     await Cur.execute('DROP TABLE PYORACLE_ASYNC_BE')
 
@@ -16972,8 +16988,15 @@ class AsyncConnectionIntegration(_ThrottleRetry, unittest.IsolatedAsyncioTestCas
                     await Cur.executemany(sql, [(1,), (2,)], batcherrors=True)
                     await Cur.executemany(sql, [(3,), (1,)], batcherrors=True)
                     await Cur.executemany(sql, [(4,)], batcherrors=True)
+                    # 11.1 keeps none of the failed batch's rows, 3 included
+                    # (#3011).
                     await Cur.execute('SELECT id FROM PYORACLE_ASYNC_BE ORDER BY id')
-                    self.assertEqual([r[0] for r in await Cur.fetchall()], [1, 2, 3, 4])
+                    self.assertEqual(
+                        [r[0] for r in await Cur.fetchall()],
+                        [1, 2, 4]
+                        if (Conn.server_version >> 20) == 0xB1
+                        else [1, 2, 3, 4],
+                    )
                 finally:
                     await Cur.execute('DROP TABLE PYORACLE_ASYNC_BE')
 
