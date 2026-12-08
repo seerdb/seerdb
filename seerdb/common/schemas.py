@@ -43,6 +43,7 @@ from seerdb.common.tns_consts import (
     TTI_FUN,
     TTI_IOV,
     TTI_IRD,
+    TTI_KOD,
     TTI_KPN,
     TTI_LOB,
     TTI_LOBOPS,
@@ -3277,6 +3278,31 @@ _TPC_CONTEXT_REPLY: wire_schema.Schema = (
     ('n4', 'app_value'),
     ('n2', 'context_length'),
     ('bytes', 'context', 'context_length'),
+)
+
+
+# An OCI client's object-type describe by name (TTI_KOD, PROTOCOL.md §40.1,
+# #3016), as sqlplus 11g and 18c send it: the opcode, 92 zero bytes, a ub4
+# whose meaning is not known (`field_1`, 2 in every capture), then the schema
+# and the type's name, each behind its buffer's length (3 x its characters).
+# The schema is absent when its buffer is empty, as for a type of the user's
+# own; sqlplus names SYS for an XMLTYPE column's type (#2050).
+_KOD_BY_NAME_REQUEST: wire_schema.Schema = (
+    ('const', bytes([TTI_FUN, TTI_KOD])),
+    ('u8', 'seq'),
+    ('n4', 'opcode'),
+    ('pad', 92),
+    ('n4', 'field_1'),
+    ('n4', 'schema_buffer_length'),
+    (
+        'when',
+        'schema_buffer_length',
+        (('u8', 'schema_length'), ('bytes', 'schema', 'schema_length')),
+    ),
+    ('pad', 4),
+    ('n4', 'name_buffer_length'),
+    ('u8', 'name_length'),
+    ('bytes', 'name', 'name_length'),
 )
 
 
