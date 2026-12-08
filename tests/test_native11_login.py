@@ -38,6 +38,7 @@ from seerdb.common.tns_consts import (
     TNS_VERSION_11_2,
     TNS_VERSION_12_1,
     TTI_AUTH,
+    TTI_RPA,
     TTI_SESS,
 )
 from seerdb.server.auth import (
@@ -58,6 +59,13 @@ def _capture(name):
     return load_capture(name)
 
 
+def _after_rpa(reply):
+    # A login reply from its RPA token on, as decode_token_rpa_oci is given it:
+    # after the token (#2994).
+    assert reply[0] == TTI_RPA, reply[:1]
+    return reply[1:]
+
+
 def _env(**extra):
     return {'user': 'pyo', 'password': 'pyo123', **extra}
 
@@ -65,7 +73,7 @@ def _env(**extra):
 def _auth_from(challenge_payload):
     # What the client makes of a challenge, as _handle_rpa does.
     (_, SessKey, Salt, DerivedSalt, Vgen, Sder, Vfr) = decode_token_rpa_oci(
-        challenge_payload
+        _after_rpa(challenge_payload)
     )
     return {
         'sess': SessKey,
@@ -103,7 +111,9 @@ class Native11ReplyTest(unittest.TestCase):
     """11g's replies, read into what the thin replies read into."""
 
     def test_the_challenge_is_read(self):
-        Result = decode_token_rpa_oci(_capture('oci11_login_challenge.hexdump'))
+        Result = decode_token_rpa_oci(
+            _after_rpa(_capture('oci11_login_challenge.hexdump'))
+        )
         (Kind, SessKey, Salt, DerivedSalt, Vgen, Sder, Vfr) = Result
         self.assertEqual(Kind, TTI_SESS)
         self.assertEqual(len(SessKey), 48)  # the 48-byte session key
@@ -112,7 +122,9 @@ class Native11ReplyTest(unittest.TestCase):
         self.assertEqual(Vfr, VFR_11G_SHA1)
 
     def test_the_result_is_read(self):
-        Result = decode_token_rpa_oci(_capture('oci11_login_result.hexdump'))
+        Result = decode_token_rpa_oci(
+            _after_rpa(_capture('oci11_login_result.hexdump'))
+        )
         (Kind, Resp, Ver, SessId, Serial, Unique, Identity) = Result
         self.assertEqual(Kind, TTI_AUTH)
         self.assertEqual(len(Resp), 48)  # the 48-byte OCI proof
@@ -137,7 +149,7 @@ class Native11AuthTest(unittest.TestCase):
         self.assertEqual(ServerKey, ConnKey)
         self.assertTrue(verify_password(ServerKey, Proof, b'pyo123'))
         Result = decode_token_rpa_oci(
-            encode_result_oci(ServerKey, identity=IDENTITY_11_2)[10:]
+            _after_rpa(encode_result_oci(ServerKey, identity=IDENTITY_11_2)[10:])
         )
         self.assertTrue(validate(Result[1], ConnKey))
 

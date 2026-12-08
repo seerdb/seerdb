@@ -70,6 +70,7 @@ from seerdb.common.tns import (
     decode_fv2_batch_errors,
     decode_fv2_bind_directions,
     decode_fv2_block_out,
+    decode_fv2_cursor_id,
     decode_fv2_describe,
     decode_fv2_dml_response,
     decode_fv2_dml_rowid,
@@ -96,7 +97,6 @@ from seerdb.common.tns import (
     decode_oci11_status,
     decode_oci11_tpc_context,
     decode_oci11_tpc_state,
-    decode_ub4,
     encode_8i_close_cursors,
     encode_8i_lob_read,
     encode_8i_oall8_dml,
@@ -547,7 +547,7 @@ class Fv2Dialect:
                     continue
                 for row in rows:
                     if row[j]:
-                        nested = decode_ub4(row[j])[0]
+                        nested = decode_fv2_cursor_id(row[j])
                         (nested_columns, nested_rows) = yield from self._drain(nested)
                         yield from self._free(nested)
                         row[j] = _cursor_marker(nested, nested_columns, nested_rows)
@@ -728,7 +728,7 @@ class Fv2Dialect:
         # returned one left a cursor open (#2288).
         for i, pos in enumerate(out_positions):
             if _is_cursor_var(bind[pos]) and out_values[i]:
-                cursor_id = decode_ub4(out_values[i])[0]
+                cursor_id = decode_fv2_cursor_id(out_values[i])
                 (columns, rows) = yield from self._drain(cursor_id)
                 yield from self._free(cursor_id)
                 out_values[i] = _cursor_marker(cursor_id, columns, rows)

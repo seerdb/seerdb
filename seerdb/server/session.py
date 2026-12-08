@@ -2757,14 +2757,13 @@ _O9I_SESSION_CALL = 0x54
 def _o8i_served(body: bytes) -> bool:  # protocol: oracle
     # The calls sqlplus 8.1.7 is served so far (#2770): its startup calls,
     # the run of a parsed one, their fetch, its statements by OALL8, its
-    # DESCRIBE, its LOB reads, and its logoff.
-    return is_o9i_startup_call(body) or body[:2] in (
-        bytes([TTI_FUN, TTI_DESCRIBE]),
-        bytes([TTI_FUN, TTI_LOBOPS]),
-        bytes([TTI_FUN, TTI_EXEC]),
-        bytes([TTI_FUN, TTI_FETCH]),
-        bytes([TTI_FUN, TTI_ALL8]),
-        bytes([TTI_FUN, TTI_LOGOFF]),
+    # DESCRIBE, its LOB reads, and its logoff. Read by its call head, as every
+    # other call is dispatched (#2994).
+    head = decode_call_head(body)
+    return is_o9i_startup_call(body) or (
+        head.message_type == TTI_FUN
+        and head.function
+        in (TTI_DESCRIBE, TTI_LOBOPS, TTI_EXEC, TTI_FETCH, TTI_ALL8, TTI_LOGOFF)
     )
 
 

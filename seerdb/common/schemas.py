@@ -1859,11 +1859,21 @@ _OER_TAIL: wire_schema.Schema = (
 # two -- and the pairs; an empty value is a zero length and no value, as
 # AUTH_CAPABILITY_TABLE's. The status follows. 8i's at the 8i codec's widths,
 # 9i's thin-coded.
-_PRE10_AUTH_REPLY: wire_schema.Schema = (
-    ('const', bytes([TTI_RPA])),
+# What follows the RPA token: the count and the pairs. The native 10g/11g
+# login's reply is read from here, as the thin one is (#2994).
+_AUTH_REPLY_PAIRS: wire_schema.Schema = (
     ('n2', 'pair_count'),
     ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR),
 )
+_PRE10_AUTH_REPLY: wire_schema.Schema = (
+    ('const', bytes([TTI_RPA])),
+    *_AUTH_REPLY_PAIRS,
+)
+
+
+# A REF CURSOR as a 9i fetch's row or a block's OUT value gives it: the
+# server cursor's id, a thin ub4 (#2994).
+_FV2_CURSOR_ID: wire_schema.Schema = (('n4', 'cursor'),)
 
 
 # The head every call opens with, as the call schemas spell it out (_FETCH,

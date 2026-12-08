@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import functools
 import re
-import struct
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from decimal import Decimal
@@ -44,6 +43,7 @@ from seerdb.common.tns import (
     AL16UTF16_CHARSET,
     ColumnMeta,
     encode_bfile_locator,
+    encode_lob_locator_field,
     pack_release,
 )
 from seerdb.common.tns_consts import (
@@ -737,7 +737,7 @@ class OraclePassthroughBackend:
             self._conn.write_temp_lob(locator, content, is_blob=is_blob)
         # Carried with its ub2, the form a LOB's raw has and an object image
         # writes verbatim (#1260).
-        return LOB(data_type, struct.pack('>H', len(locator)) + locator, self._conn)
+        return LOB(data_type, encode_lob_locator_field(locator), self._conn)
 
     def _resolve_fetched_object_lobs(self, columns: list, rows: list) -> list:
         # An object (ADT) column's LOB attributes decode upstream to bare locator
