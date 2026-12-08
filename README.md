@@ -128,7 +128,8 @@ What works:
   and executes the whole batch in a single server round trip (one parse,
   N iterations) instead of one `execute` per row; `cursor.rowcount`
   reflects the total rows affected. Column types are taken from the
-  first row. Sync and async
+  first row. A PL/SQL block runs a row at a time, as the server takes it
+  (#2480). Sync and async
 - Python type coercion for fetched values: NUMBER → `int` / `Decimal`,
   VARCHAR2 / CHAR → `str` (charset-aware), DATE / TIMESTAMP / TIMESTAMP
   WITH TIME ZONE → `datetime.datetime` (a named-region zone, e.g.
@@ -155,9 +156,13 @@ What works:
   `SQLNET.ENCRYPTION_SERVER` and/or `SQLNET.CRYPTO_CHECKSUM_SERVER`, the
   connection negotiates a cipher and data-integrity algorithm at connect time
   and transparently encrypts every packet — AES (128 / 192 / 256-bit CBC) plus
-  an SHA-2 MAC — using pycryptodome, no extra dependency. Negotiated and
+  an SHA-2 MAC, or the legacy MD5 / SHA1 checksums a server may still ask for
+  (#2866) — using pycryptodome, no extra dependency. Negotiated and
   validated live against a 26ai server that *requires* AES256 + SHA256. Sync
   and async
+- Session time zone: the login sets the session's zone as OCI does, from
+  `ORA_SDTZ` or the client's own, 9i included, so `SESSIONTIMEZONE` and
+  `CURRENT_TIMESTAMP` follow the client (#2764, #2765)
 - Negotiation cache (opt-in): pass `negotiation_cache=True` to remember a
   server's field-version protocol negotiation (keyed by host / port / service)
   so reconnects to the same target skip the bare-protocol probe round trip;
@@ -307,8 +312,8 @@ left 8i mid-protocol and the next statement died with `ORA-00600`. Inside a
 block the same failure is an ordinary PL/SQL error — the statement raises
 `ORA-00001` and the session stays usable.
 
-`DatabaseError.offset` is `None` on 8i, whose error reply carries no position;
-9i reports it.
+`DatabaseError.offset` is read from the position in 8i's status, as OCI 9.2
+reads it there (#2842); 9i reports it too.
 
 The driver negotiates the wire dialect per connection, so a single build speaks
 to every supported server — from Oracle **8i (8.1.7) through 26ai**:
@@ -340,18 +345,18 @@ exercise.
 | **LOBs** — CLOB, NCLOB, BLOB, BFILE read; large `str` / `bytes` → CLOB / BLOB binds (streamed past the ~32 KiB inline limit) | ✅ |
 | **23ai types** — JSON / OSON, `BOOLEAN`, `VECTOR` (dense + sparse) | ✅ |
 | **23ai column annotations** — `cursor.annotations` (per-column `{name: value}` maps), via fast-auth at field version 24 | ✅ |
-| **PL/SQL** — anonymous blocks, `callproc`, `callfunc`, OUT / IN OUT binds, REF CURSOR OUT | ✅ |
+| **PL/SQL** — anonymous blocks, `callproc`, `callfunc`, OUT / IN OUT binds, REF CURSOR OUT, `BOOLEAN` binds (12.1+) | ✅ |
 | **Transactions** — commit, rollback, autocommit, ping; Transaction Guard's logical transaction id (`ltxid`, 12.1 and later, on a service with `COMMIT_OUTCOME` on) | ✅ |
 | **Array DML** — `executemany`, `getbatcherrors`, `getarraydmlrowcounts` (12.1+) | ✅ |
 | **Result handling** — large-result `TTI_FETCH` drain, server-side scrollable cursors (`scroll()`, with a client-buffered fallback), `rowfactory`, `lastrowid` | ✅ |
-| **Statement validation** — `cursor.parse()` parses a statement on the server without running it (10g+, and a pooled 11g session) | ✅ |
+| **Statement validation** — `cursor.parse()` parses a statement on the server without running it (9i over thin OALL8, 10g+, and a pooled 11g session) | ✅ |
 | **Arrow / DataFrame fetch** — `cursor.fetch_df_all` / `fetch_df_batches` (pyarrow `Table` / record batches) | ✅ |
 | **Arrow / DataFrame load** — `cursor.executemany(sql, df)` from any Arrow PyCapsule object | ✅ |
 | **SODA** — document store over `DBMS_SODA`: collections, documents, query-by-example (with streaming), insert / read / upsert / update / delete / bulk, indexing + data guide (18c+) | ✅ |
-| **Connection** — pool (warm sessions + idle health-check), statement cache, `changepassword`, `is_healthy()` with no round trip, `transaction_in_progress` (8i, 9i with `oall8=True`, and 10g+), `max_identifier_length` and `instance_name` from the login reply, TLS, wallet mTLS, DRCP (`server_type='pooled'`, with `cclass` / `purity`; a DRCP pool generates its own class, as in python-oracledb), and its implicit connection pooling (`pool_boundary`), proxy auth, an opt-in negotiation cache that skips a round trip on fast-auth reconnects; `instance_name` (a parameter, the Easy Connect `/service/instance` form, or `INSTANCE_NAME`), `expire_time` (TCP keepalive), `dsn` as an Easy Connect string, a connect descriptor (with address failover) or a `tnsnames.ora` alias, IPv6, TCPS through an HTTPS proxy, and with the service as the TLS server name (`use_sni`); `ws://` / `wss://` to a Mirror's WebSocket listener (a seerdb extension, the `ws` extra) | ✅ |
-| **Authentication** — O3LOGON (8i / 9i) and O5LOGON (10g+, 128 / 192 / 256-bit); token-based auth — OAuth2 (bare JWT) and OCI IAM (signed) for Autonomous Database | ✅ |
-| **Native network encryption** — Advanced Networking (ANO): AES-CBC encryption + SHA-2 data-integrity negotiated at connect, for a server with `SQLNET.ENCRYPTION_SERVER` / `CRYPTO_CHECKSUM_SERVER` set | ✅ |
-| **Advanced Queuing (AQ)** — enqueue / dequeue over `DBMS_AQ`, including JSON payloads | ✅ |
+| **Connection** — pool (warm sessions + idle health-check), statement cache, `changepassword`, `is_healthy()` with no round trip, `transaction_in_progress` (8i, 9i over thin OALL8 or with `oall8=True`, and 10g+), `max_identifier_length` and `instance_name` from the login reply, TLS, wallet mTLS, DRCP (`server_type='pooled'`, with `cclass` / `purity`; a DRCP pool generates its own class, as in python-oracledb), and its implicit connection pooling (`pool_boundary`), proxy auth, an opt-in negotiation cache that skips a round trip on fast-auth reconnects; `instance_name` (a parameter, the Easy Connect `/service/instance` form, or `INSTANCE_NAME`), `expire_time` (TCP keepalive), `dsn` as an Easy Connect string, a connect descriptor (with address failover) or a `tnsnames.ora` alias, IPv6, TCPS through an HTTPS proxy, and with the service as the TLS server name (`use_sni`); `ws://` / `wss://` to a Mirror's WebSocket listener (a seerdb extension, the `ws` extra) | ✅ |
+| **Authentication** — O3LOGON (8i / 9i) and O5LOGON (10g+, 128 / 192 / 256-bit), a legacy-verifier account on 12.1+ where the server allows it; Kerberos (`externalauth=True`, the `kerberos` extra); token-based auth — OAuth2 (bare JWT) and OCI IAM (signed) for Autonomous Database | ✅ |
+| **Native network encryption** — Advanced Networking (ANO): AES-CBC encryption + SHA-2 (or the legacy MD5 / SHA1) data-integrity negotiated at connect, for a server with `SQLNET.ENCRYPTION_SERVER` / `CRYPTO_CHECKSUM_SERVER` set | ✅ |
+| **Advanced Queuing (AQ)** — enqueue / dequeue over `DBMS_AQ`, including JSON payloads; RAW and object queues on 8i to 11g in every form | ✅ |
 | **Implicit result sets** — `DBMS_SQL.RETURN_RESULT` (`getimplicitresults`) | ✅ |
 | **Two-phase commit / XA** — `tpc_begin` / `tpc_prepare` / `tpc_commit` / `tpc_rollback` with an `Xid`; `tpc_recover` lists in-doubt branches (needs SELECT on `DBA_PENDING_TRANSACTIONS`); `tpc_forget` is refused, as in python-oracledb's thin mode. Every server, 8i included, in each form; on 8i and 9i, open the connection with `xa=True` | ✅ |
 | **Direct path load** — `direct_path_load(schema, table, columns, data, batch_size=...)` streams rows, or a DataFrame, into a table without SQL, as in python-oracledb's thin mode: committed when the load finishes, nothing kept if it fails. 12c and later | ✅ |
@@ -381,8 +386,7 @@ column's value `DB_TYPE_LONG` / `DB_TYPE_LONG_RAW`, and write a CLOB / BLOB
 through its locator; in a PL/SQL block a value past 32512 bytes goes as a
 temporary LOB), array DML with `RETURNING`, an open cursor bound IN to a
 REF CURSOR parameter (9.2 and 8.1.7 answer OCI 9.2's own ORA-01001, so it is
-refused up front), and
-`changepassword`. Its DB charset also can't store text it doesn't cover, so use
+refused up front). Its DB charset also can't store text it doesn't cover, so use
 `DB_TYPE_NVARCHAR` / `NCHAR` for full Unicode there rather than a plain `str`
 bind.
 
@@ -391,7 +395,8 @@ bind.
 a native 9.2 OCI client does: the 64-bit `OALL8` form, on the same call sequence
 as 8i. Over the 9.2 bed it passes the integration suite like the default path
 does, with these differences:
-- **No cursor cache**, as on 8i, so a repeated statement is parsed again.
+- **Its cursor cache re-executes a reusable DML by its cursor**, as OCI 9.2
+  does, with no SQL sent again (#2536).
 - **It binds PL/SQL associative arrays** (`arrayvar`) in a block, as OCI 9.2
   does; the compact form refuses them.
 - **It enqueues and dequeues** on a RAW or an object queue (`connection.queue()`),
@@ -435,9 +440,10 @@ only one 11g's pool serves (#2466); with the flag a dedicated 11g session does
 too, in place of the converted form, which stays the default. The converted
 form makes temporary LOBs on 10g and 11g (`createlob()`, a large value bound
 into PL/SQL) and binds LOBs IN and OUT, LOB Vars included, in JDBC thin 11.2's
-form (#2803). The native form keeps no cursor
-cache, as a pooled session doesn't, so a repeated statement is parsed again:
-about 0.3 ms an execute on the 11g bed.
+form (#2803). The native form caches a reusable DML's cursor and
+re-executes it as OCI 11.2 does (#2536). A pooled session keeps no cache, since
+the server session behind it can change between calls, so a repeated statement
+is parsed again: about 0.3 ms an execute on the 11g bed.
 
 **Experimental: the native form on 10g** (the same `oall8=True`). OCI 11.2's
 native form at 10.2's widths, in place of the converted form (#2518). It serves
