@@ -2046,6 +2046,44 @@ class TestTnsCommandDecoders(unittest.TestCase):
                 self.assertEqual(result[6], rowid_to_string(*rowid))
                 self.assertEqual(result[10], 5)  # warn flags, now read in place
 
+    def test_the_status_of_an_xa_session_keeps_its_rowid(self):
+        # A session that logged on with the XA names (two-phase commit) gets
+        # cursor options `01 08`, a compressed integer, at 10g and 11g as at 9i.
+        # Read as one byte, every field after it shifted: 11.2's rowid came out
+        # wrong, and 11.1's status, whose block number is a byte shorter, failed
+        # to decode at all (#3011). Both frames are an INSERT in a TPC branch,
+        # captured from live servers; the oerrdd repeats the rowid.
+        from seerdb.common.tns import _DECODE_FIELD_VERSION
+        from seerdb.common.types import rowid_to_string
+
+        captured = (
+            (
+                '11.1',
+                5,
+                '04010201090101000000010401 0c0200010801080000030119bc0104000197'
+                '000000 0c000101010d0d01000119bc0004000000970000000000',
+                (0x0119BC, 4, 0x97, 0),
+            ),
+            (
+                '11.2',
+                6,
+                '04010201090101000000010201 0c020001080108000003 0622b20104000201'
+                '76000000 0c000101010d0d01000622b200040000017600000000 00',
+                (0x0622B2, 4, 0x176, 0),
+            ),
+        )
+        for release, field_version, frame, rowid in captured:
+            with self.subTest(release=release):
+                token = _DECODE_FIELD_VERSION.set(field_version)
+                try:
+                    result = decode_token_oer(
+                        bytes.fromhex(frame.replace(' ', '')), (None, None, [])
+                    )
+                finally:
+                    _DECODE_FIELD_VERSION.reset(token)
+                self.assertEqual(result[1], 0)
+                self.assertEqual(result[6], rowid_to_string(*rowid))
+
     def test_tns_decode_token_oer_rowid(self):
         # Same OER frame as _04 but with a real (non-zero) rowid in the
         # rowid slot, so the decoder must render it as the trailing lastrowid.
