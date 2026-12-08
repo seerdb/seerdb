@@ -9150,18 +9150,16 @@ def encode_tpc_switch(
 ) -> bytes:
     # TPC start (tpc_begin) / detach (tpc_end). Mirrors oracledb
     # TransactionSwitchMessage._write_message (#131); the message is
-    # _TPC_SWITCH. The names are 11g's: 10.2 and 9.2 have no field for them,
-    # so none are sent there (#2691). The token goes by `FieldVersion`.
+    # _TPC_SWITCH, its names by _tpc_names. The token goes by `FieldVersion`.
     Fields = {
         **_tpc_fields(Seq, Operation, Xid, Context),
-        **_tpc_names(InternalName, ExternalName),
+        **_tpc_names(FieldVersion, InternalName, ExternalName),
         'token_number': 0,
         'flags': Flags,
         'timeout': Timeout,
         'app_value_present': True,
         'return_context_present': True,
         'return_length_present': True,
-        'has_names': FieldVersion >= FIELD_VERSION_11_2,
         'app_value': AppValue,
     }
     Token = _ENCODE_FIELD_VERSION.set(FieldVersion)
@@ -9180,7 +9178,7 @@ def parse_tpc_switch(body: bytes, field_version: int) -> tuple[int, int, int, by
     Token = _DECODE_FIELD_VERSION.set(field_version)
     try:
         Fields, _ = _TPC_SWITCH_FROM_THIN(
-            body, {'has_names': field_version >= FIELD_VERSION_11_2}
+            body, {'has_names': field_version >= FIELD_VERSION_11_1}
         )
     finally:
         _DECODE_FIELD_VERSION.reset(Token)
@@ -21785,9 +21783,23 @@ def _tpc_fields(Seq: int, Operation: int, Xid, Context: bytes | None) -> dict:
     }
 
 
-def _tpc_names(InternalName: bytes | None, ExternalName: bytes | None) -> dict:
-    # A switch's internal and external names, sent from 11.2 on.
+# The names an 11.1 switch carries when the caller gives none (#3011). 11.1
+# refuses a switch without an internal database name (ORA-00163) or an
+# external DB id (ORA-00162); 11.2 on take one with neither. JDBC sends fixed
+# names of its own the same way.
+_TPC_SWITCH_NAMES_11_1 = (b'seerdb', b'seerdb_1')
+
+
+def _tpc_names(
+    FieldVersion: int, InternalName: bytes | None, ExternalName: bytes | None
+) -> dict:
+    # A switch's internal and external names: 11g's fields, absent from 10.2
+    # and 9.2 (#2691), and required by 11.1.
+    if FieldVersion == FIELD_VERSION_11_1:
+        InternalName = InternalName or _TPC_SWITCH_NAMES_11_1[0]
+        ExternalName = ExternalName or _TPC_SWITCH_NAMES_11_1[1]
     return {
+        'has_names': FieldVersion >= FIELD_VERSION_11_1,
         'internal_name_present': bool(InternalName),
         'internal_name_length': len(InternalName or b''),
         'internal_name': InternalName or b'',
@@ -21816,13 +21828,12 @@ def encode_oci11_tpc_switch(
     return _TPC_SWITCH_OCI_WIDE(
         {
             **_oci11_tpc_fields(Seq, Operation, Xid, Context),
-            **_tpc_names(None, None),
+            **_tpc_names(FieldVersion, None, None),
             'flags': Flags,
             'timeout': Timeout,
             'app_value_present': True,
             'return_context_present': True,
             'return_length_present': True,
-            'has_names': FieldVersion >= FIELD_VERSION_11_2,
             'app_value': 0,
         }
     )
@@ -21882,13 +21893,12 @@ def encode_pre10_tpc_switch(
     return Encode(
         {
             **_oci11_tpc_fields(Seq, Operation, Xid, Context),
-            **_tpc_names(None, None),
+            **_tpc_names(FIELD_VERSION_9_2, None, None),
             'flags': Flags,
             'timeout': Timeout,
             'app_value_present': True,
             'return_context_present': True,
             'return_length_present': True,
-            'has_names': False,
             'app_value': 0,
         }
     )
