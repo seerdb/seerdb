@@ -12,6 +12,7 @@ import struct
 import unittest
 
 from seerdb.common import ano
+from seerdb.common.tns import ANO_INT_SIZES, decode_ano_int, encode_ano_int
 from seerdb.common.tns_consts import VERSION_11_2_0_2
 
 
@@ -48,6 +49,42 @@ class TestSubpackets(unittest.TestCase):
         )
         # The payload (past the 4-byte sub-packet header) round-trips.
         self.assertEqual(ano.parse_ub2_array(Enc[4:]), [4, 1, 2, 3])
+
+
+class TestIntegerPayloadsByType(unittest.TestCase):
+    # An integer subpacket's payload is read and written by its type's schema
+    # (#3015). The sizes are the wire's: the captured container carries each
+    # service's version in 4 bytes and the auth service's status in 2.
+    SIZES = {
+        ano.SP_UB1: 1,
+        ano.SP_UB2: 2,
+        ano.SP_STATUS: 2,
+        ano.SP_UB4: 4,
+        ano.SP_VERSION: 4,
+    }
+
+    def test_each_integer_type_has_its_size(self):
+        self.assertEqual(ANO_INT_SIZES, self.SIZES)
+
+    def test_each_integer_type_reads_back_what_it_writes(self):
+        for sp_type, size in self.SIZES.items():
+            with self.subTest(sp_type=sp_type):
+                value = (1 << (8 * size)) - 2
+                payload = encode_ano_int(sp_type, value)
+                self.assertEqual(payload, value.to_bytes(size, 'big'))
+                self.assertEqual(decode_ano_int(sp_type, payload), value)
+
+    def test_a_bytes_type_has_no_integer_payload(self):
+        for sp_type in (ano.SP_STRING, ano.SP_BYTES):
+            with self.subTest(sp_type=sp_type):
+                with self.assertRaises(KeyError):
+                    encode_ano_int(sp_type, 1)
+
+    def test_an_integer_payload_of_the_wrong_size_is_refused(self):
+        # A status whose payload is a ub4 instead of its ub2.
+        wrong = struct.pack('>HH', 4, ano.SP_STATUS) + b'\x00\x00\xfc\xff'
+        with self.assertRaises(ano.AnoError):
+            ano.read_subpacket(wrong, 0)
 
 
 class TestServices(unittest.TestCase):

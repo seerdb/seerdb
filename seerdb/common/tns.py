@@ -372,6 +372,11 @@ import struct
 from seerdb.common.tns_consts import (
     AL16UTF16_CHARSET,
     AL32UTF8_CHARSET,
+    ANO_SP_STATUS,
+    ANO_SP_UB1,
+    ANO_SP_UB2,
+    ANO_SP_UB4,
+    ANO_SP_VERSION,
     CCAP_CLIENT_FN,
     CCAP_DBF_VERSION,
     CCAP_DEQUEUE_WITH_SELECTOR,
@@ -19772,12 +19777,27 @@ _ANO_SUBPACKET_THIN = wire_schema.compile_encoder(_ANO_SUBPACKET, _THIN)
 _ANO_SUBPACKET_FROM_THIN = wire_schema.compile_decoder(_ANO_SUBPACKET, _THIN)
 _ANO_UB2_ARRAY_THIN = wire_schema.compile_encoder(_ANO_UB2_ARRAY, _THIN)
 _ANO_UB2_ARRAY_FROM_THIN = wire_schema.compile_decoder(_ANO_UB2_ARRAY, _THIN)
-_ANO_UB1_THIN = wire_schema.compile_encoder(_ANO_UB1, _THIN)
-_ANO_UB1_FROM_THIN = wire_schema.compile_decoder(_ANO_UB1, _THIN)
-_ANO_UB2_THIN = wire_schema.compile_encoder(_ANO_UB2, _THIN)
-_ANO_UB2_FROM_THIN = wire_schema.compile_decoder(_ANO_UB2, _THIN)
-_ANO_UB4_THIN = wire_schema.compile_encoder(_ANO_UB4, _THIN)
-_ANO_UB4_FROM_THIN = wire_schema.compile_decoder(_ANO_UB4, _THIN)
+# A subpacket's integer payload, by the subpacket's type (#3015): a status is
+# a ub2, a version a ub4. The other types carry bytes.
+_ANO_INT_SCHEMAS = {
+    ANO_SP_UB1: _ANO_UB1,
+    ANO_SP_UB2: _ANO_UB2,
+    ANO_SP_STATUS: _ANO_UB2,
+    ANO_SP_UB4: _ANO_UB4,
+    ANO_SP_VERSION: _ANO_UB4,
+}
+_ANO_INT_THIN = {
+    Type: wire_schema.compile_encoder(Schema, _THIN)
+    for (Type, Schema) in _ANO_INT_SCHEMAS.items()
+}
+_ANO_INT_FROM_THIN = {
+    Type: wire_schema.compile_decoder(Schema, _THIN)
+    for (Type, Schema) in _ANO_INT_SCHEMAS.items()
+}
+# Each integer payload's size, which a subpacket's length must match.
+ANO_INT_SIZES = {
+    Type: wire_schema.fixed_size(Schema) for (Type, Schema) in _ANO_INT_SCHEMAS.items()
+}
 
 
 def encode_ano_header(
@@ -19838,24 +19858,17 @@ def decode_ano_subpacket(Data: bytes) -> tuple[int, bytes, bytes]:
     return (Fields['subpacket_type'], Fields['payload'], bytes(Rest))
 
 
-def encode_ano_int(Value: int, Width: int) -> bytes:
-    """A subpacket's integer payload, ``Width`` 1, 2 or 4 bytes (_ANO_UB1,
-    _ANO_UB2, _ANO_UB4)."""
-    if Width == 1:
-        return _ANO_UB1_THIN({'value': Value})
-    if Width == 2:
-        return _ANO_UB2_THIN({'value': Value})
-    return _ANO_UB4_THIN({'value': Value})
+def encode_ano_int(Type: int, Value: int) -> bytes:
+    """The integer payload of a subpacket of type ``Type`` (_ANO_INT_SCHEMAS).
+    Raises KeyError for a type that carries bytes."""
+    return _ANO_INT_THIN[Type]({'value': Value})
 
 
-def decode_ano_int(Payload: bytes, Width: int) -> int:
-    """A subpacket's integer payload of ``Width`` bytes (_ANO_UB1, _ANO_UB2,
-    _ANO_UB4). Raises IndexError when the payload is too short."""
-    if Width == 1:
-        return _ANO_UB1_FROM_THIN(Payload)[0]['value']
-    if Width == 2:
-        return _ANO_UB2_FROM_THIN(Payload)[0]['value']
-    return _ANO_UB4_FROM_THIN(Payload)[0]['value']
+def decode_ano_int(Type: int, Payload: bytes) -> int:
+    """The integer payload of a subpacket of type ``Type`` (_ANO_INT_SCHEMAS).
+    Raises KeyError for a type that carries bytes, IndexError when the payload
+    is too short."""
+    return _ANO_INT_FROM_THIN[Type](Payload)[0]['value']
 
 
 def encode_ano_ub2_array(Values: list[int], Magic: int) -> bytes:
