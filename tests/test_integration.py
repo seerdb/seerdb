@@ -1337,13 +1337,17 @@ class MedianIntegration(_IntegrationBase):
         self.assertEqual(
             self._one(f'SELECT MEDIAN(n) FROM {t}'), Decimal('12345678901234567890.126')
         )
-        # The midpoint of a wide spread keeps every digit.
+        # The midpoint of a wide spread keeps every digit. 11.1 describes it
+        # with the 11 bytes its widest input takes and sends only those, so the
+        # `.5` its 12th byte holds is lost, sqlplus 11.1 and TO_CHAR in the
+        # server agreeing (#3012).
+        release_11_1 = (self.conn.server_version >> 20) == 0xB1
         self.assertEqual(
             self._one(
                 'SELECT MEDIAN(x) FROM (SELECT 0 x FROM dual UNION ALL '
                 'SELECT 12345678901234567891 FROM dual)'
             ),
-            Decimal('6172839450617283945.5'),
+            Decimal('6172839450617283945' if release_11_1 else '6172839450617283945.5'),
         )
         self.assertIsNone(self._one(f'SELECT MEDIAN(n) FROM {t} WHERE k = 5'))
         self.assertIsNone(self._one(f'SELECT MEDIAN(n) FROM {t} WHERE k > 9'))
@@ -2691,7 +2695,9 @@ class TypesIntegration(_IntegrationBase):
         # A NUMBER's DATA_LENGTH is 22 whatever its precision; INTEGER, SMALLINT,
         # a bare DECIMAL and NUMBER(*, s) have no precision, only a scale. The
         # Mirror over PostgreSQL gave the precision as the length and 38 as the
-        # precision of each unsized one (#1483).
+        # precision of each unsized one (#1483). 11.1 itself gives INTEGER and
+        # SMALLINT a precision of 38, as 10.2 and 11.2 don't (#3012).
+        integer_precision = 38 if (self.conn.server_version >> 20) == 0xB1 else None
         self.cur.execute(
             f'CREATE TABLE {self.TABLE} (n NUMBER, n52 NUMBER(5,2), '
             'nm NUMBER(*,2), i INTEGER, si SMALLINT, dc DECIMAL, nu NUMERIC(7,1))'
@@ -2707,8 +2713,8 @@ class TypesIntegration(_IntegrationBase):
                 ('N', 'NUMBER', 22, None, None),
                 ('N52', 'NUMBER', 22, 5, 2),
                 ('NM', 'NUMBER', 22, None, 2),
-                ('I', 'NUMBER', 22, None, 0),
-                ('SI', 'NUMBER', 22, None, 0),
+                ('I', 'NUMBER', 22, integer_precision, 0),
+                ('SI', 'NUMBER', 22, integer_precision, 0),
                 ('DC', 'NUMBER', 22, None, 0),
                 ('NU', 'NUMBER', 22, 7, 1),
             ],
