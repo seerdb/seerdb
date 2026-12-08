@@ -71,7 +71,7 @@ paths it can reach (#1470):
   per PR.
 - A **nightly** run takes every leg whatever changed.
 
-8i, 9i, 10g, the passthrough Mirror and python-oracledb's own suite are **local
+8i, 9i, 10g, 11.1, the passthrough Mirror and python-oracledb's own suite are **local
 only** per PR. Locally, run what CI never runs for the paths your PR touches,
 not the whole matrix (a PR touching several rows runs the union):
 
@@ -81,12 +81,12 @@ not the whole matrix (a PR touching several rows runs the union):
 | `seerdb/server/backends/postgres.py` (the Mirror-over-PG backend) or `examples/` | `tests/test_postgres_backend.py` before pushing, then python-oracledb's suite (`tools/run_oracledb_suite.py`) against a Mirror-over-PG |
 | the rest of `seerdb/server` | python-oracledb's suite against a passthrough Mirror over 23ai, on the branch and on its `master` base, and against a Mirror-over-PG |
 | the Mirror's OCI (sqlplus) dialect: the OCI code in `seerdb/server/session.py`, `seerdb/common/oci.py` or the OCI codec in `seerdb/common/tns.py` | `tools/sqlplus_survey.py` with sqlplus 23.26, direct to 23ai and through a passthrough Mirror over it, compared on the branch and on its `master` base |
-| `seerdb/client` | the integration suite on 8i, 9i and 10g, with `SEERDB_TEST_OALL8=1` on 9i, 10g and 11g, and with `SEERDB_TEST_THIN_OALL8=0` (the compact form) on 9i |
-| `seerdb/common` | the integration suite on 8i, 9i and 10g, with `SEERDB_TEST_OALL8=1` on 9i, 10g and 11g, with `SEERDB_TEST_THIN_OALL8=0` (the compact form) on 9i, on the 26ai bed under required native encryption, and through a passthrough Mirror over 23ai; and both python-oracledb suite runs |
+| `seerdb/client` | the integration suite on 8i, 9i, 10g and 11.1 (the thin form; its native form is refused, #3027), with `SEERDB_TEST_OALL8=1` on 9i, 10g and 11g, and with `SEERDB_TEST_THIN_OALL8=0` (the compact form) on 9i |
+| `seerdb/common` | the integration suite on 8i, 9i, 10g and 11.1 (the thin form), with `SEERDB_TEST_OALL8=1` on 9i, 10g and 11g, with `SEERDB_TEST_THIN_OALL8=0` (the compact form) on 9i, on the 26ai bed under required native encryption, and through a passthrough Mirror over 23ai; and both python-oracledb suite runs |
 
 Run these while the PR is a draft, and put the legs you ran and their numbers
 in the PR. CI covers the rest for those paths, and the nightly run covers every CI
-leg whatever changed; 8i, 9i and 10g run nowhere but locally, which is why a
+leg whatever changed; 8i, 9i, 10g and 11.1 run nowhere but locally, which is why a
 client change still needs them. Don't repeat a CI leg locally (#2046): the 11g,
 18c, 21c and 23ai beds, 23ai at 12.1 and both Mirror-over-PG legs all run once
 the PR is ready, though never with `SEERDB_TEST_OALL8=1`, so 11g's run with it
