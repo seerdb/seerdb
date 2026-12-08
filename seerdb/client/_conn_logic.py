@@ -92,6 +92,7 @@ from seerdb.common.tns_consts import (
     CONN_STATE_AUTHENTICATED,
     CONN_STATE_CONNECTED,
     FIELD_VERSION_10_2,
+    FIELD_VERSION_11_1,
     FIELD_VERSION_12_1,
     FIELD_VERSION_23_1,
     FIELD_VERSION_23_1_EXT_1,
@@ -1161,6 +1162,19 @@ class _ConnectionLogic:
         if self._native11 and sys.byteorder != 'little':
             raise NotSupportedError(
                 "Oracle 11g's native form needs a little-endian client"
+            )
+
+    def _native11_check_release(self) -> None:
+        # Once the PRO tells the release apart: 11.1 (field version 5) waits
+        # for a data-type table the native form doesn't send, and an OCI client
+        # that sends one encodes every message after it differently; that form
+        # isn't built (#3020). Refuse it here, before the DTY, rather than let
+        # the login time out. The thin form serves 11.1, but a pooled session
+        # takes the native form only.
+        if self._native11 and self.field_version == FIELD_VERSION_11_1:
+            raise NotSupportedError(
+                "Oracle 11.1's native form isn't supported: connect without "
+                'oall8=True, and to a dedicated server, not a pooled one'
             )
 
     def _native11_dty(self) -> bytes:
@@ -3277,6 +3291,7 @@ class _ConnectionLogic:
                         case p if p == TTI_PRO:
                             Log.debug('handle_login: recv PRO')
                             self._negotiate_capabilities(Packet)
+                            self._native11_check_release()
                             if self.field_version >= FIELD_VERSION_23_1_EXT_1:
                                 # 23ai (#89): the negotiated field version is
                                 # >= 18, where the legacy OSESSKEY is rejected
