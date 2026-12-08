@@ -40,7 +40,7 @@ from typing import Any
 from unittest import mock
 
 from seerdb.client.connection import Xid
-from seerdb.common import schemas, tns, wire_schema
+from seerdb.common import ano, schemas, tns, wire_schema
 from seerdb.common.datatypes import TempLob
 from seerdb.common.lob import LOB
 from seerdb.common.tns_consts import (
@@ -1430,6 +1430,31 @@ ROWS = (
         expected=(_BLOB, True),
         field_versions=_PRE10,
     ),
+    # Native encryption's negotiation (#2998): the client's request, whose
+    # offers the Mirror reads, and the Mirror's reply, whose choice the client
+    # reads. ANO is big-endian whatever the session, so one version stands
+    # for them all.
+    Row(
+        name='a native encryption request',
+        schema='_ANO_SUBPACKET',
+        write=ano.client_request,
+        read=lambda request: ano.offered_algorithm_ids(
+            ano.decode_container(request), ano.SERVICE_ENCRYPTION
+        ),
+        expected=[0]
+        + [ano.ENCRYPTION_ALGO_IDS[name] for name in ano.CLIENT_ENCRYPTION_OFFER],
+        field_versions=(FIELD_VERSION_11_2,),
+    ),
+    Row(
+        name='a native encryption reply',
+        schema='_ANO_HEADER',
+        write=lambda: ano.encode_ano_response(17, 5, bytes(256)),
+        read=lambda reply: astuple(ano.client_selection(ano.decode_container(reply)))[
+            :2
+        ],
+        expected=(17, 5),
+        field_versions=(FIELD_VERSION_11_2,),
+    ),
 )
 
 # Schemas tns.py compiles both an encoder and a decoder for that only one side
@@ -1440,6 +1465,9 @@ ONE_SIDED = {
     # commit's state and context, application continuity, the session's
     # signature -- and messages whose other half only the tests run.
     '_AC_REPLAY_CONTEXT',
+    # Native encryption's supervisor service list (#2998): both sides write
+    # it, and only the tests read it back.
+    '_ANO_UB2_ARRAY',
     '_AQ_ARRAY_CALL',
     '_AQ_ARRAY_ENQ_HEAD',
     '_AQ_ARRAY_ENQ_ITEM',

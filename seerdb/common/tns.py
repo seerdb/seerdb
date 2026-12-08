@@ -52,6 +52,13 @@ from seerdb.common.schemas import (
     _ACCEPT_ZEROS,
     _ALL8,
     _ALL8_HEAD,
+    _ANO_HEADER,
+    _ANO_SERVICE_HEADER,
+    _ANO_SUBPACKET,
+    _ANO_UB1,
+    _ANO_UB2,
+    _ANO_UB2_ARRAY,
+    _ANO_UB4,
     _AQ_ARRAY_CALL,
     _AQ_ARRAY_ENQ_HEAD,
     _AQ_ARRAY_ENQ_ITEM,
@@ -19752,6 +19759,123 @@ _REFUSE_FROM_THIN = wire_schema.compile_decoder(_REFUSE, _THIN)
 
 _MARKER_THIN = wire_schema.compile_encoder(_MARKER, _THIN)
 _MARKER_FROM_THIN = wire_schema.compile_decoder(_MARKER, _THIN)
+
+
+_ANO_HEADER_THIN = wire_schema.compile_encoder(_ANO_HEADER, _THIN)
+_ANO_HEADER_FROM_THIN = wire_schema.compile_decoder(_ANO_HEADER, _THIN)
+_ANO_SERVICE_HEADER_THIN = wire_schema.compile_encoder(_ANO_SERVICE_HEADER, _THIN)
+_ANO_SERVICE_HEADER_FROM_THIN = wire_schema.compile_decoder(_ANO_SERVICE_HEADER, _THIN)
+_ANO_SUBPACKET_THIN = wire_schema.compile_encoder(_ANO_SUBPACKET, _THIN)
+_ANO_SUBPACKET_FROM_THIN = wire_schema.compile_decoder(_ANO_SUBPACKET, _THIN)
+_ANO_UB2_ARRAY_THIN = wire_schema.compile_encoder(_ANO_UB2_ARRAY, _THIN)
+_ANO_UB2_ARRAY_FROM_THIN = wire_schema.compile_decoder(_ANO_UB2_ARRAY, _THIN)
+_ANO_UB1_THIN = wire_schema.compile_encoder(_ANO_UB1, _THIN)
+_ANO_UB1_FROM_THIN = wire_schema.compile_decoder(_ANO_UB1, _THIN)
+_ANO_UB2_THIN = wire_schema.compile_encoder(_ANO_UB2, _THIN)
+_ANO_UB2_FROM_THIN = wire_schema.compile_decoder(_ANO_UB2, _THIN)
+_ANO_UB4_THIN = wire_schema.compile_encoder(_ANO_UB4, _THIN)
+_ANO_UB4_FROM_THIN = wire_schema.compile_decoder(_ANO_UB4, _THIN)
+
+
+def encode_ano_header(
+    Length: int, Version: int, ServiceCount: int, Magic: int
+) -> bytes:
+    """An ANO negotiation container's header (_ANO_HEADER, #2998), with no
+    error flag set."""
+    return _ANO_HEADER_THIN(
+        {
+            'magic': Magic,
+            'length': Length,
+            'version': Version,
+            'service_count': ServiceCount,
+            'error': 0,
+        }
+    )
+
+
+def decode_ano_header(Data: bytes) -> tuple[dict, bytes]:
+    """An ANO container's header fields (_ANO_HEADER) and the services after
+    it. Raises IndexError when ``Data`` is shorter than the header."""
+    (Fields, Rest) = _ANO_HEADER_FROM_THIN(Data)
+    return (Fields, bytes(Rest))
+
+
+def encode_ano_service(ServiceType: int, SubPackets: list[bytes]) -> bytes:
+    """An ANO service (_ANO_SERVICE_HEADER), no error set, and its
+    subpackets, already encoded (#2998)."""
+    Head = _ANO_SERVICE_HEADER_THIN(
+        {'service_type': ServiceType, 'subpacket_count': len(SubPackets), 'error': 0}
+    )
+    return Head + b''.join(SubPackets)
+
+
+def decode_ano_service_header(Data: bytes) -> tuple[dict, bytes]:
+    """An ANO service's header fields (_ANO_SERVICE_HEADER) and its subpackets
+    after it. Raises IndexError when ``Data`` is shorter than the header."""
+    (Fields, Rest) = _ANO_SERVICE_HEADER_FROM_THIN(Data)
+    return (Fields, bytes(Rest))
+
+
+def encode_ano_subpacket(SubPacketType: int, Payload: bytes) -> bytes:
+    """An ANO subpacket (_ANO_SUBPACKET, #2998)."""
+    return _ANO_SUBPACKET_THIN(
+        {'length': len(Payload), 'subpacket_type': SubPacketType, 'payload': Payload}
+    )
+
+
+def decode_ano_subpacket(Data: bytes) -> tuple[int, bytes, bytes]:
+    """An ANO subpacket (_ANO_SUBPACKET): its type, its payload and what
+    follows. Raises Truncated when ``Data`` ends inside it."""
+    try:
+        (Fields, Rest) = _ANO_SUBPACKET_FROM_THIN(Data)
+    except IndexError as Exc:
+        raise Truncated(f'ANO sub-packet: {Exc}') from Exc
+    if len(Fields['payload']) != Fields['length']:
+        raise Truncated('ANO sub-packet: the payload past the end')
+    return (Fields['subpacket_type'], Fields['payload'], bytes(Rest))
+
+
+def encode_ano_int(Value: int, Width: int) -> bytes:
+    """A subpacket's integer payload, ``Width`` 1, 2 or 4 bytes (_ANO_UB1,
+    _ANO_UB2, _ANO_UB4)."""
+    if Width == 1:
+        return _ANO_UB1_THIN({'value': Value})
+    if Width == 2:
+        return _ANO_UB2_THIN({'value': Value})
+    return _ANO_UB4_THIN({'value': Value})
+
+
+def decode_ano_int(Payload: bytes, Width: int) -> int:
+    """A subpacket's integer payload of ``Width`` bytes (_ANO_UB1, _ANO_UB2,
+    _ANO_UB4). Raises IndexError when the payload is too short."""
+    if Width == 1:
+        return _ANO_UB1_FROM_THIN(Payload)[0]['value']
+    if Width == 2:
+        return _ANO_UB2_FROM_THIN(Payload)[0]['value']
+    return _ANO_UB4_FROM_THIN(Payload)[0]['value']
+
+
+def encode_ano_ub2_array(Values: list[int], Magic: int) -> bytes:
+    """A ub2 array, as a bytes subpacket's payload (_ANO_UB2_ARRAY, #2998)."""
+    return _ANO_UB2_ARRAY_THIN(
+        {
+            'magic': Magic,
+            'tag': 3,
+            'count': len(Values),
+            'values': [{'value': Value} for Value in Values],
+        }
+    )
+
+
+def decode_ano_ub2_array(Payload: bytes) -> tuple[int, int, list[int]]:
+    """A ub2 array's magic, tag and values (_ANO_UB2_ARRAY). Raises IndexError
+    when the payload is cut short."""
+    Fields = _ANO_UB2_ARRAY_FROM_THIN(Payload)[0]
+    return (
+        Fields['magic'],
+        Fields['tag'],
+        [Item['value'] for Item in Fields['values']],
+    )
 
 
 def encode_marker_body(MarkerType: int) -> bytes:
