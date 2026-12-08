@@ -39,10 +39,14 @@ class TestFieldVersions(unittest.TestCase):
                 self.assertEqual(getattr(tns_consts, f'FIELD_VERSION_{name}'), value)
 
     def test_nothing_else_but_the_pre_11_2_versions(self):
-        # Beyond the table: the 9i and 10g versions below 11.2.
+        # Beyond the table: the 9i, 10g and 11.1 versions below 11.2.
         declared = {
             n.removeprefix('FIELD_VERSION_')
             for n in dir(tns_consts)
             if n.startswith('FIELD_VERSION_')
         }
-        self.assertEqual(declared - set(FIELD_VERSIONS), {'9_2', '10_2'})
+        pre_11_2 = {'9_2': 2, '10_2': 4, '11_1': 5}
+        self.assertEqual(declared - set(FIELD_VERSIONS), set(pre_11_2))
+        for name, value in pre_11_2.items():
+            with self.subTest(name=name):
+                self.assertEqual(getattr(tns_consts, f'FIELD_VERSION_{name}'), value)

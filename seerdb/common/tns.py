@@ -404,6 +404,7 @@ from seerdb.common.tns_consts import (
     DEFAULT_SID,
     FIELD_VERSION_9_2,
     FIELD_VERSION_10_2,
+    FIELD_VERSION_11_1,
     FIELD_VERSION_11_2,
     FIELD_VERSION_12_1,
     FIELD_VERSION_12_2,
@@ -2281,7 +2282,7 @@ def _describe_trailer_values(*, oci: bool, mdbz: int = 0) -> dict:
         'dcbmdbz': mdbz,
         'dcbmnpr': 0,
         'dcbmxpr': 0,
-        'has_query_key': _ENCODE_FIELD_VERSION.get() >= FIELD_VERSION_11_2,
+        'has_query_key': _ENCODE_FIELD_VERSION.get() >= FIELD_VERSION_11_1,
         'query_key_length': 0,
         'query_key': b'',
     }
@@ -2468,7 +2469,7 @@ def _describe_body_given() -> dict:
     return {
         **_dcb_column_given(),
         'has_flags': _decode_server_field_version() >= FIELD_VERSION_10_2,
-        'has_query_key': _DECODE_FIELD_VERSION.get() >= FIELD_VERSION_11_2,
+        'has_query_key': _DECODE_FIELD_VERSION.get() >= FIELD_VERSION_11_1,
     }
 
 

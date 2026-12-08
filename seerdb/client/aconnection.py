@@ -806,12 +806,17 @@ class AsyncOracleConnect(_ConnectionLogic):
             self._server_runtime_caps = Pro.get('runtime_caps') or b''
             if len(Caps) > CCAP_FIELD_VERSION:
                 self.field_version = min(self.field_version, Caps[CCAP_FIELD_VERSION])
-            # Oracle 8i carries no caps in its PRO: pin the field version to 2 and
-            # flag 8i so the OSESSKEY-envelope O3LOGON path runs (see the sync
-            # OracleConnect._negotiate_capabilities).
+            # Oracle 8i carries no field version in its PRO's caps: pin the field
+            # version to 2 and flag 8i so the OSESSKEY-envelope O3LOGON path runs
+            # (see the sync OracleConnect._negotiate_capabilities). Its "8.1.0"
+            # banner alone doesn't tell it: 11.1 on Windows sends the same one.
             Banner = Pro.get('banner') or b''
             VerMatch = re.search(rb'(\d+)\.\d+\.\d+', Banner)
-            is_8i = bool(VerMatch and VerMatch.group(1) == b'8')
+            is_8i = bool(
+                VerMatch
+                and VerMatch.group(1) == b'8'
+                and len(Caps) <= CCAP_FIELD_VERSION
+            )
             if is_8i:
                 self.field_version = FIELD_VERSION_9_2
             logger.debug(
