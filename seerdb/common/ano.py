@@ -31,10 +31,22 @@ prefix). All integers are big-endian.
 The layouts are protocol facts the Oracle server enforces on the wire.
 """
 
-import struct
 from dataclasses import dataclass
 from secrets import token_bytes
 
+from seerdb.common.exceptions import Truncated
+from seerdb.common.tns import (
+    decode_ano_header,
+    decode_ano_int,
+    decode_ano_service_header,
+    decode_ano_subpacket,
+    decode_ano_ub2_array,
+    encode_ano_header,
+    encode_ano_int,
+    encode_ano_service,
+    encode_ano_subpacket,
+    encode_ano_ub2_array,
+)
 from seerdb.common.tns_consts import VERSION_11_2_0_2, VERSION_23_26_2_0
 
 ANO_MAGIC = 0xDEADBEEF
@@ -102,11 +114,13 @@ INTEGRITY_ALGO_IDS = {
     'SHA384': 6,
 }
 
-# The container header is a fixed 13 bytes: magic|length|version|count|err.
-_HEADER = struct.Struct('>IHIHB')
-_HEADER_LEN = _HEADER.size  # 13
-# A service header is 8 bytes: type|subpacket_count|err.
-_SERVICE_HEADER = struct.Struct('>HHI')
+# The container header is a fixed 13 bytes: magic|length|version|count|err
+# (_ANO_HEADER); a service's header 8: type|subpacket_count|err
+# (_ANO_SERVICE_HEADER). The subpackets are read and written with
+# _ANO_SUBPACKET, their integers with _ANO_UB1 / _UB2 / _UB4 (#2998).
+_HEADER_LEN = 13
+# A sub-packet type's integer payload width; the other types carry bytes.
+_INT_WIDTHS = {SP_UB1: 1, SP_UB2: 2, SP_STATUS: 2, SP_UB4: 4, SP_VERSION: 4}
 
 
 class AnoError(Exception):
@@ -119,7 +133,7 @@ class AnoError(Exception):
 
 
 def _subpacket(Type: int, Payload: bytes) -> bytes:
-    return struct.pack('>HH', len(Payload), Type) + Payload
+    return encode_ano_subpacket(Type, Payload)
 
 
 def sp_string(Value: bytes) -> bytes:
@@ -131,40 +145,40 @@ def sp_bytes(Value: bytes) -> bytes:
 
 
 def sp_ub1(Value: int) -> bytes:
-    return _subpacket(SP_UB1, bytes([Value & 0xFF]))
+    return _subpacket(SP_UB1, encode_ano_int(Value & 0xFF, 1))
 
 
 def sp_ub2(Value: int) -> bytes:
-    return _subpacket(SP_UB2, struct.pack('>H', Value))
+    return _subpacket(SP_UB2, encode_ano_int(Value, 2))
 
 
 def sp_ub4(Value: int) -> bytes:
-    return _subpacket(SP_UB4, struct.pack('>I', Value))
+    return _subpacket(SP_UB4, encode_ano_int(Value, 4))
 
 
 def sp_version(Value: int = VERSION_11_2_0_2) -> bytes:
-    return _subpacket(SP_VERSION, struct.pack('>I', Value))
+    return _subpacket(SP_VERSION, encode_ano_int(Value, 4))
 
 
 def sp_status(Value: int) -> bytes:
-    return _subpacket(SP_STATUS, struct.pack('>H', Value))
+    return _subpacket(SP_STATUS, encode_ano_int(Value, 2))
 
 
 def sp_ub2_array(Values: list[int]) -> bytes:
     # A UB2 array rides on the `bytes` tag: a 0xDEADBEEF | 3 | count prefix, then
     # each element as a UB2. The header length is 10 + 2*count.
-    Payload = struct.pack('>IHI', ANO_MAGIC, 3, len(Values))
-    Payload += b''.join(struct.pack('>H', V) for V in Values)
-    return _subpacket(SP_BYTES, Payload)
+    return _subpacket(SP_BYTES, encode_ano_ub2_array(Values, ANO_MAGIC))
 
 
 def parse_ub2_array(Payload: bytes) -> list[int]:
     """Decode the payload of a UB2-array sub-packet (see :func:`sp_ub2_array`)."""
-    (Magic, Tag, Count) = struct.unpack_from('>IHI', Payload, 0)
+    try:
+        (Magic, Tag, Ints) = decode_ano_ub2_array(Payload)
+    except IndexError as Exc:
+        raise AnoError('malformed ANO UB2 array') from Exc
     if Magic != ANO_MAGIC or Tag != 3:
         raise AnoError('malformed ANO UB2 array')
-    Ints = struct.unpack_from(f'>{Count}H', Payload, 10)
-    return list(Ints)
+    return Ints
 
 
 # --------------------------------------------------------------------------- #
@@ -174,8 +188,7 @@ def parse_ub2_array(Payload: bytes) -> list[int]:
 
 def encode_service(ServiceType: int, SubPackets: list[bytes]) -> bytes:
     """A service header (type | count | err=0) followed by its sub-packets."""
-    Body = b''.join(SubPackets)
-    return _SERVICE_HEADER.pack(ServiceType, len(SubPackets), 0) + Body
+    return encode_ano_service(ServiceType, SubPackets)
 
 
 def encode_ano(
@@ -191,7 +204,8 @@ def encode_ano(
     """
     Body = b''.join(Services)
     Total = _HEADER_LEN + len(Body)
-    return _HEADER.pack(ANO_MAGIC, Total, ContainerVersion, len(Services), 0) + Body
+    Head = encode_ano_header(Total, ContainerVersion, len(Services), ANO_MAGIC)
+    return Head + Body
 
 
 # --------------------------------------------------------------------------- #
@@ -288,19 +302,17 @@ def read_subpacket(Data: bytes, Offset: int) -> tuple[int, object, int]:
     Integer tags decode to ``int``; string/bytes (and the UB2-array) return the
     raw payload ``bytes`` — use :func:`parse_ub2_array` for the latter.
     """
-    (Length, Type) = struct.unpack_from('>HH', Data, Offset)
-    Offset += 4
-    Payload = Data[Offset : Offset + Length]
-    if len(Payload) != Length:
-        raise AnoError('truncated ANO sub-packet')
-    Offset += Length
-    if Type == SP_UB1:
-        return (Type, Payload[0], Offset)
-    if Type in (SP_UB2, SP_STATUS):
-        return (Type, struct.unpack('>H', Payload)[0], Offset)
-    if Type in (SP_UB4, SP_VERSION):
-        return (Type, struct.unpack('>I', Payload)[0], Offset)
-    return (Type, Payload, Offset)
+    try:
+        (Type, Payload, Rest) = decode_ano_subpacket(Data[Offset:])
+    except Truncated as Exc:
+        raise AnoError('truncated ANO sub-packet') from Exc
+    Offset = len(Data) - len(Rest)
+    Width = _INT_WIDTHS.get(Type)
+    if Width is None:
+        return (Type, Payload, Offset)
+    if len(Payload) != Width:
+        raise AnoError(f'an ANO type-{Type} sub-packet of {len(Payload)} bytes')
+    return (Type, decode_ano_int(Payload, Width), Offset)
 
 
 def decode_ano(Data: bytes) -> dict:
@@ -310,18 +322,28 @@ def decode_ano(Data: bytes) -> dict:
     is a list of ``(type, value)`` from :func:`read_subpacket`. Raises
     :class:`AnoError` on a bad magic or a non-zero error flag.
     """
-    if len(Data) < _HEADER_LEN:
-        raise AnoError('ANO packet shorter than its header')
-    (Magic, _Length, Version, Count, ErrFlag) = _HEADER.unpack_from(Data, 0)
-    if Magic != ANO_MAGIC:
-        raise AnoError(f'bad ANO magic 0x{Magic:08x}')
-    if ErrFlag != 0:
-        raise AnoError(f'ANO negotiation error flag {ErrFlag}')
+    try:
+        (Header, _) = decode_ano_header(Data)
+    except IndexError as Exc:
+        raise AnoError('ANO packet shorter than its header') from Exc
+    if Header['magic'] != ANO_MAGIC:
+        raise AnoError(f'bad ANO magic 0x{Header["magic"]:08x}')
+    if Header['error'] != 0:
+        raise AnoError(f'ANO negotiation error flag {Header["error"]}')
+    (Version, Count) = (Header['version'], Header['service_count'])
     Offset = _HEADER_LEN
     Services = []
     for _ in range(Count):
-        (SType, SubCount, SErr) = _SERVICE_HEADER.unpack_from(Data, Offset)
-        Offset += _SERVICE_HEADER.size
+        try:
+            (Service, Rest) = decode_ano_service_header(Data[Offset:])
+        except IndexError as Exc:
+            raise AnoError('truncated ANO service header') from Exc
+        (SType, SubCount, SErr) = (
+            Service['service_type'],
+            Service['subpacket_count'],
+            Service['error'],
+        )
+        Offset = len(Data) - len(Rest)
         SubPackets = []
         for _ in range(SubCount):
             (Type, Value, Offset) = read_subpacket(Data, Offset)

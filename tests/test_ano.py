@@ -213,6 +213,28 @@ class TestErrors(unittest.TestCase):
         with self.assertRaises(ano.AnoError):
             ano.decode_ano(b'\x00\x01')
 
+    def test_cut_anywhere_raises_ano_error(self):
+        # Read with _ANO_HEADER, _ANO_SERVICE_HEADER and _ANO_SUBPACKET
+        # (#2998): a container cut inside a service's header raised
+        # struct.error, not AnoError.
+        Pkt = ano.client_request()
+        for Cut in range(len(Pkt)):
+            with self.subTest(Cut), self.assertRaises(ano.AnoError):
+                ano.decode_ano(Pkt[:Cut])
+
+    def test_an_integer_subpacket_of_the_wrong_width_raises(self):
+        # A ub2 sub-packet four bytes long, or a ub1 two: the payload doesn't
+        # fit its type, so it is refused rather than half read (#2998).
+        for Type, Payload in (
+            (ano.SP_UB2, b'\x00\x01\x00\x02'),
+            (ano.SP_UB1, b'\x01\x02'),
+        ):
+            Pkt = ano.encode_ano(
+                [ano.encode_service(ano.SERVICE_AUTH, [ano._subpacket(Type, Payload)])]
+            )
+            with self.subTest(Type), self.assertRaises(ano.AnoError):
+                ano.decode_ano(Pkt)
+
 
 # RFC 2409 Second Oakley Group (1024-bit MODP), generator 2 — a realistic stand-in
 # for the DH parameters an Oracle server sends (which vary but are this magnitude).

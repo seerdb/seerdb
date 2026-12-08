@@ -2927,6 +2927,51 @@ _MARKER: wire_schema.Schema = (
 )
 
 
+# Native network encryption and integrity (ANO, PROTOCOL.md §33), all big-endian
+# whatever the dialect (#2998). A negotiation container opens with a 13-byte
+# header: the 0xDEADBEEF magic, the container's whole length, the version
+# stamped on it, the number of services and an error flag.
+_ANO_HEADER: wire_schema.Schema = (
+    ('be4', 'magic'),
+    ('be2', 'length'),
+    ('be4', 'version'),
+    ('be2', 'service_count'),
+    ('u8', 'error'),
+)
+
+
+# A service in it: its type, the number of its subpackets and an error word.
+_ANO_SERVICE_HEADER: wire_schema.Schema = (
+    ('be2', 'service_type'),
+    ('be2', 'subpacket_count'),
+    ('be4', 'error'),
+)
+
+
+# A subpacket: its payload's length, its type, then the payload.
+_ANO_SUBPACKET: wire_schema.Schema = (
+    ('be2', 'length'),
+    ('be2', 'subpacket_type'),
+    ('bytes', 'payload', 'length'),
+)
+
+
+# The integer payloads: a ub1, a ub2 (and a status), a ub4 (and a version).
+_ANO_UB1: wire_schema.Schema = (('u8', 'value'),)
+_ANO_UB2: wire_schema.Schema = (('be2', 'value'),)
+_ANO_UB4: wire_schema.Schema = (('be4', 'value'),)
+
+
+# An array of ub2s, as a bytes subpacket's payload carries the services the
+# supervisor announces: the magic, a tag of 3, the count, then the ub2s.
+_ANO_UB2_ARRAY: wire_schema.Schema = (
+    ('be4', 'magic'),
+    ('be2', 'tag'),
+    ('be4', 'count'),
+    ('each', 'values', 'count', (('be2', 'value'),)),
+)
+
+
 # The ACCEPT body (§2.2, §2.6), after the 8-byte packet header. Every version
 # opens with the same sixteen bytes: the negotiated version and global service
 # options, the 16-bit SDU / TDU (zero from 315 up), the NT characteristics, the
