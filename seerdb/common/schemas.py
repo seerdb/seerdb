@@ -2179,6 +2179,25 @@ _DIRECT_PATH_OP: wire_schema.Schema = (
 )
 
 
+# A direct path call's output array, as its reply returns it after the RPA
+# token: a ub2 count of ub4s (#2995).
+_DIRECT_PATH_OUTPUTS: wire_schema.Schema = (
+    ('n2', 'output_count'),
+    ('each', 'outputs', 'output_count', (('n4', 'value'),)),
+)
+
+
+# The PREPARE reply's return parameters (#2462, #2995): the columns as a
+# describe gives them, a ub2 count of parameters (none come back), then the
+# output array, which holds the load's cursor.
+_DIRECT_PATH_PREPARE_REPLY: wire_schema.Schema = (
+    ('n4', 'column_count'),
+    ('each', 'columns', 'column_count', _DCB_COLUMN),
+    ('n2', 'parameter_count'),
+    *_DIRECT_PATH_OUTPUTS,
+)
+
+
 # Oracle 8i (8.1.7) DTY (data-type negotiation), captured from a live
 # 9.2-client -> 8.1.7 handshake. 8i predates ~37 later data types, so its
 # identity map is shorter than the modern table (1019 B vs 1167 B), and it

@@ -81,7 +81,9 @@ from seerdb.common.schemas import (
     _DESCRIBE_TRAILER,
     _DIRECT_PATH_LOAD_STREAM,
     _DIRECT_PATH_OP,
+    _DIRECT_PATH_OUTPUTS,
     _DIRECT_PATH_PREPARE,
+    _DIRECT_PATH_PREPARE_REPLY,
     _DTY_REPLY,
     _DTY_REQUEST_HEAD,
     _DTY_REQUEST_RUNTIME,
@@ -9542,25 +9544,26 @@ def encode_direct_path_prepare(
     )
 
 
+_DIRECT_PATH_PREPARE_REPLY_FROM_THIN = wire_schema.compile_decoder(
+    _DIRECT_PATH_PREPARE_REPLY, _THIN
+)
+_DIRECT_PATH_OUTPUTS_FROM_THIN = wire_schema.compile_decoder(
+    _DIRECT_PATH_OUTPUTS, _THIN
+)
+
+
 def decode_direct_path_prepare_reply(Data: bytes) -> tuple[list, int, bytes]:
     """The PREPARE reply's return parameters (#2462), ``Data`` from past the
     TTI_RPA token: the columns as a describe gives them -- a dict each, as
     _decode_dcb_column reads it -- and the load's cursor, from the output
     array, and what follows: the call's status. A CLOB column is described as a
-    LONG and a BLOB as a LONG RAW."""
-    (Count, Rest) = decode_ub4(Data)
-    Columns = []
-    for _ in range(Count):
-        (Column, Rest) = _decode_dcb_column(Rest)
-        Columns.append(Column)
-    (Parameters, Rest) = decode_ub4(Rest)  # a ub2, the same variable width
+    LONG and a BLOB as a LONG RAW. Read with _DIRECT_PATH_PREPARE_REPLY."""
+    (Reply, Rest) = _DIRECT_PATH_PREPARE_REPLY_FROM_THIN(Data, _dcb_column_given())
+    Columns = [_dcb_column_from_fields(Field) for Field in Reply['columns']]
+    Parameters = Reply['parameter_count']
     if Parameters:
         raise ValueError(f'a direct path PREPARE returned {Parameters} parameters')
-    (Outputs, Rest) = decode_ub4(Rest)
-    Values = []
-    for _ in range(Outputs):
-        (Value, Rest) = decode_ub4(Rest)
-        Values.append(Value)
+    Values = [Output['value'] for Output in Reply['outputs']]
     if len(Values) <= _DPP_OUTPUT_CURSOR:
         raise ValueError('a direct path PREPARE returned no cursor')
     return (Columns, Values[_DPP_OUTPUT_CURSOR], Rest)
@@ -9569,11 +9572,8 @@ def decode_direct_path_prepare_reply(Data: bytes) -> tuple[list, int, bytes]:
 def decode_direct_path_reply(Data: bytes) -> bytes:
     """A LOAD STREAM or OP reply's return parameters (#2462), ``Data`` from past
     the TTI_RPA token: an output array no caller needs, a ub2 count of ub4s.
-    What follows, the call's status, is returned."""
-    (Count, Rest) = decode_ub4(Data)  # a ub2, the same variable width
-    for _ in range(Count):
-        (_, Rest) = decode_ub4(Rest)
-    return Rest
+    What follows, the call's status, is returned (_DIRECT_PATH_OUTPUTS)."""
+    return _DIRECT_PATH_OUTPUTS_FROM_THIN(Data)[1]
 
 
 class _DirectPathPiece:

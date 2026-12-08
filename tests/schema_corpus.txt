@@ -8,7 +8,7 @@
 # came from. Regenerate after a schema or a capture changes. A message
 # the Mirror builds as the test runs carries its time (an OCI describe
 # head's), so that line changes on each regeneration.
-# 4739 messages; left out:
+# 4741 messages; left out:
 #   229 random or cut-short bytes, not messages
 _ACCEPT_FLAGS2	_THIN	6	{}	0000000000	tests/test_server_handshake.py::test_every_accept_asks_for_the_native_encryption_negotiation
 _ACCEPT_FLAGS2	_THIN	6	{}	0000008000	tests/test_cross_side_schemas.py::CrossSideTest::test_every_two_way_schema_is_shared_or_listed
@@ -1581,6 +1581,8 @@ _DESCRIBE_TRAILER	_OCI	6	{"has_flags":true,"has_query_key":true}	000700000007787
 _DESCRIBE_TRAILER	_OCI	6	{"has_flags":true,"has_query_key":true}	000700000007787e0b060f322d00000000e81f0000020000000200000000000000	tests/test_native11_calls.py::Native11BfileTest::test_the_dialect_reads_the_file
 _DESCRIBE_TRAILER	_OCI	6	{"has_flags":true,"has_query_key":true}	000700000007787e0b06103b1c00000000e81f00000a0000000a00000000000000	tests/test_native11_calls.py::Native11ObjectTest::test_the_cells_are_the_types_images
 _DESCRIBE_TRAILER	_OCI	6	{"has_flags":true,"has_query_key":true}	000700000007787e0b06112b3200000000e81f00000a0000000a00000000000000	tests/test_native11_calls.py::Native11ScrollTest::test_the_dialect_opens_and_scrolls
+_DIRECT_PATH_OUTPUTS	_THIN	24	{}	00	tests/test_direct_path.py::TestDirectPathCalls::test_load_stream_and_op_replies_read_as_success
+_DIRECT_PATH_PREPARE_REPLY	_THIN	24	{"has_annotations":true,"has_domain":true,"has_oaccolid":true,"has_position":true,"has_uds":true,"has_vector":true}	0105020000810116000000000000000001000101014e000000000000000000000180000001140000000002036901011400010001010156000000000000000000000c0000000101000000000000000001000101014400000000000000000000b4000006010b00000000000000000100010101540000000000000000000017000000010800000000000000000100010101520000000000000000000000010f020190020190030100000105010100000120011600000000000101	tests/test_direct_path.py::TestDirectPathCalls::test_load_stream_is_the_captured_call
 _DTY_REQUEST_HEAD	_THIN	6	{}	021f001f0002020601	tests/test_mirror_oci81.py::test_its_type_table_is_answered_as_11_2_answers_it
 _DTY_REQUEST_HEAD	_THIN	6	{}	02690369030115000000000000000000000000000000000003000000	tests/test_mirror_o3logon.py::test_ojdbc14_logs_in_and_asks_the_version
 _DTY_REQUEST_HEAD	_THIN	6	{}	02690369030126060100000a0101060101010101010029900307030001004f013704000000000c000006000383	tests/test_jdbc_thin_login.py::test_a_dty_without_them_keeps_the_11g_reply
