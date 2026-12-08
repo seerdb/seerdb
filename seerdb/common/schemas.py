@@ -985,15 +985,23 @@ _LOBOPS_CREATE_TEMP: wire_schema.Schema = (
 )
 
 
-# Its reply: the new locator, the charset, the SCN slot -- a value that varies
-# from call to call, and is at times negative (`81 02`) -- and an amount of 1.
-# A prefix: the status follows.
-_CREATE_TEMP_REPLY_PRE12: wire_schema.Schema = (
+# What a temporary LOB's creation reply opens with before 12c, to 10g+ and to
+# JDBC thin 9.2 alike (#2997): the RPA, the new locator with its ub2 length,
+# the charset and the SCN slot.
+_CREATE_TEMP_REPLY_HEAD: wire_schema.Schema = (
     ('const', bytes([TTI_RPA])),
     ('be2', 'locator_length'),
     ('bytes', 'locator', 'locator_length'),
     ('n2', 'charset'),
     ('n4', 'scn'),
+)
+
+
+# Its reply: the new locator, the charset, the SCN slot -- a value that varies
+# from call to call, and is at times negative (`81 02`) -- and an amount of 1.
+# A prefix: the status follows.
+_CREATE_TEMP_REPLY_PRE12: wire_schema.Schema = (
+    *_CREATE_TEMP_REPLY_HEAD,
     ('n8', 'amount'),
 )
 
@@ -2727,11 +2735,7 @@ _O7_LOBOPS_CREATE_TEMP: wire_schema.Schema = (*_O7_LOBOPS, ('n4', 'scn'))
 # and 64 when ojdbc6's 40 bytes cut the locator short. A prefix: the status
 # follows.
 _THIN92_CREATE_TEMP_REPLY: wire_schema.Schema = (
-    ('const', bytes([TTI_RPA])),
-    ('be2', 'locator_length'),
-    ('bytes', 'locator', 'locator_length'),
-    ('n2', 'charset'),
-    ('n4', 'scn'),
+    *_CREATE_TEMP_REPLY_HEAD,
     ('n4', 'flag'),
 )
 
@@ -3138,6 +3142,21 @@ _OCI11_PING: wire_schema.Schema = (
 )
 
 
+# What a two-phase commit call carries after its operation, the switch and the
+# change of state alike (#2997): the transaction context's pointer and length,
+# the XID's format id and its gtrid and bqual lengths, then the XID's pointer
+# and length.
+_XID_HEAD: wire_schema.Schema = (
+    ('ptr', 'context_present'),
+    ('n4', 'context_length'),
+    ('n4', 'format_id'),
+    ('n4', 'gtrid_length'),
+    ('n4', 'bqual_length'),
+    ('ptr', 'xid_present'),
+    ('n4', 'xid_length'),
+)
+
+
 # Two-phase commit (#131): the switch (begin, resume, detach) and the change of
 # state (prepare, commit, roll back, forget), one schema each for thin and for
 # OCI 11.2's form to 10g and 11g, which has thin's fields at OCI's widths. The
@@ -3156,13 +3175,7 @@ _TPC_SWITCH: wire_schema.Schema = (
     ('u8', 'seq'),
     ('token', 'token_number'),
     ('wn4', 'operation'),
-    ('ptr', 'context_present'),
-    ('n4', 'context_length'),
-    ('n4', 'format_id'),
-    ('n4', 'gtrid_length'),
-    ('n4', 'bqual_length'),
-    ('ptr', 'xid_present'),
-    ('n4', 'xid_length'),
+    *_XID_HEAD,
     ('n4', 'flags'),
     ('n4', 'timeout'),
     ('only', 'oci', (('pad', 4),)),
@@ -3198,13 +3211,7 @@ _TPC_CHANGE_STATE: wire_schema.Schema = (
     ('u8', 'seq'),
     ('token', 'token_number'),
     ('wn4', 'operation'),
-    ('ptr', 'context_present'),
-    ('n4', 'context_length'),
-    ('n4', 'format_id'),
-    ('n4', 'gtrid_length'),
-    ('n4', 'bqual_length'),
-    ('ptr', 'xid_present'),
-    ('n4', 'xid_length'),
+    *_XID_HEAD,
     ('n4', 'timeout'),
     ('n4', 'state'),
     ('only', 'oci', (('when', 'wide', (('pad', 4),)),)),
