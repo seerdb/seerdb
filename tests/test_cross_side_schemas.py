@@ -1420,6 +1420,16 @@ ROWS = (
         expected=(3, ['seven']),
         field_versions=(FIELD_VERSION_11_2,),
     ),
+    # LOB_DATA (#2996), as the Mirror writes a LOB's content in OCI's chunks
+    # and the client reads a 9i READ reply's.
+    Row(
+        name="a LOB's content",
+        schema='_LOB_DATA',
+        write=lambda: tns._oci_lob_data(_BLOB),
+        read=tns.decode_fv2_lob_chunks,
+        expected=(_BLOB, True),
+        field_versions=_PRE10,
+    ),
 )
 
 # Schemas tns.py compiles both an encoder and a decoder for that only one side
