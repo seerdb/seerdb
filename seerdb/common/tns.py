@@ -19763,6 +19763,8 @@ _MARKER_FROM_THIN = wire_schema.compile_decoder(_MARKER, _THIN)
 
 _ANO_HEADER_THIN = wire_schema.compile_encoder(_ANO_HEADER, _THIN)
 _ANO_HEADER_FROM_THIN = wire_schema.compile_decoder(_ANO_HEADER, _THIN)
+# Its size, which the container's length counts along with the services.
+ANO_HEADER_LEN = wire_schema.fixed_size(_ANO_HEADER)
 _ANO_SERVICE_HEADER_THIN = wire_schema.compile_encoder(_ANO_SERVICE_HEADER, _THIN)
 _ANO_SERVICE_HEADER_FROM_THIN = wire_schema.compile_decoder(_ANO_SERVICE_HEADER, _THIN)
 _ANO_SUBPACKET_THIN = wire_schema.compile_encoder(_ANO_SUBPACKET, _THIN)

@@ -654,3 +654,42 @@ def test_cstr_and_le2_round_trip_in_both_dialects() -> None:
             {'banner': b'x86_64/Linux', 'charset': 873},
             b'rest',
         )
+
+
+def test_fixed_size_is_what_both_dialects_write() -> None:
+    # Every kind with one width in every dialect, counted, and checked against
+    # what each codec actually writes.
+    schema: wire_schema.Schema = (
+        ('const', b'\x01\x02'),
+        ('u8', 'a'),
+        ('be2', 'b'),
+        ('be4', 'c'),
+        ('le2', 'd'),
+        ('pad', 3),
+        ('bytes', 'e', 5),
+        ('derive', 'f', lambda values: values['a']),
+    )
+    assert wire_schema.fixed_size(schema) == 2 + 1 + 2 + 4 + 2 + 3 + 5
+    for codec in CODECS:
+        wire = wire_schema.compile_encoder(schema, codec)(
+            {'a': 1, 'b': 2, 'c': 3, 'd': 4, 'e': b'12345'}
+        )
+        assert len(wire) == wire_schema.fixed_size(schema)
+
+
+@pytest.mark.parametrize(
+    'field',
+    [
+        ('n4', 'x'),
+        ('value', 'x'),
+        ('bytes', 'x', 'length'),
+        ('cstr', 'x'),
+        ('raw', 'x'),
+        ('when', 'x', (('u8', 'y'),)),
+        ('each', 'x', 'count', (('u8', 'y'),)),
+        ('only', 'thin', (('u8', 'y'),)),
+    ],
+)
+def test_fixed_size_refuses_a_field_whose_size_varies(field: tuple) -> None:
+    with pytest.raises(ValueError, match=repr(field[0])):
+        wire_schema.fixed_size((('u8', 'a'), field))

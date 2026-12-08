@@ -155,6 +155,30 @@ class TestContainer(unittest.TestCase):
         self.assertEqual(Err, 0)
         self.assertEqual(Length, len(Packet))  # length counts the whole packet
 
+    def test_the_header_is_13_bytes_as_a_captured_container_has_it(self):
+        # The header's size is worked out from its schema (#3014); the captured
+        # request pins it to the wire. Its first service, the supervisor (type
+        # 4, three subpackets, no error), starts right after the 13 bytes, and
+        # the length field counts the whole container.
+        Captured = TestGoOraReference.GOORA_REQUEST
+        self.assertEqual(ano.ANO_HEADER_LEN, 13)
+        (Length,) = struct.unpack_from('>H', Captured, 4)
+        self.assertEqual(Length, len(Captured))
+        self.assertEqual(
+            struct.unpack_from('>HHI', Captured, ano.ANO_HEADER_LEN),
+            (ano.SERVICE_SUPERVISOR, 3, 0),
+        )
+        Decoded = ano.decode_ano(Captured)
+        self.assertEqual(
+            [S['type'] for S in Decoded['services']],
+            [
+                ano.SERVICE_SUPERVISOR,
+                ano.SERVICE_AUTH,
+                ano.SERVICE_ENCRYPTION,
+                ano.SERVICE_DATA_INTEGRITY,
+            ],
+        )
+
     def test_roundtrip_decode(self):
         Decoded = ano.decode_ano(self._client_request())
         self.assertEqual(Decoded['version'], VERSION_11_2_0_2)

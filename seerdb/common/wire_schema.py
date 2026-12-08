@@ -335,3 +335,32 @@ def compile_decoder(schema: Schema, codec: Codec) -> Decoder:
         return values, bytes(rest)
 
     return decode
+
+
+# The kinds whose width is the same in every dialect, by that width.
+_FIXED_WIDTHS = {'u8': 1, **_BIG_ENDIAN, **_LITTLE_ENDIAN}
+
+
+def fixed_size(schema: Schema) -> int:
+    """How many bytes ``schema`` takes on the wire, when that is the same for
+    every message and every dialect: for a header whose length a message counts
+    in its own length field, say. Work it out once, at import, beside the
+    schema, rather than writing the number out by hand.
+
+    Raises :class:`ValueError` for a field whose size varies: a primitive a
+    codec packs, a ``bytes`` sized by another field, a ``cstr``, a ``raw``, or
+    a ``when``, ``each`` or ``only``."""
+    size = 0
+    for field in schema:
+        kind = field[0]
+        if kind in _FIXED_WIDTHS:
+            size += _FIXED_WIDTHS[kind]
+        elif kind == 'const':
+            size += len(field[1])
+        elif kind == 'pad':
+            size += field[1]
+        elif kind == 'bytes' and isinstance(field[2], int):
+            size += field[2]
+        elif kind != 'derive':
+            raise ValueError(f'a {kind!r} field has no fixed size')
+    return size
