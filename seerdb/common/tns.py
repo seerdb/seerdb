@@ -3262,6 +3262,7 @@ def _encode_oer(
         'flags_wide': 0,
         'flags_narrow': 0,
         'cursor_options': 0,
+        'cursor_options_narrow': 0,
         'upi_param': 0,
         'warnings': warn_flags,
         'rowid_object': rowid_obj,

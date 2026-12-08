@@ -1849,9 +1849,13 @@ _OER_HEAD: wire_schema.Schema = (
     # on its own (the warning bit is read later, as `warnings`).
     ('when', 'flags_ub2', (('n2', 'flags_wide'),)),
     ('when', 'flags_u8', (('u8', 'flags_narrow'),)),
-    # Cursor options: one byte from 10g, a capture's non-zero one included;
-    # 9i's is a compressed integer (#2691).
-    ('u8', 'cursor_options'),
+    # Cursor options: a compressed integer at 10g and 11g, as 9i's (#2691), and
+    # one byte from 12.1, a capture's non-zero one included; each width under a
+    # name of its own, as `flags`. A session that logged on with the XA names
+    # gets `01 08` at 10g and 11g, and a single byte misread it there, every
+    # field after it shifted (#3011).
+    ('when', 'flags_ub2', (('n4', 'cursor_options'),)),
+    ('when', 'flags_u8', (('u8', 'cursor_options_narrow'),)),
     *_O7_STATUS_HEAD[11:],
 )
 
