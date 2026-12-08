@@ -106,6 +106,7 @@ from seerdb.common.schemas import (
     _IOV,
     _KEY_VALUE_PAIR,
     _KEYWORD_VALUE_PAIR,
+    _KOD_BY_NAME_REQUEST,
     _LOB_BIND,
     _LOB_CELL,
     _LOB_CELL_PREFETCH,
@@ -5751,8 +5752,8 @@ KOD_BY_NAME = 3
 KOD_BY_REF = 4
 _KOD_RECORD = b'\x0d\x01'
 _KOD_BY_NAME_REPLY = b'\x0d\x02'
-_KOD_NAME_OFF = 99  # after `03 5c <seq>`, the ub4 opcode and 92 zero bytes
 _KOD_REF_LEN = 36
+_KOD_BY_NAME_REQUEST_FROM_OCI = wire_schema.compile_decoder(_KOD_BY_NAME_REQUEST, _OCI)
 
 
 class KodRequest(NamedTuple):
@@ -5822,23 +5823,11 @@ def parse_kod_request(payload: bytes) -> KodRequest:
         raise InterfaceError('not a TTI_KOD call')
     opcode = int.from_bytes(payload[3:7], 'little')
     if opcode == KOD_BY_NAME:
-        at = _KOD_NAME_OFF + 4
-        # The schema's buffer length (3 x its characters), then the schema as a
-        # ub1 length and its bytes -- absent when the buffer is empty, as for a
-        # type of the user's own -- and four zero bytes. sqlplus names SYS for
-        # an XMLTYPE column's type (#2050).
-        schema_len = int.from_bytes(payload[at : at + 4], 'little')
-        at += 4
-        schema = None
-        if schema_len:
-            size = payload[at]
-            schema = payload[at + 1 : at + 1 + size].decode('utf-8')
-            at += 1 + size
-        at += 4
-        at += 4  # the name's buffer length, 3 x its characters
-        name_len = payload[at]
-        name = payload[at + 1 : at + 1 + name_len].decode('utf-8')
-        return KodRequest(opcode, schema, name, None)
+        (fields, _) = _KOD_BY_NAME_REQUEST_FROM_OCI(payload)
+        schema = (
+            fields['schema'].decode('utf-8') if fields['schema_buffer_length'] else None
+        )
+        return KodRequest(opcode, schema, fields['name'].decode('utf-8'), None)
     if opcode == KOD_BY_REF:
         at = payload.index(b'\x24\x00\x00\x00\x24\x00', 7)
         (ref, _end) = _kod_item(payload, at)
@@ -14061,7 +14050,6 @@ def encode_long_value_oci(value: object) -> bytes:
 # The LOB's length (ub8) and chunk size (ub4) a LOB column value carries between
 # its locator length and the locator (#1287); the chunk size is 11g's.
 _OCI_LOB_CHUNK_SIZE = 8132
-_OCI_LOB_ROW_METADATA_LEN = 12
 
 
 def _oci_lob_byte_size(value: object, is_clob: bool) -> int:
