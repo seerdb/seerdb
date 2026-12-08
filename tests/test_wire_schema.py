@@ -184,16 +184,26 @@ def test_fetch_and_exec_by_cursor_decode_back_in_both_dialects(version: int) -> 
         'cursor': 3,
         'iterations': 1,
         'options': 0x20,
+        'has_options_2': True,
         'options_2': 0,
     }
+    # OCI 9.2's re-execute has no second option word (#2991).
+    execute_92 = {
+        key: value for key, value in execute.items() if key != 'options_2'
+    } | {'has_options_2': False}
     with _field_version(version):
         for codec in CODECS:
             token = 0 if codec is tns._THIN and version >= 24 else None
-            for schema, fields in ((tns._FETCH, fetch), (tns._EXEC_BY_CURSOR, execute)):
+            for schema, fields in (
+                (tns._FETCH, fetch),
+                (tns._EXEC_BY_CURSOR, execute),
+                (tns._EXEC_BY_CURSOR, execute_92),
+            ):
                 values = fields | {'token_number': token}
                 wire = wire_schema.compile_encoder(schema, codec)(values)
                 decode = wire_schema.compile_decoder(schema, codec)
-                assert decode(wire + b'rest') == (values, b'rest')
+                given = {k: v for k, v in fields.items() if k == 'has_options_2'}
+                assert decode(wire + b'rest', given) == (values, b'rest')
 
 
 def test_an_oci_fetch_is_the_thin_fields_at_fixed_width() -> None:

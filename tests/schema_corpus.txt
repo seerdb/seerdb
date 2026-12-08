@@ -8,7 +8,7 @@
 # came from. Regenerate after a schema or a capture changes. A message
 # the Mirror builds as the test runs carries its time (an OCI describe
 # head's), so that line changes on each regeneration.
-# 4733 messages; left out:
+# 4734 messages; left out:
 #   229 random or cut-short bytes, not messages
 _ACCEPT_FLAGS2	_THIN	6	{}	0000000000	tests/test_server_handshake.py::test_every_accept_asks_for_the_native_encryption_negotiation
 _ACCEPT_FLAGS2	_THIN	6	{}	0000008000	tests/test_cross_side_schemas.py::CrossSideTest::test_every_two_way_schema_is_shared_or_listed
@@ -1610,17 +1610,18 @@ _DTY_REQUEST_RUNTIME	_THIN	6	{}	0702010000000001	tests/test_jdbc_thin_login.py::
 _DTY_REQUEST_RUNTIME	_THIN	6	{}	0702010000180003	tests/test_server_handshake.py::test_the_type_reply_carries_a_tz_file_version_only_if_the_request_did
 _DTY_REQUEST_RUNTIME	_THIN	6	{}	0d02010000180087000300000000	tests/test_server_handshake.py::test_the_lob_column_form_follows_the_client
 _DTY_REQUEST_RUNTIME	_THIN	7	{}	0b0200000000000500000000	tests/test_cross_side_schemas.py::CrossSideTest::test_every_two_way_schema_is_shared_or_listed
-_EXEC_BY_CURSOR	_OCI	6	{}	03041104000000010000000000000000000000	tests/test_server_session.py::test_an_exec_by_cursor_names_its_cursor_and_in_values
-_EXEC_BY_CURSOR	_THIN	6	{}	030409010201010000	tests/test_sqlite_backend.py::test_reexecute_reruns_cached_dml_with_fresh_bind_rows
-_EXEC_BY_CURSOR	_THIN	6	{}	03040901020102000101	tests/test_sqlite_backend.py::test_reexecute_reruns_cached_dml_with_fresh_bind_rows
-_EXEC_BY_CURSOR	_THIN	6	{}	0304090166000000	tests/test_sqlite_backend.py::test_reexecute_reruns_cached_dml_with_fresh_bind_rows
-_EXEC_BY_CURSOR	_THIN	24	{}	03040600010501040000	tests/test_server_session.py::test_parse_reexecute_of_a_block_reads_every_iteration
-_EXEC_BY_CURSOR	_THIN	24	{}	03040700010301010000	tests/test_server_session.py::test_parse_reexecute_of_a_block_skips_out_binds_and_keeps_wide_ones_in_place
-_EXEC_BY_CURSOR	_THIN	24	{}	03040800010301010000	tests/test_server_session.py::test_parse_reexecute_decodes_fresh_bind_rows_by_the_cached_types
-_EXEC_BY_CURSOR	_THIN	24	{}	0304080001030102000101	tests/test_server_session.py::test_parse_reexecute_decodes_fresh_bind_rows_by_the_cached_types
-_EXEC_BY_CURSOR	_THIN	24	{}	03040b00010501010000	tests/test_server_session.py::test_parse_reexecute_decodes_fresh_bind_rows_by_the_cached_types
-_EXEC_BY_CURSOR	_THIN	24	{}	03040d00010401010000	tests/test_server_session.py::test_parse_reexecute_decodes_fresh_bind_rows_by_the_cached_types
-_EXEC_BY_CURSOR	_THIN	24	{}	034e040001010102012000	tests/test_server_session.py::test_reexecute_runs_the_cursors_own_statement
+_EXEC_BY_CURSOR	_OCI	6	{"has_options_2":true}	03040703000000010000000000000000000000	tests/test_cross_side_schemas.py::CrossSideTest::test_every_two_way_schema_is_shared_or_listed
+_EXEC_BY_CURSOR	_OCI	6	{"has_options_2":true}	03041104000000010000000000000000000000	tests/test_server_session.py::test_an_exec_by_cursor_names_its_cursor_and_in_values
+_EXEC_BY_CURSOR	_THIN	6	{"has_options_2":true}	030409010201010000	tests/test_sqlite_backend.py::test_reexecute_reruns_cached_dml_with_fresh_bind_rows
+_EXEC_BY_CURSOR	_THIN	6	{"has_options_2":true}	03040901020102000101	tests/test_sqlite_backend.py::test_reexecute_reruns_cached_dml_with_fresh_bind_rows
+_EXEC_BY_CURSOR	_THIN	6	{"has_options_2":true}	0304090166000000	tests/test_sqlite_backend.py::test_reexecute_reruns_cached_dml_with_fresh_bind_rows
+_EXEC_BY_CURSOR	_THIN	24	{"has_options_2":true}	03040600010501040000	tests/test_server_session.py::test_parse_reexecute_of_a_block_reads_every_iteration
+_EXEC_BY_CURSOR	_THIN	24	{"has_options_2":true}	03040700010301010000	tests/test_server_session.py::test_parse_reexecute_of_a_block_skips_out_binds_and_keeps_wide_ones_in_place
+_EXEC_BY_CURSOR	_THIN	24	{"has_options_2":true}	03040800010301010000	tests/test_server_session.py::test_parse_reexecute_decodes_fresh_bind_rows_by_the_cached_types
+_EXEC_BY_CURSOR	_THIN	24	{"has_options_2":true}	0304080001030102000101	tests/test_server_session.py::test_parse_reexecute_decodes_fresh_bind_rows_by_the_cached_types
+_EXEC_BY_CURSOR	_THIN	24	{"has_options_2":true}	03040b00010501010000	tests/test_server_session.py::test_parse_reexecute_decodes_fresh_bind_rows_by_the_cached_types
+_EXEC_BY_CURSOR	_THIN	24	{"has_options_2":true}	03040d00010401010000	tests/test_server_session.py::test_parse_reexecute_decodes_fresh_bind_rows_by_the_cached_types
+_EXEC_BY_CURSOR	_THIN	24	{"has_options_2":true}	034e040001010102012000	tests/test_server_session.py::test_reexecute_runs_the_cursors_own_statement
 _EXT_SYNC	_THIN	6	{}	1709010101	tests/test_ltxid.py::OtherPiggybacksTest::test_ext_sync
 _FETCH	_OCI	2	{}	03050a0100000001000000	tests/test_mirror_oci81.py::test_its_startup_query_is_answered_as_11_2_answers_it
 _FETCH	_OCI	2	{}	0305160100000001000000	tests/test_mirror_oci92.py::test_its_startup_queries_are_answered_as_11_2_answers_them

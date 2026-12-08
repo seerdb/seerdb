@@ -1409,6 +1409,17 @@ ROWS = (
         expected=('PYO_OTHER_DIR', _LONG_FILENAME),
         field_versions=(FIELD_VERSION_23_4,),
     ),
+    # A cached cursor's re-execute (#2991), as the client sends it to a native
+    # 10g or 11g session, OCI 11.2's form with the second option word, and the
+    # Mirror reads it.
+    Row(
+        name="a cached cursor's re-execute",
+        schema='_EXEC_BY_CURSOR',
+        write=lambda: tns.encode_oci11_reexecute(7, 3, ['seven']),
+        read=lambda request: tns.parse_exec_by_cursor_oci(request, [TNS_TYPE_VARCHAR]),
+        expected=(3, ['seven']),
+        field_versions=(FIELD_VERSION_11_2,),
+    ),
 )
 
 # Schemas tns.py compiles both an encoder and a decoder for that only one side

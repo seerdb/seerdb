@@ -16,7 +16,6 @@ from seerdb.common.tns_consts import (
     TNS_FUNC_DIRECT_PATH_OP,
     TNS_FUNC_DIRECT_PATH_PREPARE,
     TNS_FUNC_NOTIFY,
-    TNS_FUNC_REEXECUTE,
     TNS_FUNC_SESSION_RELEASE,
     TNS_FUNC_SET_END_TO_END_ATTR,
     TNS_FUNC_TPC_TXN_CHANGE_STATE,
@@ -301,8 +300,11 @@ _FETCH: wire_schema.Schema = (
 
 
 # An execute by cursor id, TTI_EXEC (function 4), and the fetch-carrying form
-# (78): the cursor, the iterations, two option words, then -- with binds -- an
-# RXD row of values, which each dialect reads its own way.
+# (78): the cursor, the iterations, the options and a second option word, then
+# -- with binds -- an RXD row of values, which each dialect reads its own way.
+# The client re-executes a cached cursor on the native form with it (#2535),
+# and the Mirror reads it, thin and OCI (#2991). Thin and OCI 11.2 send the
+# second option word, to 10g as to 11g; OCI 9.2 sends none.
 _EXEC_BY_CURSOR: wire_schema.Schema = (
     ('const', bytes([TTI_FUN])),
     ('u8', 'function'),
@@ -311,7 +313,7 @@ _EXEC_BY_CURSOR: wire_schema.Schema = (
     ('n4', 'cursor'),
     ('n4', 'iterations'),
     ('n4', 'options'),
-    ('n4', 'options_2'),
+    ('when', 'has_options_2', (('n4', 'options_2'),)),
 )
 
 
@@ -2721,22 +2723,6 @@ _LOB_OUT_CELL: wire_schema.Schema = (
     ('n4', 'length'),
     ('when', 'length', (('value', 'locator'),)),
     ('n2', 'indicator'),
-)
-
-
-# A cached cursor's re-execute on the native form (#2535), as OCI 9.2 and 11.2
-# re-execute a statement handle: TTI function 4, the cursor, the iteration count
-# and the options, then the bind values behind TTI_RXD -- no SQL, no bind
-# descriptors, and nothing behind the head for a statement without binds. OCI
-# 11.2 adds a second option word, to 10g as to 11g; OCI 9.2 has none.
-_NATIVE_REEXECUTE: wire_schema.Schema = (
-    ('const', bytes([TTI_FUN, TNS_FUNC_REEXECUTE])),
-    ('u8', 'seq'),
-    ('token', 'token_number'),
-    ('n4', 'cursor'),
-    ('n4', 'iterations'),
-    ('n4', 'options'),
-    ('when', 'has_options_2', (('n4', 'options_2'),)),
 )
 
 
