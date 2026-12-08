@@ -462,6 +462,13 @@ _RECHUNKED_TEXT = {
     # in thin's chunks of 64, where the pair writes a value up to 252 bytes in
     # one piece, as python-oracledb writes its AUTH's (#2992).
     ('_KEY_VALUE_PAIR', '_THIN'): ('when', 'value_length'),
+    # A server sends LOB_DATA unchunked when it is short, and in its own chunk
+    # sizes when it isn't, where the codec writes any content in chunks: a
+    # plain `0e <len> <bytes>` is not a form 11g sends sqlplus (#1970). The
+    # readers take either (#2996).
+    ('_LOB_DATA', '_THIN'): ('lob', 'content'),
+    ('_LOB_DATA', '_OCI'): ('lob', 'content'),
+    ('_LOB_DATA', '_O8I'): ('lob', 'content'),
 }
 
 

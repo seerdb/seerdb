@@ -1502,6 +1502,49 @@ def _skip_bytes_with_length(Data: bytes) -> bytes:
     return Rest
 
 
+def _read_chunk(data: bytes, wide: bool) -> tuple[bytes | None, bytes]:
+    """One chunk of a chunked value (``0xFE``, then chunks to a zero-length
+    one): its bytes, or None for the zero-length chunk that ends the run, and
+    what follows. The length is a ub4 if ``wide`` (thin from 12.1), else a ub1.
+    A chunk the buffer doesn't hold whole raises, where a slice past the end
+    would return fewer bytes (#849). The codecs' values and LOB_DATA are read
+    with it, and so is a LOB read reply as it streams in (#2996)."""
+    if wide:
+        (length, data) = decode_ub4(data)
+    elif data:
+        (length, data) = (data[0], data[1:])
+    else:
+        raise IndexError('a chunk length past the end of the message')
+    if not length:
+        return (None, data)
+    if len(data) < length:
+        raise IndexError('a chunk past the end of the message')
+    return (data[:length], data[length:])
+
+
+def _read_chunked_value(data: bytes, wide: bool | None) -> tuple[bytes, bytes]:
+    """A value: a ub1 length and the bytes, or ``0xFE`` and chunks
+    (_read_chunk) to a zero-length one. Cut short, it raises (#2996).
+    ``wide`` None takes the chunk width from the decode field version (ub4
+    lengths from 12.1), looked up only for a chunked value: most values are
+    short, and this is on every column's path."""
+    if not data:
+        raise IndexError('a value past the end of the message')
+    if data[0] != TNS_LONG_LENGTH_INDICATOR:
+        if len(data) < 1 + data[0]:
+            raise IndexError('a value past the end of the message')
+        return bytes(data[1 : 1 + data[0]]), data[1 + data[0] :]
+    if wide is None:
+        wide = _DECODE_FIELD_VERSION.get() >= FIELD_VERSION_12_1
+    data = data[1:]
+    out = bytearray()
+    while True:
+        (chunk, data) = _read_chunk(data, wide)
+        if chunk is None:
+            return bytes(out), data
+        out += chunk
+
+
 class _ThinCodec:
     """The thin dialect's primitives (#2064): TTC's variable-width integers,
     and long values chunked as python-oracledb writes them."""
@@ -1558,17 +1601,8 @@ class _ThinCodec:
 
     @staticmethod
     def read_value(data: bytes) -> tuple[bytes, bytes]:
-        if data[0] != TNS_LONG_LENGTH_INDICATOR:
-            return bytes(data[1 : 1 + data[0]]), data[1 + data[0] :]
-        wide = _DECODE_FIELD_VERSION.get() >= FIELD_VERSION_12_1
-        data = data[1:]
-        out = bytearray()
-        while True:
-            (length, data) = decode_ub4(data) if wide else (data[0], data[1:])
-            if not length:
-                return bytes(out), data
-            out += data[:length]
-            data = data[length:]
+        # Chunk lengths are ub4s from 12.1 (_read_chunked_value).
+        return _read_chunked_value(data, None)
 
     read_lob = read_value
 
@@ -1774,14 +1808,8 @@ class _OciCodec:
 
     @staticmethod
     def read_value(data: bytes) -> tuple[bytes, bytes]:
-        if data[0] != TNS_LONG_LENGTH_INDICATOR:
-            return bytes(data[1 : 1 + data[0]]), data[1 + data[0] :]
-        data = data[1:]
-        out = bytearray()
-        while data[0]:
-            out += data[1 : 1 + data[0]]
-            data = data[1 + data[0] :]
-        return bytes(out), data[1:]
+        # ub1 chunk lengths whatever the field version (_read_chunked_value).
+        return _read_chunked_value(data, False)
 
     read_lob = read_value
 
@@ -1883,46 +1911,18 @@ class _O8iCodec(_OciCodec):
         # length, or 0xFE and chunks with ub1 lengths, to a zero one; a
         # 433-byte message comes as `fe ff`, 255 bytes, `b2`, 178 bytes, `00`
         # (#2284).
-        wide = _DECODE_FIELD_VERSION.get() >= FIELD_VERSION_12_1
-        return _O8iCodec._read_whole(data, wide)
-
-    @staticmethod
-    def read_value(data: bytes) -> tuple[bytes, bytes]:
-        # A value as OCI frames it, ub1 chunk lengths whatever the field version.
-        return _O8iCodec._read_whole(data, False)
+        return _read_chunked_value(data, None)
 
     @staticmethod
     def read_long(data: bytes) -> tuple[bytes | None, bytes]:
         # A LONG / LONG RAW cell's value: chunked however short, `fe 0a`, the
         # ten bytes, `00`, and a bare zero for NULL (#2284).
+        # A reply ends in a field read so -- a status in its message, a
+        # describe in its date -- and 8i marks no packet as a reply's last
+        # (#2280), so a field cut short raises (_read_chunked_value).
         if _oci_fixed(data, 1, 'long')[0] == 0:
             return None, data[1:]
-        return _O8iCodec._read_whole(data, False)
-
-    @staticmethod
-    def _read_whole(data: bytes, wide: bool) -> tuple[bytes, bytes]:
-        # A ub1 length and the bytes, or 0xFE and chunks to a zero length, ub4
-        # lengths if `wide` else ub1. A reply ends in a field read so -- a
-        # status in its message, a describe in its date -- and 8i marks no
-        # packet as a reply's last (#2280), so a field cut short raises.
-        def take(data: bytes, length: int) -> bytes:
-            if len(data) < length:
-                raise IndexError('value past the end of the message')
-            return data[:length]
-
-        if take(data, 1)[0] != TNS_LONG_LENGTH_INDICATOR:
-            return take(data[1:], data[0]), data[1 + data[0] :]
-        data = data[1:]
-        out = bytearray()
-        while True:
-            if wide:
-                (length, data) = decode_ub4(data)
-            else:
-                (length, data) = (take(data, 1)[0], data[1:])
-            if not length:
-                return bytes(out), data
-            out += take(data, length)
-            data = data[length:]
+        return _read_chunked_value(data, False)
 
 
 class _O9iCodec(_OciWideCodec):
@@ -2333,6 +2333,9 @@ def decode_fv2_cursor_id(Value: bytes) -> int:
 
 _LOB_DATA_THIN = wire_schema.compile_encoder(_LOB_DATA, _THIN)
 _LOB_DATA_OCI = wire_schema.compile_encoder(_LOB_DATA, _OCI)
+_LOB_DATA_FROM_THIN = wire_schema.compile_decoder(_LOB_DATA, _THIN)
+_LOB_DATA_FROM_OCI = wire_schema.compile_decoder(_LOB_DATA, _OCI)
+_LOB_DATA_FROM_O8I = wire_schema.compile_decoder(_LOB_DATA, _O8I)
 _SYNC_THIN = wire_schema.compile_encoder(_SYNC, _THIN)
 _SYNC_FROM_THIN = wire_schema.compile_decoder(_SYNC, _THIN)
 _LTXID_THIN = wire_schema.compile_encoder(_LTXID, _THIN)
@@ -4424,43 +4427,38 @@ def lob_read_reply_step(
     chunk run, and whether the OER was reached.
     """
     End = len(Data)
+    # A view, so that reading a chunk copies only the chunk (_read_chunk); it
+    # indexes, slices and measures as the bytes it views do.
+    View = cast('bytes', memoryview(Data))
     while Pos < End:
         if Chunked:
-            if Ub4Chunks:
-                Width = Data[Pos]
-                if Width == 0:
-                    Pos += 1
-                    Chunked = False
-                    continue
-                if Pos + 1 + Width > End:
-                    break
-                ChunkLen = int.from_bytes(Data[Pos + 1 : Pos + 1 + Width], 'big')
-                Head = 1 + Width
-            else:
-                ChunkLen = Data[Pos]
-                if ChunkLen == 0:
-                    Pos += 1
-                    Chunked = False
-                    continue
-                Head = 1
-            if Pos + Head + ChunkLen > End:
+            try:
+                (Chunk, Rest) = _read_chunk(View[Pos:], Ub4Chunks)
+            except (IndexError, Truncated):
                 break
-            Out += Data[Pos + Head : Pos + Head + ChunkLen]
-            Pos += Head + ChunkLen
+            if Chunk is None:
+                Chunked = False
+            else:
+                Out += Chunk
+            Pos = End - len(Rest)
             continue
         Token = Data[Pos]
         if Token == TTI_LOB:
             if Pos + 2 > End:
                 break
-            Length = Data[Pos + 1]
-            if Length == TNS_LONG_LENGTH_INDICATOR:
+            if Data[Pos + 1] == TNS_LONG_LENGTH_INDICATOR:
+                # A run of chunks, read one at a time as they arrive: the
+                # reply spans packets, and reading the whole LOB_DATA again
+                # on each would make a long read quadratic.
                 Pos += 2
                 Chunked = True
                 continue
-            if Pos + 2 + Length > End:
+            try:
+                (Lob, Rest) = _LOB_DATA_FROM_THIN(bytes(View[Pos:]))
+            except (IndexError, Truncated):
                 break
-            Out += Data[Pos + 2 : Pos + 2 + Length]
-            Pos += 2 + Length
+            Out += Lob['content']
+            Pos = End - len(Rest)
             continue
         if Token == TTI_OER:
             return (Pos, Chunked, True)
@@ -15895,30 +15893,23 @@ def decode_fv2_opened_locator(Packet: bytes) -> bytes | None:
 
 
 def decode_fv2_lob_chunks(Data: bytes) -> tuple[bytes, bool]:
-    # Parse the content of a 9i (fv2) TTI_LOBOPS READ reply: TTI_LOB (0e) then
-    # 0xfe, then `<ub1 len><bytes>` chunks ending at a zero-length chunk; the
-    # trailing RPA is ignored. Returns (content, complete). `complete` is False
-    # when the zero-length terminator hasn't been reached yet (the content
-    # spans more packets) — the caller appends the next packet and re-parses the
-    # full accumulated buffer. Unlike modern (10g+) replies the fv2 READ reply
-    # carries no `04 01 01` OER call-status (a single-row fetch happened to
-    # include one; a multi-row fetch does not), so the zero-length chunk is the
-    # only reliable terminator. (#102, PROTOCOL.md §19.5)
+    # Parse the content of a 9i (fv2) TTI_LOBOPS READ reply: LOB_DATA
+    # (_LOB_DATA at OCI's widths: 0e, then 0xfe and `<ub1 len><bytes>` chunks
+    # ending at a zero-length chunk); the trailing RPA is ignored. Returns
+    # (content, complete). `complete` is False until the whole LOB_DATA has
+    # arrived (the content spans more packets) -- the caller appends the next
+    # packet and re-parses the full accumulated buffer. Unlike modern (10g+)
+    # replies the fv2 READ reply carries no `04 01 01` OER call-status (a
+    # single-row fetch happened to include one; a multi-row fetch does not), so
+    # the end of the LOB_DATA is the only reliable terminator. (#102,
+    # PROTOCOL.md §19.5)
     if len(Data) < 2 or Data[0] != TTI_LOB:
         return (b'', False)
-    # Data[1] is the 0xfe chunked marker; a non-chunked single value would be
-    # `0e <len> <bytes>`, handled by treating Data[1] as the first chunk length.
-    Pos = 2 if Data[1] == TNS_LONG_LENGTH_INDICATOR else 1
-    Content = b''
-    while Pos < len(Data):
-        ChunkLen = Data[Pos]
-        if ChunkLen == 0:
-            return (Content, True)  # zero-length chunk = end
-        if Pos + 1 + ChunkLen > len(Data):
-            break  # chunk split across packets
-        Content += Data[Pos + 1 : Pos + 1 + ChunkLen]
-        Pos += 1 + ChunkLen
-    return (Content, False)
+    try:
+        (Lob, _) = _LOB_DATA_FROM_OCI(Data)
+    except (IndexError, Truncated):
+        return (b'', False)  # a chunk split across packets
+    return (bytes(Lob['content']), True)
 
 
 def decode_8i_lob_read(Data: bytes) -> tuple[bytes, bytes | None]:
@@ -15933,20 +15924,12 @@ def decode_8i_lob_read(Data: bytes) -> tuple[bytes, bytes | None]:
     Content = b''
     Status = Data
     if Data[:1] == bytes([TTI_LOB]):
-        if len(Data) < 2:
+        # LOB_DATA at 8i's widths (_LOB_DATA), whole or not yet.
+        try:
+            (Lob, Status) = _LOB_DATA_FROM_O8I(Data)
+        except (IndexError, Truncated):
             return (b'', None)
-        Pos = 2 if Data[1] == TNS_LONG_LENGTH_INDICATOR else 1
-        while True:
-            if Pos >= len(Data):
-                return (Content, None)
-            ChunkLen = Data[Pos]
-            if ChunkLen == 0:
-                break
-            if Pos + 1 + ChunkLen > len(Data):
-                return (Content, None)
-            Content += Data[Pos + 1 : Pos + 1 + ChunkLen]
-            Pos += 1 + ChunkLen
-        Status = Data[Pos + 1 :]
+        Content = bytes(Lob['content'])
     if Status[:1] == bytes([TTI_RPA]):
         try:
             (_, Status) = _O7_LOBOPS_REPLY_FROM_O8I(
