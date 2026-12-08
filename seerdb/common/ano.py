@@ -37,6 +37,7 @@ from secrets import token_bytes
 from seerdb.common.exceptions import Truncated
 from seerdb.common.tns import (
     ANO_HEADER_LEN,
+    ANO_INT_SIZES,
     decode_ano_header,
     decode_ano_int,
     decode_ano_service_header,
@@ -48,7 +49,17 @@ from seerdb.common.tns import (
     encode_ano_subpacket,
     encode_ano_ub2_array,
 )
-from seerdb.common.tns_consts import VERSION_11_2_0_2, VERSION_23_26_2_0
+from seerdb.common.tns_consts import (
+    ANO_SP_BYTES,
+    ANO_SP_STATUS,
+    ANO_SP_STRING,
+    ANO_SP_UB1,
+    ANO_SP_UB2,
+    ANO_SP_UB4,
+    ANO_SP_VERSION,
+    VERSION_11_2_0_2,
+    VERSION_23_26_2_0,
+)
 
 ANO_MAGIC = 0xDEADBEEF
 # The ANO protocol version advertised in the container header and echoed per
@@ -72,14 +83,15 @@ SERVICE_ENCRYPTION = 2
 SERVICE_DATA_INTEGRITY = 3
 SERVICE_SUPERVISOR = 4
 
-# Sub-packet type tags.
-SP_STRING = 0
-SP_BYTES = 1
-SP_UB1 = 2
-SP_UB2 = 3
-SP_UB4 = 4
-SP_VERSION = 5
-SP_STATUS = 6
+# Sub-packet type tags, declared in tns_consts so the codec can key the integer
+# payloads' schemas by them (#3015).
+SP_STRING = ANO_SP_STRING
+SP_BYTES = ANO_SP_BYTES
+SP_UB1 = ANO_SP_UB1
+SP_UB2 = ANO_SP_UB2
+SP_UB4 = ANO_SP_UB4
+SP_VERSION = ANO_SP_VERSION
+SP_STATUS = ANO_SP_STATUS
 
 # Supervisor service payload.
 SUPERVISOR_CID = bytes([0, 0, 16, 28, 102, 236, 40, 234])
@@ -116,9 +128,8 @@ INTEGRITY_ALGO_IDS = {
 }
 
 # The container, its services and their subpackets are read and written with
-# the _ANO_* schemas in seerdb.common.schemas (#2998).
-# A sub-packet type's integer payload width; the other types carry bytes.
-_INT_WIDTHS = {SP_UB1: 1, SP_UB2: 2, SP_STATUS: 2, SP_UB4: 4, SP_VERSION: 4}
+# the _ANO_* schemas in seerdb.common.schemas (#2998), an integer payload by
+# its subpacket's type (#3015).
 
 
 class AnoError(Exception):
@@ -143,23 +154,23 @@ def sp_bytes(Value: bytes) -> bytes:
 
 
 def sp_ub1(Value: int) -> bytes:
-    return _subpacket(SP_UB1, encode_ano_int(Value & 0xFF, 1))
+    return _subpacket(SP_UB1, encode_ano_int(SP_UB1, Value & 0xFF))
 
 
 def sp_ub2(Value: int) -> bytes:
-    return _subpacket(SP_UB2, encode_ano_int(Value, 2))
+    return _subpacket(SP_UB2, encode_ano_int(SP_UB2, Value))
 
 
 def sp_ub4(Value: int) -> bytes:
-    return _subpacket(SP_UB4, encode_ano_int(Value, 4))
+    return _subpacket(SP_UB4, encode_ano_int(SP_UB4, Value))
 
 
 def sp_version(Value: int = VERSION_11_2_0_2) -> bytes:
-    return _subpacket(SP_VERSION, encode_ano_int(Value, 4))
+    return _subpacket(SP_VERSION, encode_ano_int(SP_VERSION, Value))
 
 
 def sp_status(Value: int) -> bytes:
-    return _subpacket(SP_STATUS, encode_ano_int(Value, 2))
+    return _subpacket(SP_STATUS, encode_ano_int(SP_STATUS, Value))
 
 
 def sp_ub2_array(Values: list[int]) -> bytes:
@@ -305,12 +316,12 @@ def read_subpacket(Data: bytes, Offset: int) -> tuple[int, object, int]:
     except Truncated as Exc:
         raise AnoError('truncated ANO sub-packet') from Exc
     Offset = len(Data) - len(Rest)
-    Width = _INT_WIDTHS.get(Type)
-    if Width is None:
+    Size = ANO_INT_SIZES.get(Type)
+    if Size is None:
         return (Type, Payload, Offset)
-    if len(Payload) != Width:
+    if len(Payload) != Size:
         raise AnoError(f'an ANO type-{Type} sub-packet of {len(Payload)} bytes')
-    return (Type, decode_ano_int(Payload, Width), Offset)
+    return (Type, decode_ano_int(Type, Payload), Offset)
 
 
 def decode_ano(Data: bytes) -> dict:

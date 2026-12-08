@@ -61,6 +61,16 @@ TNS_ACCEPT_FLAG_HAS_END_OF_RESPONSE = 0x02000000
 TNS_ACCEPT_FLAG0_ANO = 0x01
 TNS_ACCEPT_FLAG0_NO_ANO = 0x04
 TNS_ACCEPT_FLAG1_NO_ANO = 0x08
+# A native-encryption (ANO) subpacket's type tag: what its payload is. The
+# integer ones are read and written by their schemas (seerdb.common.tns), the
+# others carry bytes.
+ANO_SP_STRING = 0
+ANO_SP_BYTES = 1
+ANO_SP_UB1 = 2
+ANO_SP_UB2 = 3
+ANO_SP_UB4 = 4
+ANO_SP_VERSION = 5
+ANO_SP_STATUS = 6
 TNS_CCAP_END_OF_RESPONSE = 0x20  # CCAP_TTC4 opt-in bit (#155/#132)
 TTI_END_OF_RESPONSE = 29  # per-response terminator marker
 # Request pipelining (#132). Several calls are sent back-to-back, each numbered
