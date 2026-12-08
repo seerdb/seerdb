@@ -1383,7 +1383,7 @@ class OracleConnect(_ConnectionLogic):
         with recording_session_keywords(self._session_keywords, self._call_status):
             if self._native11:
                 # The native login's replies, the same pairs at OCI's widths.
-                Result = decode_token_rpa_oci(bytes([TTI_RPA]) + Data)
+                Result = decode_token_rpa_oci(Data)
             else:
                 Result = decode_token_rpa(Data, ())
         self._absorb_session_keywords()

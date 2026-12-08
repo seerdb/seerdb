@@ -40,6 +40,7 @@ from seerdb.common.tns import (
     encode_ano_fragment,
     encode_data_flags,
     encode_data_packet,
+    encode_end_of_response,
     encode_packet,
     encode_response_token,
 )
@@ -49,7 +50,6 @@ from seerdb.common.tns_consts import (
     TNS_DATA_FLAGS_END_OF_RESPONSE,
     TNS_DATA_FLAGS_MORE,
     TNS_MARKER,
-    TTI_END_OF_RESPONSE,
 )
 
 if TYPE_CHECKING:
@@ -302,7 +302,7 @@ class PacketStream:
                 # response to end with this marker, not only a pipelined one --
                 # it reads until the token and would otherwise wait for a
                 # response that has already arrived (#1059).
-                body = body + bytes([TTI_END_OF_RESPONSE])
+                body = body + encode_end_of_response()
             if self._ano is not None and self._ano.active:
                 self._write_data_ano(body)
             else:
@@ -453,7 +453,7 @@ class PacketStream:
             if self.end_of_response:
                 # The pre-framed handshake replies need the marker too: a live
                 # server puts it on the PRO answer, the first DATA reply (#1059).
-                body = body + bytes([TTI_END_OF_RESPONSE])
+                body = body + encode_end_of_response()
             if self._ano is not None and self._ano.active:
                 self._write_data_ano(body)
             else:

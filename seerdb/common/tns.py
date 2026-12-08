@@ -63,6 +63,7 @@ from seerdb.common.schemas import (
     _AQ_ENQ_REPLY,
     _AQ_MSG_PROPS,
     _AUTH_HEAD,
+    _AUTH_REPLY_PAIRS,
     _BFILE_BIND,
     _BFILE_NAMES,
     _CALL_HEAD,
@@ -90,6 +91,7 @@ from seerdb.common.schemas import (
     _EXEC_BY_CURSOR,
     _EXT_SYNC,
     _FETCH,
+    _FV2_CURSOR_ID,
     _FV2_VERSION_REPLY,
     _IMPLICIT_RESULTS,
     _IOV,
@@ -2310,6 +2312,23 @@ _FETCH_FROM_OCI = wire_schema.compile_decoder(_FETCH, _OCI)
 _EXEC_BY_CURSOR_FROM_THIN = wire_schema.compile_decoder(_EXEC_BY_CURSOR, _THIN)
 _EXEC_BY_CURSOR_FROM_OCI = wire_schema.compile_decoder(_EXEC_BY_CURSOR, _OCI)
 _END_OF_RESPONSE_THIN = wire_schema.compile_encoder(_END_OF_RESPONSE, _THIN)
+
+
+def encode_end_of_response() -> bytes:
+    """The marker that ends a response once the client negotiated it (#1059),
+    as _END_OF_RESPONSE writes it (#2994)."""
+    return _END_OF_RESPONSE_THIN({})
+
+
+_FV2_CURSOR_ID_FROM_THIN = wire_schema.compile_decoder(_FV2_CURSOR_ID, _THIN)
+
+
+def decode_fv2_cursor_id(Value: bytes) -> int:
+    """The server cursor id a 9i REF CURSOR value carries -- a fetched row's
+    CURSOR(...) cell or a block's OUT bind -- read with _FV2_CURSOR_ID (#2994)."""
+    return _FV2_CURSOR_ID_FROM_THIN(Value)[0]['cursor']
+
+
 _LOB_DATA_THIN = wire_schema.compile_encoder(_LOB_DATA, _THIN)
 _LOB_DATA_OCI = wire_schema.compile_encoder(_LOB_DATA, _OCI)
 _SYNC_THIN = wire_schema.compile_encoder(_SYNC, _THIN)
@@ -20733,6 +20752,7 @@ def encode_auth_oci11(
 
 
 _AUTH_REPLY_FROM_OCI = wire_schema.compile_decoder(_PRE10_AUTH_REPLY, _OCI)
+_AUTH_REPLY_PAIRS_FROM_OCI = wire_schema.compile_decoder(_AUTH_REPLY_PAIRS, _OCI)
 _AUTH_REPLY_OCI = wire_schema.compile_encoder(_PRE10_AUTH_REPLY, _OCI)
 
 
@@ -21219,11 +21239,14 @@ def decode_chgpwd_reply_oci11(Data: bytes) -> bytes:
     return Rest
 
 
-def decode_token_rpa_oci(Payload: bytes) -> tuple:
-    """A native login reply (#2466), the RPA and its pairs at OCI's widths, read
-    as ``decode_token_rpa`` reads the thin one: the challenge as (TTI_SESS, ...)
-    and the result as (TTI_AUTH, ...). ``Payload`` starts at the RPA token."""
-    (Reply, Rest) = _AUTH_REPLY_FROM_OCI(Payload)
+def decode_token_rpa_oci(Data: bytes) -> tuple:
+    """A native login reply (#2466), its pairs at OCI's widths, read as
+    ``decode_token_rpa`` reads the thin one: the challenge as (TTI_SESS, ...)
+    and the result as (TTI_AUTH, ...). ``Data`` starts after the RPA token, as
+    the thin one's does: _AUTH_REPLY_PAIRS, the part of the reply the Mirror
+    writes (_PRE10_AUTH_REPLY) after the token. Its callers put the token back
+    to read it (#2994)."""
+    (Reply, Rest) = _AUTH_REPLY_PAIRS_FROM_OCI(Data)
     KVs = [
         (bytes(P.get('key', b'')), bytes(P.get('value', b''))) for P in Reply['pairs']
     ]
