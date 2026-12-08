@@ -36,6 +36,7 @@ from secrets import token_bytes
 
 from seerdb.common.exceptions import Truncated
 from seerdb.common.tns import (
+    ANO_HEADER_LEN,
     decode_ano_header,
     decode_ano_int,
     decode_ano_service_header,
@@ -114,11 +115,8 @@ INTEGRITY_ALGO_IDS = {
     'SHA384': 6,
 }
 
-# The container header is a fixed 13 bytes: magic|length|version|count|err
-# (_ANO_HEADER); a service's header 8: type|subpacket_count|err
-# (_ANO_SERVICE_HEADER). The subpackets are read and written with
-# _ANO_SUBPACKET, their integers with _ANO_UB1 / _UB2 / _UB4 (#2998).
-_HEADER_LEN = 13
+# The container, its services and their subpackets are read and written with
+# the _ANO_* schemas in seerdb.common.schemas (#2998).
 # A sub-packet type's integer payload width; the other types carry bytes.
 _INT_WIDTHS = {SP_UB1: 1, SP_UB2: 2, SP_STATUS: 2, SP_UB4: 4, SP_VERSION: 4}
 
@@ -203,7 +201,7 @@ def encode_ano(
     ``build_ano_null_reply``.
     """
     Body = b''.join(Services)
-    Total = _HEADER_LEN + len(Body)
+    Total = ANO_HEADER_LEN + len(Body)
     Head = encode_ano_header(Total, ContainerVersion, len(Services), ANO_MAGIC)
     return Head + Body
 
@@ -323,7 +321,7 @@ def decode_ano(Data: bytes) -> dict:
     :class:`AnoError` on a bad magic or a non-zero error flag.
     """
     try:
-        (Header, _) = decode_ano_header(Data)
+        (Header, Rest) = decode_ano_header(Data)
     except IndexError as Exc:
         raise AnoError('ANO packet shorter than its header') from Exc
     if Header['magic'] != ANO_MAGIC:
@@ -331,7 +329,7 @@ def decode_ano(Data: bytes) -> dict:
     if Header['error'] != 0:
         raise AnoError(f'ANO negotiation error flag {Header["error"]}')
     (Version, Count) = (Header['version'], Header['service_count'])
-    Offset = _HEADER_LEN
+    Offset = len(Data) - len(Rest)
     Services = []
     for _ in range(Count):
         try:
