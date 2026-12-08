@@ -1,6 +1,101 @@
 Entries are sorted chronologically from oldest to youngest within each release,
 releases are sorted from youngest to oldest.
 
+version 3.6.0:
+- **Kerberos login**: `connect(externalauth=True)` with no user or password logs in as the principal of the ticket in the Kerberos credential cache, through the KERBEROS5 native-authentication exchange. Sync and async; needs the `kerberos` extra (#2450).
+- **More of python-oracledb's connection surface**: `is_healthy()`, `transaction_in_progress` and `max_identifier_length` (#2469); the `instance_name` and `expire_time` connect parameters (#2472); `tpc_recover()`, with `tpc_forget()` refused as python-oracledb's thin mode refuses it (#2473); and `pool_boundary`, DRCP implicit connection pooling on 23ai (#2543).
+- **Type handlers**: output type handlers, `cursor.var()`'s `inconverter` / `outconverter` / `convert_nulls`, and `seerdb.defaults` (#2476); input type handlers (#2481).
+- **A pooled (DRCP) 11g session**, which 11g's pool serves only in OCI 11.2's native form, now runs the whole surface: queries, DML, transactions, binds and PL/SQL, array DML, CLOB / BLOB / BFILE / LONG columns, LOB calls, temporary LOBs and LOB binds, REF CURSORs and `CURSOR()` columns, `ping()` and `parse()`, objects and collections, scrollable cursors, DML RETURNING, application contexts and proxy authentication; a killed session turns unhealthy (#2482, #2483, #2484, #2485, #2486, #2487, #2488, #2490, #2491, #2492, #2493, #2494, #2495, #2496, #2497, #2499, #2501, #2502, #2503, #2506, #2508, #2509).
+- **Experimental: OCI 11.2's native form on a dedicated 10g or 11g session**, an opt-in with `oall8=True`, as on 9i:
+  - on 11g (#2512), with `changepassword` (#2513) and objects and collections bound IN, OUT and IN OUT (#2515, #2516); on 10g at 10.2's widths (#2519);
+  - end-to-end tracing, associative arrays, two-phase commit and REF binds (#2526, #2527, #2528, #2529);
+  - a cursor cache on every native form, 9i's included, re-executing a reusable DML by its cursor as OCI does (#2536).
+- **Connection pools as python-oracledb's**: `getmode`, `wait_timeout`, `ping_interval`, `max_lifetime_session` and `max_idle_session` (#2520); `pool.reconfigure()` while the pool is in use (#2522); `session_callback` (#2532); named pools, `pool_alias` with `seerdb.get_pool()` (#2534).
+- **The 9i native form** (`oall8=True`): temporary LOBs and LOB binds, object and collection binds, and NCLOB and temporary LOBs in their own charset (#2531, #2533, #2538, #2539).
+- **`executemany` from a DataFrame**, from any object with the Arrow PyCapsule interface (#2565).
+- **TCPS**: TLS is renegotiated when the listener's RESEND asks for it (#2646), and `use_sni` sends the service as the TLS server name (#2647).
+- **Direct path load**: `Connection.direct_path_load()`, sync and async, as in python-oracledb's thin mode, 12c and later (#2644).
+- **Continuous Query Notification and AQ notifications**, client-initiated, on a sync connection, 12c and later, as in python-oracledb's thin mode (#2648).
+- **Transaction Guard**: `Connection.ltxid`, the logical transaction id (#2655).
+- **Behaviour change:** `cursor.var(bool)` / `setinputsizes(bool)` is a BOOLEAN and `var(datetime)` a TIMESTAMP, as in python-oracledb; a `var(datetime)` compared with a DATE column now compares as a TIMESTAMP (#2676).
+- **Oracle 8i to 11g: much of what 12c has**:
+  - two-phase commit on thin 9i, 10g and 11g sessions (#2696), on 8i and on 9i over OALL8 (#2824);
+  - Advanced Queuing: RAW queues on 11g, a dequeue's consumer, correlation and condition, 10g, the PL/SQL route on 9i and 8i, object payloads, and the native forms (#2699, #2701, #2703, #2709, #2833, #2834, #2835); a JSON payload past the compact OSON form is enqueued (#2781);
+  - object, collection, associative-array and REF binds on thin 10g and 11g (#2705, #2707, #2830);
+  - on 9i: temporary LOBs, object and collection binds and REF binds (#2718, #2720, #2723); on 8i: REF CURSOR OUT binds and `CURSOR()` columns, object and collection columns and binds, and REF columns (#2713, #2721, #2722, #2724); associative-array and REF binds on both natively (#2724, #2726); CLOB / BLOB OUT binds and LOBs returned by RETURNING on both (#2714);
+  - a plain value bound into a PL/SQL block up to 32512 bytes on 8i and 9i (#2638);
+  - `transaction_in_progress` on 8i and on 9i's native form (#2750);
+  - proxy logins on 9i and 8i (#2817, #2819); server-side scrolling on 9i (#2821, #2822); `changepassword` on 8i and 9i (#2823);
+  - end-to-end tracing on thin 10g and 11g (#2825), and `client_identifier` on 9i (#2826);
+  - on 8i, LOB object calls, the cursor cache, `cursor.warning`, `cursor.bind_directions` and `DatabaseError.offset`, as OCI 9.2 does them on 8.1.7 (#2836, #2837, #2838, #2841, #2842);
+  - writes to a persistent LOB on thin 10g (#2843); temporary LOBs, LOB binds and NULL LOB Vars on thin 10g and 11g (#2846, #2848), on 9.2 over thin OALL8 (#2849) and on 8i (#2852); a fetched LOB or BFILE bound back IN below 10g (#2853).
+- **PL/SQL BOOLEAN binds from 12.1** (#2815).
+- **9i over thin OALL8**, as JDBC thin 11.2 talks to 9.2 (#2769). **Behaviour change:** it is 9i's default form; `thin_oall8=False` keeps the compact `TTI_ALL7` form, the default before (#2862).
+- **The session time zone, as OCI sets it**:
+  - the login follows `ORA_SDTZ` as OCI does, where it pinned the OS's UTC offset (#2764);
+  - **Behaviour change:** on 9i, 10g and 11g the login sets the session's zone too, so `SESSIONTIMEZONE`, `CURRENT_TIMESTAMP` and LTZ values follow the client, not the server's default (#2765);
+  - **Behaviour change:** a `TIMESTAMP WITH LOCAL TIME ZONE` value is read in the session's zone, as OCI reads it, where python-oracledb's thin mode returns the database's wall clock (#2766).
+- **Native data integrity: the legacy MD5 and SHA1 checksums**, which the client offered but couldn't run (#2866).
+- **Fixes**:
+  - **Logging in as SYSTEM to Oracle 23ai 23.26.4 crashed** with an `IndexError` in `_decode_sync_pairs`, released 3.5.0 included: the decoder now reads each reply at its own session's field versions. A failed TPC, sessionless-transaction or AQ call also reports its whole message, with its `ORA-NNNNN:` prefix (#2475).
+  - **The describe at field versions 18 to 23** was misread, by the client and the Mirror alike (#2424).
+  - **A `Var` holding a value its type can't bind** was sent anyway and came back garbled; it is refused, as python-oracledb refuses it (#2478).
+  - **`executemany()` of a PL/SQL block** with two rows or more lost the session; it runs a row at a time (#2480).
+  - **A CLOB or BLOB declared by `setinputsizes()`** failed in every row of an `executemany` (#2504).
+  - **A fetched CLOB, BLOB or BFILE bound back IN** raised before anything was sent; it binds by its locator (#2507).
+  - **A `DB_TYPE_BINARY_INTEGER` Var before 12.1** binds as OCI binds it, as a NUMBER (#2517).
+  - **`LOB.fileexists()` lost a 9i connection** (#2524).
+  - **A LOB read under DRCP implicit pooling** waited forever (#2541).
+  - **`pool.acquire()`** worked only in a `with` block; it returns the connection, as python-oracledb's does (#2556).
+  - **A pool kept a DRCP server busy** for as long as a released connection sat idle; it hands the server back at release (#2557).
+  - **The EOF packet at close** is sent in the session's framing (#2560).
+  - **Below 12.1, a batch error closed the cached cursor** under the next execute (ORA-01001) (#2566).
+  - **A declared bind grows** to fit a longer value, where it failed with ORA-01461 (#2567).
+  - **A NUMBER bind** keeps a float's 16th and 17th digits, and one out of range is refused (#2577).
+  - **On 9i, a NULL NUMBER expression** ended the fetch with ORA-01002 (#2582).
+  - **On 8i, a column no client can fetch** (such as `BITAND`'s) ended in ORA-00600; it is refused before the fetch (#2586).
+  - **A Julian leap day** from Oracle (1500-02-29) raises `DateOutOfRangeError`, not a malformed-value error (#2602).
+  - **On 8i and 9i, `osuser`, `program` and `machine`** reach `v$session`, through the CID and 8i's first login call (#2643).
+  - **`is_healthy()`** turns False on every session-ended code python-oracledb knows, ORA-00603 among them (#2670).
+  - **A connection closed mid-call** raises `OperationalError`, and an unexpected reply `InternalError`, not a bare `Exception` (#2671).
+  - **On 8i and 9i, an `ALTER SESSION`'s status** was left unread behind its session-state pairs (#2689).
+  - **On 9i, a `CURSOR()` column past the first fetch batch** failed with ORA-01001 (#2712).
+  - **`call_timeout`** was ignored on 8i, 9i, the native forms and a pooled 11g session (#2716).
+  - **On 8i, an OUT bind's non-ASCII text** came back garbled (#2727), and on 8i and 9i so did an object's or collection's text, which is in the database's charset (#2728).
+  - **A query starting with `WITH` or a parenthesis** was sent as DML (#2732).
+  - **An empty tracing attribute** (`module = ''`) closed the connection on the next call (#2785).
+  - **On 8i, a one-row batch with `batcherrors`** reports its error (#2800).
+  - **On 9i's `TTI_ALL7` path, two temporal binds** (#2820); **a quoted bind in a RETURNING below 10g** (#2828).
+  - **An open cursor bound IN below 10.2** is refused up front with `NotSupportedError` (#2832).
+  - **LOBs before 12.1**: the 9i native form's LOB OUT cell without a return code (#2840); a LOB write past 252 bytes, in 252-byte chunks (#2845); an 8i LOB read reads on to its status (#2851); 9.2's empty locator alone reads as a NULL LOB (#2856).
+  - **A legacy-verifier account on a 12.1+ server** that allows legacy logons failed for every password (#2920).
+  - **An async RETURNING bind** read a BFILE with `fetch_lobs=False`; it stays a LOB object, as in the sync cursor (#2954).
+- **One description per wire form, shared by the client and the Mirror** (#2064): the remaining messages the two sides read and wrote by hand, with offsets, scans or regexes, now read and write through one schema each, defined once in a module of their own: TPC, AQ, ACCEPT, LOB, piggyback, status, bind, OALL8, subscription, login, BFILE locator, direct path and LOB_DATA messages, native encryption's negotiation, the Mirror's handshake, session and packet layer, and the client's 9i and native rows. Tests hold both sides to one schema per message and account for every two-way schema (#2961, #2971, #2972). No behaviour change, beyond the bugs above that it surfaced (#2500, #2772, #2774, #2775, #2776, #2777, #2778, #2779, #2783, #2786, #2787, #2789, #2795, #2797, #2798, #2801, #2802, #2813, #2923, #2924, #2925, #2926, #2927, #2928, #2929, #2930, #2931, #2932, #2933, #2934, #2935, #2938, #2939, #2941, #2943, #2944, #2945, #2962, #2963, #2964, #2965, #2966, #2967, #2968, #2969, #2974, #2976, #2979, #2980, #2981, #2982, #2999, #3000, #3001, #3002, #3005, #3006, #3007, #3008).
+- **The sync and async clients share their logic**: the login, the execute, a call's reply, fetching, pipelines, LOB calls and type describes are decided once for both connections, and a test keeps their remaining twin methods from drifting apart. No behaviour change (#2947, #2948, #2949, #2950, #2951, #2952, #2953, #2955, #2956, #2957, #2958, #2959).
+- **Mirror (tech preview): a per-session feature table**, and what each client below 23ai can read: BOOLEAN reaches it as NUMBER 1 / 0, JSON below 20.1 as a BLOB of its text, VECTOR below 12.1 as a CLOB of its text; implicit results are refused below 12.1, as 23ai refuses them; transaction priority is reported at login from 12.1; a block's bind directions are reported as 23ai reports them (#2422, #2425, #2426, #2427, #2432, #2439, #2545).
+- **Mirror (tech preview): sqlplus 23.26** reads native JSON and VECTOR columns and gets a block's implicit results (#2433, #2435).
+- **Mirror (tech preview): a passthrough** logs in upstream at its client's field version, never below 11.2 (#2437), and describes a column with the upstream's length (#2989).
+- **Mirror (tech preview): binds and calls as Oracle answers them**: a LOB or BFILE it served, bound back by its locator, is its content (#2511, #2552); a one-way message is not answered (#2561); a BINARY_FLOAT / BINARY_DOUBLE bind keeps its type (#2570); a DATE bind reaches the backend as a DATE (#2594); a client's break cancels the backend's call (#2729); a SELECT FOR UPDATE opens a transaction (#2753); an OCI login's time zone is taken, and `ALTER SESSION SET TIME_ZONE` answered as 23ai answers it (#2767); a one-row batch with `batcherrors` reports its error (#2796); an OCI error's code is sent once (#2898); the fast-auth bundle is read with a decoder, so a user name past ASCII logs in (#2922); sqlplus says "rows merged" after a MERGE (#2937).
+- **Mirror (tech preview): a service or instance it doesn't serve is refused**, as a listener refuses it (ORA-12514, ORA-12521), through an optional backend hook, `refuse_connect`; a backend without it serves any name, as before (#2554).
+- **Mirror (tech preview): JDBC thin 11.2 (ojdbc6)**: its login, temporary LOBs for a client below 12.1, LOB columns it prefetches, a LOB OUT bind below 12.1, LOB locators opened with their own length, and native encryption with MD5 or SHA1 data integrity, checked against 10g (#2857, #2860, #2861, #2863, #2864, #2866, #2867, #2868).
+- **Mirror (tech preview): clients from before 10g**, at `--allowed-logon-version 8`; at the default, a pre-10g thin client's login is refused with ORA-28040, as 18c refuses it, where the connection was dropped (#2873):
+  - JDBC thin 9.2 (ojdbc14): its O3LOGON, statements with and without binds, PL/SQL blocks, LOB, LONG, LONG RAW and ROWID values, and told from sqlplus by its ANO stamp (#2874, #2875, #2876, #2877, #2879, #2883, #2978, #2984);
+  - sqlplus 9.2: its login, statements and startup queries (#2885, #2886, #2887);
+  - sqlplus 8.1.7: its type round and login, statements, binds, DESCRIBE, LOB and LONG columns (#2888, #2889, #2890, #2891, #2892);
+  - the ODBC driver 8.1.7 (#2894), and `--oci8i-charset`, the charset OCI 8.1.7 clients are told (#2895);
+  - SQL*Loader 8.1.7's conventional path, through OCI 8.1.7's array DML; its direct path is refused, as 9i refuses it (#2896, #2897).
+- **Mirror (tech preview): the example PostgreSQL image is PostgreSQL 19.0**, with pgvector 0.8.7 and plpgsql_check 2.10.16, and CI gates on it; PostgreSQL 18 and the oldest supported setup (16) are reported in non-blocking legs (#2659, #2667, #2669, #2743, #2869, #2871).
+- **Mirror (tech preview): PL/SQL over PostgreSQL**: SQLCODE and SQLERRM; a block's binds come back whichever way it ends; a block's own exceptions and EXCEPTION_INIT in the application range; RAISE_APPLICATION_ERROR with a bind; a cursor bound IN OUT and closed by the routine; an object or collection bound into a block of several statements; a VARRAY's or nested table's elements and methods, and a local one updated in place (#2445, #2447, #2448, #2449, #2546, #2549, #2551, #2595, #2878).
+- **Mirror (tech preview): over PostgreSQL, closer to Oracle's SQL**:
+  - columns and DDL: NUMBER identity columns and ON NULL (#2414); an implicit result's columns typed from its statement (#2436); any text value stored into a JSON column (#2442); ORA-02292 for a parent row with children (#2672); an expression index key parenthesized (#2673); a SET target named through its table (#2674); a foreign key's and a CHECK's DISABLE and ENABLE (#2675, #2748); a NOT NULL's name, GENERATED, MODIFY and NOVALIDATE (#2685, #2757, #2758); virtual columns, as STORED generated columns (#2870); CAST to ROWID and UROWID, and an IOT's ROWID a UROWID (#2988, #2990);
+  - **Behaviour change:** a VARCHAR2(n) or CHAR(n) column holds n bytes, as Oracle's does, not n characters; a longer value is ORA-12899 (#2921);
+  - numbers: BINARY_FLOAT / BINARY_DOUBLE arithmetic, MOD and REMAINDER follow IEEE 754; GREATEST and LEAST are NULL on a NULL argument; an untyped argument of a numeric function is a NUMBER; trigonometric functions of a NUMBER are NUMBERs; DUMP reports Oracle's type numbers and bytes (#2574, #2579, #2583, #2587, #2589, #2590, #2591);
+  - dates and times: DATE arithmetic, differences and MONTHS_BETWEEN keep Oracle's digits and types; DATE, TIMESTAMP, zoned and INTERVAL arithmetic and day-counting formats before 1582-10-15 are Julian, as Oracle's; TO_CHAR's FM is a toggle; ORA-01839 for a missing day; zoned timestamps print, extract, convert AT TIME ZONE and aggregate as Oracle's; BC literals; intervals made text as Oracle's (#2598, #2599, #2604, #2605, #2606, #2608, #2614, #2616, #2618, #2619, #2622, #2623, #2625, #2626, #2629, #2630, #2631, #2632, #2666);
+  - SYSDATE reads the statement's time in SQL and the clock in PL/SQL, and CURRENT_DATE has its time of day (#2730, #2755);
+  - JSON as 23ai answers it: JSON_VALUE, JSON_QUERY and JSON_TABLE from PostgreSQL 17, JSON_EXISTS on every version, invalid JSON as NULL on 18, JSON_ARRAY over no rows, path `upper()` / `lower()` and ORA-40442, constructors without RETURNING, a zoned timestamp in JSON (#2686, #2688, #2693, #2695, #2698, #2745, #2747, #2756, #2759);
+  - from newer PostgreSQL releases: RETURNING OLD / NEW (18) and IGNORE NULLS in window functions (19) (#2684, #2746);
+  - a login that trims the DDL log opens no transaction (#2588), and a LOB call keeps its type through a subquery (#2737).
+
 version 3.5.0:
 - **The package description** on PyPI now names both the client and the Mirror (#2402).
 - **A short introduction in Simplified Chinese**, `README.zh-CN.md` (#2403).
