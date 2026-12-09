@@ -3114,6 +3114,26 @@ def test_an_oci_execute_reads_each_bind_from_its_descriptor(
     assert [form for (_t, form, _s, _o) in call.bind_types] == [1, 1, 1, 2, 2, 1]
 
 
+def test_the_oall8_indicator_offsets_come_from_its_schema() -> None:
+    # The SQL pointer and the al8i4 pointer of _ALL8_HEAD, in each form's codec
+    # (#3023): sqlplus 11.2's wide execute and sqlplus 23.26's narrow one hold
+    # their indicators there.
+    from seerdb.common import tns
+    from seerdb.common.oci import OCI_INDICATOR
+
+    assert (
+        tns._OCI_ALL8_IND_OFF,
+        tns._OCI_ALL8_IND2_OFF,
+        tns._OCI_ALL8_IND2_OFF_NARROW,
+    ) == (11, 27, 23)
+    for capture, second in (
+        (_OCI_EXEC_USER, tns._OCI_ALL8_IND2_OFF),
+        (_OCI_EXEC_USER_NARROW, tns._OCI_ALL8_IND2_OFF_NARROW),
+    ):
+        for at in (tns._OCI_ALL8_IND_OFF, second):
+            assert capture[at : at + 8] == OCI_INDICATOR
+
+
 def test_is_reexecute_oci_detects_the_sql_less_reexecute() -> None:
     # A fresh OCI execute carries the SQL pointer indicator at offset 11; a
     # re-execute (the LONG fetch step) omits it (#407).
