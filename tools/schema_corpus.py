@@ -33,9 +33,41 @@ CORPUS = os.path.join(ROOT, 'tests', 'schema_corpus.txt')
 _NOT_MESSAGES = ('test_fuzz', 'rubbish', 'test_the_auth_walk_')
 
 _PLUGIN = """
-import json, os, re
+import json, os, random, re
 import pytest
 from seerdb.common import tns
+
+# Random bytes from a generator seeded by each test's id, so a key exchange or
+# a session key reads the same on every regeneration, whatever order the tests
+# run in. Each source holds os.urandom by a name of its own: random as
+# _urandom (SystemRandom, and secrets through it), pycryptodome's
+# get_random_bytes as the builtin itself, and so whatever imported that.
+import sys
+_random = [random.Random(0)]
+_system_urandom = os.urandom
+
+
+def _urandom(size):
+    return _random[0].randbytes(size)
+
+
+def _seed_every_holder():
+    for module in list(sys.modules.values()):
+        if module is None or not module.__name__.startswith(
+                ('seerdb', 'Crypto', 'Cryptodome', 'random', 'os', 'test')):
+            continue
+        for name, value in list(vars(module).items()):
+            if value is _system_urandom:
+                setattr(module, name, _urandom)
+
+
+import Crypto.Random  # noqa: E402,F401  (binds os.urandom at import)
+_seed_every_holder()
+
+
+def pytest_collection_finish(session):
+    # The test modules, and the Mirror they import, are loaded by now.
+    _seed_every_holder()
 
 _out = open(os.environ['SCHEMA_CORPUS_LOG'], 'w')
 _seen = set()
@@ -75,10 +107,27 @@ def _wrap(name, decode):
 
 
 _by_function = {}
-for _name in _DECODERS:
+for _name in list(_DECODERS):
     _original = getattr(tns, _name)
     _by_function[id(_original)] = _wrap(_name, _original)
     setattr(tns, _name, _by_function[id(_original)])
+# Decoders a table builds, one per schema it holds, as the native-encryption
+# subpacket integers' (_ANO_INT_FROM_THIN, by _ANO_INT_SCHEMAS):
+#     NAME = {Key: wire_schema.compile_decoder(Schema, CODEC) for (Key, Schema) in TABLE.items()}
+# Each is wrapped where the table keeps it, under its schema's name.
+_SCHEMA_NAMES = {
+    id(value): name for name, value in vars(tns).items()
+    if re.fullmatch(r'_[A-Z0-9_]+', name) and isinstance(value, tuple)
+}
+for _name, _codec, _table in re.findall(
+        r'^(_[A-Z0-9_]+) = \\{\\s*\\w+: wire_schema\\.compile_decoder\\(\\w+, (_[A-Z0-9_]+)\\)'
+        r'\\s*for \\(\\w+, \\w+\\) in (_[A-Z0-9_]+)\\.items\\(\\)',
+        _src, re.M):
+    _held = getattr(tns, _name)
+    for _key, _schema in getattr(tns, _table).items():
+        _entry = f'{_name}[{_key!r}]'
+        _DECODERS[_entry] = (_SCHEMA_NAMES[id(_schema)], _codec)
+        _held[_key] = _wrap(_entry, _held[_key])
 # A decoder a named tuple holds, as an OCI execute's preamble forms hold their
 # header's (_OciAll8Form): the tuple was built at import, so it is rebuilt
 # around the wrapped decoder (#2970).
@@ -91,6 +140,11 @@ for _name, _value in list(vars(tns).items()):
         }
         if _swaps:
             setattr(tns, _name, _value._replace(**_swaps))
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    _random[0] = random.Random(item.nodeid)
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -156,9 +210,11 @@ def main() -> None:
             '# written by tools/schema_corpus.py; tests/test_schema_round_trip.py\n'
             '# re-encodes each. One per line: schema, codec, field version, what the\n'
             '# decoder was given (JSON), the bytes it read (hex), and the test it\n'
-            '# came from. Regenerate after a schema or a capture changes. A message\n'
-            '# the Mirror builds as the test runs carries its time (an OCI describe\n'
-            "# head's), so that line changes on each regeneration.\n"
+            '# came from. Regenerate after a schema or a capture changes. Random\n'
+            '# bytes are seeded by each test, so keys read the same each time; what\n'
+            '# still changes on each regeneration is the time an OCI describe head\n'
+            '# carries and the process id a login sends (AUTH_PID), with the auth\n'
+            '# head that counts its length.\n'
             f'# {len(kept)} messages; left out:\n'
         )
         for reason, n in sorted(dropped.items()):
