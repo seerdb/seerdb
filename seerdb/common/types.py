@@ -324,26 +324,27 @@ def _is_julian_leap_day(
     )
 
 
-def decode_binary_float(Data: bytes) -> float | None:
+def _decode_ordered_ieee(Data: bytes, Format: str) -> float | None:
     # Reverse of the order-preserving transform: a positive value has its sign
     # bit set (clear it), a negative value has every bit flipped (flip back).
-    if not Data or len(Data) < 4:
+    Size = struct.calcsize(Format)
+    if not Data or len(Data) < Size:
         return None
     if Data[0] & 0x80:
-        Raw = bytes([Data[0] & 0x7F]) + Data[1:4]
+        Raw = bytes([Data[0] & 0x7F]) + Data[1:Size]
     else:
-        Raw = bytes(B ^ 0xFF for B in Data[:4])
-    return struct.unpack('>f', Raw)[0]
+        Raw = bytes(B ^ 0xFF for B in Data[:Size])
+    return struct.unpack(Format, Raw)[0]
+
+
+def decode_binary_float(Data: bytes) -> float | None:
+    """A BINARY_FLOAT: a 32-bit IEEE-754 value in Oracle's order-preserving form."""
+    return _decode_ordered_ieee(Data, '>f')
 
 
 def decode_binary_double(Data: bytes) -> float | None:
-    if not Data or len(Data) < 8:
-        return None
-    if Data[0] & 0x80:
-        Raw = bytes([Data[0] & 0x7F]) + Data[1:8]
-    else:
-        Raw = bytes(B ^ 0xFF for B in Data[:8])
-    return struct.unpack('>d', Raw)[0]
+    """A BINARY_DOUBLE: a 64-bit IEEE-754 value in Oracle's order-preserving form."""
+    return _decode_ordered_ieee(Data, '>d')
 
 
 def decode_interval_ds(Data: bytes) -> datetime.timedelta | None:
