@@ -72,6 +72,7 @@ from seerdb.common.schemas import (
     _AUTH_HEAD,
     _AUTH_REPLY_PAIRS,
     _BFILE_BIND,
+    _BFILE_LOCATOR_PREFIX,
     _BFILE_NAMES,
     _CALL_HEAD,
     _CLOSE_CURSORS,
@@ -23310,6 +23311,39 @@ def _encode_temporal(Value: datetime.date | BcDate, DataType: int) -> bytes:
 _BFILE_LOCATOR_HEAD = bytes.fromhex('0001080800000001000000000000')
 _BFILE_NAMES_THIN = wire_schema.compile_encoder(_BFILE_NAMES, _THIN)
 _BFILE_NAMES_FROM_THIN = wire_schema.compile_decoder(_BFILE_NAMES, _THIN)
+_BFILE_LOCATOR_PREFIX_THIN = wire_schema.compile_encoder(_BFILE_LOCATOR_PREFIX, _THIN)
+_BFILE_LOCATOR_PREFIX_FROM_THIN = wire_schema.compile_decoder(
+    _BFILE_LOCATOR_PREFIX, _THIN
+)
+# How many bytes come before a fetched locator's names (#3023).
+_BFILE_LOCATOR_PREFIX_LEN = wire_schema.fixed_size(_BFILE_LOCATOR_PREFIX)
+
+
+def _bfile_locator(Head: bytes, Names: bytes) -> bytes:
+    # A BFILE locator from its head and its encoded names, the length in front
+    # counting both.
+    Prefix = {'locator_length': len(Head) + len(Names), 'head': Head}
+    return _BFILE_LOCATOR_PREFIX_THIN(Prefix) + Names
+
+
+def read_bfile_names(Locator: bytes) -> tuple[str, str] | None:
+    """The directory and file name in a BFILE locator as fetched, read with
+    _BFILE_LOCATOR_PREFIX and _BFILE_NAMES, or None when it's too short or the
+    names don't fit (#3023)."""
+    if len(Locator) < _BFILE_LOCATOR_PREFIX_LEN:
+        return None
+    (_, Names) = _BFILE_LOCATOR_PREFIX_FROM_THIN(Locator)
+    return decode_bfile_names(bytes(Names))
+
+
+def retarget_bfile_locator(Locator: bytes, Directory: str, Filename: str) -> bytes:
+    """A BFILE locator as fetched, naming ``Directory`` and ``Filename``
+    instead: the server's head is kept verbatim and the length in front is
+    worked out again (#1109, #3023)."""
+    if len(Locator) < _BFILE_LOCATOR_PREFIX_LEN:
+        raise InterfaceError('this BFILE locator carries no file name')
+    (Prefix, _) = _BFILE_LOCATOR_PREFIX_FROM_THIN(Locator)
+    return _bfile_locator(Prefix['head'], encode_bfile_names(Directory, Filename))
 
 
 def encode_bfile_names(Directory: str, Filename: str) -> bytes:
@@ -23363,8 +23397,7 @@ def encode_bfile_locator(Directory: str, Filename: str) -> bytes:
 
         00 35 | 0001080800000001000000000000 | 000f 'PYO_MISSING_DIR' | 0014 'pyo_missing_file.txt'
     """
-    Body = _BFILE_LOCATOR_HEAD + encode_bfile_names(Directory, Filename)
-    return len(Body).to_bytes(2, 'big') + Body
+    return _bfile_locator(_BFILE_LOCATOR_HEAD, encode_bfile_names(Directory, Filename))
 
 
 def decode_bfile_locator(Locator: bytes) -> tuple[str, str] | None:
