@@ -3844,11 +3844,16 @@ _OCI_LIVE_NLS_10_2 = bytes.fromhex(
 def test_sqlplus_10_2_gets_the_nls_parameters_in_the_frame() -> None:
     from seerdb.common.tns import (
         _ENCODE_FIELD_VERSION,
+        _OCI_DDL_SESSION_STATE_OFF,
         OCI_NLS_KEYWORDS,
         encode_ddl_status_oci,
     )
     from seerdb.common.tns_consts import FIELD_VERSION_10_2
 
+    # The frame's pair count, from _OCI_STATUS_FRAME, where the live frame
+    # starts its pairs (#3023).
+    at = _OCI_DDL_SESSION_STATE_OFF
+    assert at == 29
     values = dict(_LIVE_NLS_SESSION, NLS_CHARACTERSET='AL32UTF8')
     pairs = [(kw, values[name]) for (name, kw) in OCI_NLS_KEYWORDS.items()]
     token = _ENCODE_FIELD_VERSION.set(FIELD_VERSION_10_2)
@@ -3856,8 +3861,8 @@ def test_sqlplus_10_2_gets_the_nls_parameters_in_the_frame() -> None:
         reply = encode_ddl_status_oci(42, sequence=1, session_pairs=pairs)
     finally:
         _ENCODE_FIELD_VERSION.reset(token)
-    assert reply[29 : 29 + len(_OCI_LIVE_NLS_10_2)] == _OCI_LIVE_NLS_10_2
-    assert reply[29 + len(_OCI_LIVE_NLS_10_2)] == 0x04  # the OER follows
+    assert reply[at : at + len(_OCI_LIVE_NLS_10_2)] == _OCI_LIVE_NLS_10_2
+    assert reply[at + len(_OCI_LIVE_NLS_10_2)] == 0x04  # the OER follows
 
 
 # A DBMS_OUTPUT.GET_LINES image as a live 11g frames it to sqlplus 23.26
