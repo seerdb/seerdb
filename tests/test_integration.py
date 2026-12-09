@@ -653,7 +653,7 @@ _PRE10_RETURNING = _Need(
     'RETURNING ... INTO takes the native path from 10g', below_fv=_FV
 )
 _FV = FIELD_VERSION_11_2
-_EDITIONS = _Need('editions need 11g or later', min_fv=_FV)
+_EDITIONS = _Need('editions need 11.2 or later', min_fv=_FV)
 _FV = FIELD_VERSION_12_1
 _INVISIBLE_COLUMNS = _Need('INVISIBLE columns are 12.1+', min_fv=_FV)
 _REF_BIND = _Need(
