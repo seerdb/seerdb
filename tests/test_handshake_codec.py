@@ -66,6 +66,23 @@ def test_a_captured_connect_head_writes_back_to_its_bytes() -> None:
     assert body[head['data_offset'] - 8 :].startswith(b'(DESCRIPTION=')
 
 
+# python-oracledb 26.2.0 thin's CONNECT to 23ai, up to its descriptor: the
+# packet header, then the version-319 head and rest.
+_ORACLEDB_CONNECT_HEAD = bytes.fromhex(
+    '0113000001000000013f012c0401200020004f980000000100c9004a0000000084840000'
+    '0000000000000000000000000000000000000000000000002000000020000000000000'
+    '000001'
+)
+
+
+def test_the_connect_data_starts_where_a_319_client_puts_it() -> None:
+    # The offset is the three schemas' sizes, and python-oracledb's version-319
+    # CONNECT puts its descriptor there too (#3023).
+    assert len(_ORACLEDB_CONNECT_HEAD) == tns._CONNECT_DATA_OFFSET == 74
+    head = decode_connect_head(_ORACLEDB_CONNECT_HEAD[8:])
+    assert (head['version'], head['data_offset']) == (319, tns._CONNECT_DATA_OFFSET)
+
+
 def test_a_refuse_reads_back() -> None:
     text = b'(DESCRIPTION=(ERR=12514))'
     body = encode_refuse_body(0x22, 0, text)
