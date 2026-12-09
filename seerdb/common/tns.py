@@ -198,7 +198,6 @@ from seerdb.common.schemas import (
     _OCI11_CURSOR_CELL,
     _OCI11_END_TO_END,
     _OCI11_INDICATOR,
-    _OCI11_LOBOPS_CREATE_TEMP,
     _OCI11_LOBOPS_REPLY,
     _OCI11_LOBOPS_WRITE,
     _OCI11_OUT_VALUE,
@@ -22411,12 +22410,10 @@ def decode_oci11_lobop(
 _OCI11_LOB_DURATION_SESSION = 10
 _OCI11_TEMP_LOCATOR_LENGTH = 86
 _OCI11_EMPTY_LOCATOR = prefixed_locator(bytes(_OCI11_TEMP_LOCATOR_LENGTH - 2))
-_OCI11_LOBOPS_CREATE_TEMP_OCI_WIDE = wire_schema.compile_encoder(
-    _OCI11_LOBOPS_CREATE_TEMP, _OCI_WIDE
+_LOBOPS_CREATE_TEMP_OCI_WIDE = wire_schema.compile_encoder(
+    _LOBOPS_CREATE_TEMP, _OCI_WIDE
 )
-_OCI11_LOBOPS_CREATE_TEMP_OCI_NARROW = wire_schema.compile_encoder(
-    _OCI11_LOBOPS_CREATE_TEMP, _OCI
-)
+_LOBOPS_CREATE_TEMP_OCI = wire_schema.compile_encoder(_LOBOPS_CREATE_TEMP, _OCI)
 _OCI11_CREATE_TEMP_REPLY_FROM_OCI = wire_schema.compile_decoder(
     _OCI11_CREATE_TEMP_REPLY, _OCI
 )
@@ -22430,9 +22427,9 @@ def encode_oci11_create_temp(
     11.2's ``FieldVersion`` (10g's, #2518)."""
     Blob = LobType == TNS_TYPE_BLOB
     Create = (
-        _OCI11_LOBOPS_CREATE_TEMP_OCI_WIDE
+        _LOBOPS_CREATE_TEMP_OCI_WIDE
         if FieldVersion >= FIELD_VERSION_11_2
-        else _OCI11_LOBOPS_CREATE_TEMP_OCI_NARROW
+        else _LOBOPS_CREATE_TEMP_OCI
     )
     return Create(
         {
