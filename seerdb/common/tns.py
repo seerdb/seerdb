@@ -5596,7 +5596,9 @@ def parse_reexecute(
 # SQL lengths), so the SQL, a ub1-length-prefixed text field, sits at a fixed
 # offset (#265). The preamble also carries 3x the SQL byte length as a ub4 (the
 # worst-case max-byte buffer for the DB charset), which cross-checks the parse.
-_OCI_ALL8_IND_OFF = 11  # the SQL pointer indicator; absent on a re-execute
+# The SQL pointer's indicator, absent on a re-execute: `sql_present` in
+# _ALL8_HEAD, ahead of every slot whose width differs (#3023).
+_OCI_ALL8_IND_OFF = wire_schema.offset(_ALL8_HEAD, 'sql_present', _OCI)
 
 
 def is_reexecute_oci(payload: bytes) -> bool:
@@ -11883,8 +11885,10 @@ def _oci_lob_read_status(sequence: int) -> bytes:
 # the wire rather than assume one: reading a narrow execute with the wide offsets
 # lands 20 bytes past the SQL length prefix and reads the bind count off an
 # indicator (0xFFFFFFFE) instead of the header.
-_OCI_ALL8_IND2_OFF = 27  # second indicator, wide preamble
-_OCI_ALL8_IND2_OFF_NARROW = 23  # ... and narrow: one shrinking slot sits ahead
+# The second indicator is `al8i4_present`, the SQL length's slot ahead of it
+# a ub8 in the wide form and a ub4 in the narrow (#3023).
+_OCI_ALL8_IND2_OFF = wire_schema.offset(_ALL8_HEAD, 'al8i4_present', _OCI_WIDE)
+_OCI_ALL8_IND2_OFF_NARROW = wire_schema.offset(_ALL8_HEAD, 'al8i4_present', _OCI)
 
 
 class _OciAll8Form(NamedTuple):
