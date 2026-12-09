@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Peter Lemenkov <lemenkov@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# Oracle 11.1's reply to `BEGIN :n := 42; :s := 'bound'; END;` (#3027): the
+# bind prompt, thin's at 11.1's widths, the two OUT values and the status.
+# Captured 2026-12-09 through tools/capture_proxy.py: sqlplus 11.2 (instant
+# client 11.2, x86-64 Linux) with Oracle 11.1.0.6 (Windows, 32-bit) through
+# its dedicated server. The TTC payload, without the packet's header, as
+# `hexdump -C` output; the offset column and the |ascii| gutter are ignored
+# by tests.replay.parse_hexdump.
+00000000  0b 05 02 00 00 00 00 00  01 00 00 00 00 00 00 00  |................|
+00000010  00 00 00 00 00 00 10 10  07 02 c1 2b 00 00 05 62  |...........+...b|
+00000020  6f 75 6e 64 00 00 08 06  00 57 18 1f 00 00 00 00  |ound.....W......|
+00000030  00 04 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00000040  00 00 00 00 00 00 00 00  00 04 01 00 00 00 16 00  |................|
+00000050  01 00 00 00 00 00 00 00  00 00 04 00 00 00 2f 00  |............../.|
+00000060  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00000070  00 00 00 00 00 00 18 00  00 01 00 00 00 00 00 00  |................|
+00000080  00 00 00 00 00 00 00 00  00 00 00                 |...........|
+0000008b

@@ -1093,6 +1093,13 @@ _OAC: wire_schema.Schema = (
     ('only', 'thin', (('when', 'has_oaccolid', (('n4', 'oaccolid'),)),)),
 )
 
+# Oracle 11.1's bind descriptor in the native form (#3027): `_OAC` without what
+# OCI adds from 11.2 on, no lead byte, padding or column id, 29 bytes at fixed
+# widths. Measured against sqlplus 11.2's binds to 11.1.0.6.
+_OAC_111: wire_schema.Schema = tuple(
+    _F for _F in _OAC if _F[:2] != ('only', 'oci') and _F[0] != 'derive'
+)
+
 
 # The values of the binds whose framing is not a plain DALC (#2773), each
 # written by encode_token_rxd and read by the Mirror's _read_bind_value.
@@ -1496,6 +1503,21 @@ _O7_RXH: wire_schema.Schema = (
 )
 
 
+# Oracle 11.1's row header in the native form (#3027): 9i's, its iteration
+# and the iterations asked for ub4s, as python-oracledb reads them, then
+# `_O7_VECTORS`. Measured against sqlplus 11.2's session with 11.1.0.6: a
+# three-column fetch of 15 rows leads `06 02 03 00 00 00 00 00 0f 00 00 00
+# 00 00`, then the bit vector `01 00 00 00 01 07` and the rowid's `00 00 00 00`.
+_O111_RXH: wire_schema.Schema = (
+    ('const', bytes([TTI_RXH])),
+    ('u8', 'flags'),
+    ('n2', 'requests'),
+    ('n4', 'iteration'),
+    ('n4', 'iterations'),
+    ('n2', 'buffer_length'),
+)
+
+
 _O7_VECTORS: wire_schema.Schema = (
     ('n4', 'bit_vector_length'),
     ('when', 'bit_vector_length', (('value', 'bit_vector'),)),
@@ -1640,6 +1662,46 @@ _O8I_RPA: wire_schema.Schema = (
 # batch-error arrays, which 8i never fills (it has no array DML); and, when
 # the code is set, the message. Read from 311 statuses of a live 8.1.7 with
 # nothing left over.
+# Oracle 11.1's status in the native form (#3027): 8i's (_O8I_STATUS) behind
+# a ub4 call status and the end-to-end sequence, its rowid without the pad 9i
+# adds, at fixed widths. A DML's oerrdd is the touched row's universal rowid,
+# where 11.2 sends it behind the OER. Measured against sqlplus 11.2's session
+# with 11.1.0.6: a query's status is 66 bytes, an insert's 80, and an error's
+# message follows the batch counts.
+_O111_STATUS: wire_schema.Schema = (
+    ('const', bytes([TTI_OER])),
+    ('n4', 'status'),
+    ('n2', 'sequence'),
+    ('n4', 'rows'),
+    ('n2', 'code'),
+    ('n2', 'array_error'),
+    ('n2', 'array_error_2'),
+    ('n2', 'cursor'),
+    ('n2', 'position'),
+    ('u8', 'sql_type'),
+    ('u8', 'fatal'),
+    ('u8', 'flags'),
+    ('u8', 'cursor_options'),
+    ('u8', 'upi_param'),
+    ('u8', 'warnings'),
+    ('n4', 'rowid_object'),
+    ('n2', 'rowid_file'),
+    ('pad', 1),
+    ('n4', 'rowid_block'),
+    ('n2', 'rowid_slot'),
+    ('n4', 'os_error'),
+    ('u8', 'statement'),
+    ('u8', 'call'),
+    ('n2', 'padding'),
+    ('n4', 'iterations'),
+    ('n2', 'oerrdd_length'),
+    ('when', 'oerrdd_length', (('value', 'oerrdd'),)),
+    ('n4', 'batch_code_count'),
+    ('n4', 'batch_offset_count'),
+    ('n4', 'batch_message_count'),
+)
+
+
 _O8I_STATUS: wire_schema.Schema = (
     ('const', bytes([TTI_OER])),
     ('n4', 'rows'),
@@ -1689,6 +1751,29 @@ _DCB_COLUMN_9I: wire_schema.Schema = tuple(
     )
     for _F in _DCB_COLUMN
     if _F != ('only', 'oci', (('u8', 'reserved'),))
+)
+
+
+# Oracle 11.1's describe column in the native form (#3027): the OCI column
+# with its first-column marker but no lead byte after it, and so none of a
+# plain column's padding or its column id. Measured against sqlplus 11.2's
+# session with 11.1.0.6, whose describe carries no uds_flags, as 10g's.
+_DCB_COLUMN_111: wire_schema.Schema = (
+    (
+        'only',
+        'oci',
+        (
+            ('u8', 'marker'),
+            ('derive', 'oci_plain', lambda v: False),
+            ('derive', 'has_oaccolid', lambda v: False),
+        ),
+    ),
+    *_DCB_COLUMN[1:],
+)
+_DESCRIBE_COLUMNS_111: wire_schema.Schema = (
+    ('n4', 'max_row_size'),
+    ('n4', 'count'),
+    ('each', 'columns', 'count', _DCB_COLUMN_111),
 )
 
 

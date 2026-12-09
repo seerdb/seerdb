@@ -86,6 +86,7 @@ from seerdb.common.schemas import (
     _DCB_COLUMN,
     _DESCRIBE_BODY,
     _DESCRIBE_COLUMNS,
+    _DESCRIBE_COLUMNS_111,
     _DESCRIBE_TRAILER,
     _DIRECT_PATH_LOAD_STREAM,
     _DIRECT_PATH_OP,
@@ -190,7 +191,10 @@ from seerdb.common.schemas import (
     _O9I_STATUS_HEAD,
     _O9I_UROWID_CELL,
     _O9I_VERSION_CALL,
+    _O111_RXH,
+    _O111_STATUS,
     _OAC,
+    _OAC_111,
     _OBJECT_FRAME,
     _OBJECT_IMAGE,
     _OCI11_APP_CONTEXT,
@@ -2233,6 +2237,7 @@ _O7_LOBOPS_REPLY_FROM_O9I = wire_schema.compile_decoder(_O7_LOBOPS_REPLY, _O9I)
 # pairs (#798, #2687).
 _O8I_RPA_FROM_O9I = wire_schema.compile_decoder(_O8I_RPA, _O9I)
 _O9I_IOV_FROM_O9I = wire_schema.compile_decoder(_O9I_IOV, _O9I)
+_IOV_FROM_O111 = wire_schema.compile_decoder(_IOV, _O111)
 _O9I_RXH_FROM_O9I = wire_schema.compile_decoder(_O9I_RXH, _O9I)
 _O9I_ROWID_CELL_FROM_O9I = wire_schema.compile_decoder(_O9I_ROWID_CELL, _O9I)
 _O9I_LOB_CELL_FROM_O9I = wire_schema.compile_decoder(_O9I_LOB_CELL, _O9I)
@@ -2245,6 +2250,7 @@ _O9I_REFCURSOR_OUT_FROM_OCI = wire_schema.compile_decoder(_O9I_REFCURSOR_OUT, _O
 _O9I_CURSOR_CELL_FROM_OCI = wire_schema.compile_decoder(_O9I_CURSOR_CELL, _OCI)
 _OAC_OCI = wire_schema.compile_encoder(_OAC, _OCI)
 _OAC_THIN = wire_schema.compile_encoder(_OAC, _THIN)
+_OAC_O111 = wire_schema.compile_encoder(_OAC_111, _O111)
 _REFCURSOR_BIND_THIN = wire_schema.compile_encoder(_REFCURSOR_BIND, _THIN)
 _REFCURSOR_BIND_FROM_THIN = wire_schema.compile_decoder(_REFCURSOR_BIND, _THIN)
 _LOB_BIND_THIN = wire_schema.compile_encoder(_LOB_BIND, _THIN)
@@ -17189,8 +17195,11 @@ def _native_bind_oac(
     DType: int, Flag: int, Size: int, Charset: int, Csfrm: int, MaxArray: int = 0
 ) -> bytes:
     # A bind descriptor at OCI's widths before 12c (_OAC), as a native client
-    # writes one.
-    return _OAC_OCI(
+    # writes one; 11.1's own to 11.1 (_OAC_111).
+    Encode = (
+        _OAC_O111 if _ENCODE_FIELD_VERSION.get() == FIELD_VERSION_11_1 else _OAC_OCI
+    )
+    return Encode(
         {
             'lead': 1,
             'data_type': DType,
@@ -18195,8 +18204,15 @@ def decode_9i_oall8_exec_response(
                 # The row header (_O9I_RXH): its column bit vector, when it names
                 # one, says which columns the first row sends; a FOR UPDATE's
                 # rowid behind it is skipped, the columns carrying the row.
-                (Header, Rest) = _O9I_RXH_FROM_O9I(Rest)
-                Vector = bytes(Header['vector']) if Header['vector'] else None
+                if Oci11 and _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1:
+                    # 11.1's (_O111_RXH) and its vectors (#3027).
+                    (_, Rest) = _O111_RXH_FROM_O111(Rest)
+                    (Header, Rest) = _O7_VECTORS_FROM_O111(Rest)
+                    Bits = Header.get('bit_vector')
+                    Vector = bytes(Bits) if Bits else None
+                else:
+                    (Header, Rest) = _O9I_RXH_FROM_O9I(Rest)
+                    Vector = bytes(Header['vector']) if Header['vector'] else None
             elif Token == TTI_BVC:
                 # A bit vector for the NEXT row: token + ub2 count + the vector.
                 Rest = Rest[1:]
@@ -18423,6 +18439,18 @@ def decode_9i_oall8_dml_rowid(Terminal: bytes) -> str | None:
     )
 
 
+def _o9i_oall8_iov(Data: bytes) -> tuple[dict, bytes]:
+    # The bind prompt: 9.2's and 11.2's (_O9I_IOV), or 11.1's (#3027), thin's
+    # (_IOV) at 11.1's widths, 22 bytes before the direction bytes, one per
+    # bind. Measured against sqlplus 11.2's blocks to 11.1.0.6.
+    if _DECODE_FIELD_VERSION.get() != FIELD_VERSION_11_1:
+        return _O9I_IOV_FROM_O9I(Data)
+    (Iov, Rest) = _IOV_FROM_O111(Data)
+    Binds = Iov['iterations'] * 256 + Iov['requests']
+    Directions = _oci_fixed(Rest, Binds, 'bind directions')
+    return ({**Iov, 'binds': Binds, 'directions': Directions}, Rest[Binds:])
+
+
 def decode_9i_oall8_bind_directions(Data: bytes, NumBinds: int) -> list[int] | None:
     # The direction of each bind, from a 9i OALL8 block reply's IOV bind prompt
     # (_O9I_IOV), or None when the reply opens with none (a block that failed
@@ -18434,7 +18462,7 @@ def decode_9i_oall8_bind_directions(Data: bytes, NumBinds: int) -> list[int] | N
     if Data[:1] != bytes([TTI_IOV]):
         return None
     try:
-        (Iov, _) = _O9I_IOV_FROM_O9I(Data)
+        (Iov, _) = _o9i_oall8_iov(Data)
     except (IndexError, DataError):
         return None
     return list(Iov['directions']) if Iov['binds'] == NumBinds else None
@@ -18518,7 +18546,7 @@ def _o9i_oall8_block_parts(
     # the status (decode_9i_oall8_block_out).
     Rest = Data
     if Data[:1] == bytes([TTI_IOV]):
-        (_, Rest) = _O9I_IOV_FROM_O9I(Data)  # the bind prompt (_O9I_IOV)
+        (_, Rest) = _o9i_oall8_iov(Data)  # the bind prompt
     OutValues: list = []
     if NumOut > 0 and Rest[:1] == bytes([TTI_RXD]):
         Rest = Rest[1:]
@@ -21819,6 +21847,17 @@ _OCI11_EXEC_MIDDLE = oci.OCI_INDICATOR + oci.OCI_INDICATOR + bytes(32)
 # too; the three bytes a character above are sqlplus 11.2's.
 _ALL8_HEAD_OCI_NARROW = wire_schema.compile_encoder(_ALL8_HEAD, _OCI)
 _OCI10_EXEC_MIDDLE = bytes(4) + oci.OCI_INDICATOR + oci.OCI_INDICATOR
+# To 11.1 (#3027) the narrow head at 11.1's widths, then 10g's 4 zeros and
+# two indicators, a byte each, and 14 zeros no field is known for, where 11.2
+# takes 32. Measured against sqlplus 11.2's executes to 11.1.0.6.
+_ALL8_HEAD_O111 = wire_schema.compile_encoder(_ALL8_HEAD, _O111)
+_OCI111_EXEC_MIDDLE = bytes(4) + _O111.ptr(True) + _O111.ptr(True) + bytes(14)
+_CLOSE_CURSORS_O111 = wire_schema.compile_encoder(_CLOSE_CURSORS, _O111)
+_DESCRIBE_COLUMNS_FROM_O111 = wire_schema.compile_decoder(_DESCRIBE_COLUMNS_111, _O111)
+_DESCRIBE_TRAILER_FROM_O111 = wire_schema.compile_decoder(_DESCRIBE_TRAILER, _O111)
+_O111_RXH_FROM_O111 = wire_schema.compile_decoder(_O111_RXH, _O111)
+_O7_VECTORS_FROM_O111 = wire_schema.compile_decoder(_O7_VECTORS, _O111)
+_OCI111_DESCRIBE_GIVEN = {'oci_12c': False, 'has_uds': False, 'has_flags': True}
 
 
 def _oci11_all8_form(
@@ -21828,6 +21867,8 @@ def _oci11_all8_form(
     # character the SQL's length declares) for a server at ``FieldVersion``.
     if FieldVersion >= FIELD_VERSION_11_2:
         return (_ALL8_HEAD_OCI_WIDE, _OCI11_EXEC_MIDDLE, 3)
+    if FieldVersion == FIELD_VERSION_11_1:
+        return (_ALL8_HEAD_O111, _OCI111_EXEC_MIDDLE, 1)
     return (_ALL8_HEAD_OCI_NARROW, _OCI10_EXEC_MIDDLE, 1)
 
 
@@ -21916,7 +21957,11 @@ def encode_oci11_execute(
     if BatchErrors:
         Options |= TNS_EXEC_OPTION_BATCH_ERRORS
     (HeadForm, Middle, CharWidth) = _oci11_all8_form(FieldVersion)
-    Token = _ENCODE_FIELD_VERSION.set(FIELD_VERSION_11_2)
+    # 11.1's own descriptors to 11.1 (_native_bind_oac, #3027); 11.2's to
+    # 10g, as sqlplus 11.2 writes them.
+    Token = _ENCODE_FIELD_VERSION.set(
+        FieldVersion if FieldVersion == FIELD_VERSION_11_1 else FIELD_VERSION_11_2
+    )
     try:
         Head = HeadForm(
             {
@@ -22127,10 +22172,17 @@ def decode_oci11_ping(Data: bytes) -> dict | None:
     return _STA_FROM_OCI(Data, {'has_sequence': 1})[0]
 
 
-def encode_oci11_close_cursors(Seq: int, Cursors: list[int]) -> bytes:
+def encode_oci11_close_cursors(
+    Seq: int, Cursors: list[int], FieldVersion: int = FIELD_VERSION_11_2
+) -> bytes:
     """The close of finished cursors, piggybacked ahead of the next call, as
-    sqlplus 11.2 closes them."""
-    return _CLOSE_CURSORS_OCI(
+    sqlplus 11.2 closes them, at 11.1's widths to 11.1 (#3027)."""
+    Encode = (
+        _CLOSE_CURSORS_O111
+        if FieldVersion == FIELD_VERSION_11_1
+        else _CLOSE_CURSORS_OCI
+    )
+    return Encode(
         {
             'seq': Seq,
             'token_number': None,
@@ -22556,6 +22608,20 @@ def _oci11_cursor_cell(Data: bytes) -> tuple[tuple[int, list] | None, bytes]:
     return ((Cell['cursor'], _o9i_oall8_columns(Cell['columns'])), bytes(Rest))
 
 
+def _decode_oci111_describe(Data: bytes) -> tuple[list[dict], bytes]:
+    # 11.1's (#3027): 11.2's ub4-counted leading field and trailer, query key
+    # included, around 11.1's columns (_DCB_COLUMN_111) at its widths.
+    try:
+        Body = Data[5 + int.from_bytes(_oci_fixed(Data[1:5], 4, 'n4'), 'little') :]
+        (Describe, Rest) = _DESCRIBE_COLUMNS_FROM_O111(Body, _OCI111_DESCRIBE_GIVEN)
+        (_, Rest) = _DESCRIBE_TRAILER_FROM_O111(
+            Rest, {'has_flags': True, 'has_query_key': True}
+        )
+    except IndexError as Exc:
+        raise Truncated(f'11.1 native describe: {Exc}') from Exc
+    return (_o9i_oall8_columns(Describe['columns']), Rest)
+
+
 def decode_oci11_describe(Data: bytes) -> tuple[list[dict], bytes]:
     """11g's describe of a query in the native form (TTI_DCB) and its trailer,
     as the 9i native dialect's columns, and the bytes after it: the row stream.
@@ -22564,6 +22630,8 @@ def decode_oci11_describe(Data: bytes) -> tuple[list[dict], bytes]:
     (_, Data) = decode_oci11_piggybacks(Data)
     if Data[:1] != bytes([TTI_DCB]):
         raise DataError('not an 11g native describe')
+    if _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1:
+        return _decode_oci111_describe(Data)
     Eleven = _DECODE_FIELD_VERSION.get() >= FIELD_VERSION_11_2
     try:
         if Eleven:
@@ -22631,6 +22699,10 @@ def decode_oci11_rows(
     Truncated for the reader to read on."""
     if Data[:1] != bytes([TTI_RXH]) or len(Data) < 3:
         return decode_9i_oall8_exec_response(Data, Columns, PrevRow, Oci11=True)
+    if _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1:
+        # 11.1's header has no byte the row-image bit is in (_O111_RXH), and
+        # no row image to 11.1 is measured yet (#3027).
+        return decode_9i_oall8_exec_response(Data, Columns, PrevRow, Oci11=True)
     if not Data[2] & _OCI11_RXH_ROW_IMAGE:
         return decode_9i_oall8_exec_response(Data, Columns, PrevRow, Oci11=True)
     Rows: list = []
@@ -22647,6 +22719,9 @@ def decode_oci11_rows(
 
 
 _OCI11_RPA_FROM_OCI = wire_schema.compile_decoder(_OCI11_RPA, _OCI)
+# 11.1's, at its widths (#3027).
+_OCI11_RPA_FROM_O111 = wire_schema.compile_decoder(_OCI11_RPA, _O111)
+_O111_STATUS_FROM_O111 = wire_schema.compile_decoder(_O111_STATUS, _O111)
 _OCI11_RPA_CURSOR = 2
 # A LOB's calls through 11g's pool (#2466), as sqlplus 11.2 reads a LOB and
 # OCI 11.2 makes the rest (a BFILE's too, OCI11_LOB_CALLS): _LOBOPS_READ in OCI's wide form, the locator as
@@ -22911,9 +22986,9 @@ def decode_oci11_block(
     at a position in ``Objects``, is the native object cell it went out in
     (_OBJECT_IMAGE), with no indicator behind it: its image, None for a NULL
     object (#2463). The rest, its bind prompt (TTI_IOV, the native
-    9.2 form's: a 50-byte head, then one direction mask a bind, 0x10 OUT, 0x20
-    IN, 0x30 IN OUT), the OUT and IN OUT values behind TTI_RXD -- each a value
-    (a NULL an empty one, or 0xFF) and a ub2 indicator or return code (0;
+    9.2 form's: a 50-byte head, 11.1's 22, then one direction mask a bind,
+    0x10 OUT, 0x20 IN, 0x30 IN OUT), the OUT and IN OUT values behind TTI_RXD --
+    each a value (a NULL an empty one, or 0xFF) and a ub2 indicator or return code (0;
     0xFFFF, or 3105 behind 0xFF, for a NULL), where 9.2 sends four bytes
     -- and the status. A session's first call has its session return between
     the prompt and the values. A LOB's value, at a position in ``Lobs``, is
@@ -22929,7 +23004,8 @@ def decode_oci11_block(
     Directions = decode_9i_oall8_bind_directions(Data, NumBinds)
     if Directions is None:
         return (None, [], Data, None)
-    (Session, Rest) = decode_oci11_piggybacks(Data[50 + NumBinds :])
+    (_, Rest) = _o9i_oall8_iov(Data)
+    (Session, Rest) = decode_oci11_piggybacks(Rest)
     Values: list = []
     try:
         if Rest[:1] == bytes([TTI_RXD]):
@@ -23038,6 +23114,24 @@ _OCI11_RETURN_CUT = 1406  # ORA-01406, fetched column value was truncated
 _OCI11_DML_COMMANDS = frozenset({2, 6, 7, 189})  # INSERT, UPDATE, DELETE, MERGE
 
 
+def _o111_status(Data: bytes) -> tuple[dict, bytes]:
+    # 11.1's status (_O111_STATUS) under the names 11.2's OER gives the same
+    # fields, for decode_oci11_status's readers.
+    (Status, Rest) = _O111_STATUS_FROM_O111(Data)
+    return (
+        {
+            **Status,
+            'error_code': Status['code'],
+            'category': Status['cursor'],
+            'error_pos': Status['position'],
+            'command_type': Status['sql_type'],
+            'row_kind': Status['rows'],
+            'warn_flags': Status['warnings'],
+        },
+        Rest,
+    )
+
+
 def decode_oci11_status(Data: bytes, Executed: bool = True) -> dict:
     """The status ending an 11g native reply: the return parameters
     (_OCI11_RPA) an execute's carries, the OER, a DML's trailer, and the error's
@@ -23050,20 +23144,36 @@ def decode_oci11_status(Data: bytes, Executed: bool = True) -> dict:
     status cut short raises Truncated, for the reader to read on; anything else
     in its place raises DataError, not a wait for bytes that will not come."""
     (_, Rest) = decode_oci11_piggybacks(Data)
+    Eleven1 = _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1
     try:
         Keywords: list = []
         if Rest[:1] == bytes([TTI_RPA]):
-            (Rpa, Rest) = _OCI11_RPA_FROM_OCI(Rest)
+            (Rpa, Rest) = (_OCI11_RPA_FROM_O111 if Eleven1 else _OCI11_RPA_FROM_OCI)(
+                Rest
+            )
             Keywords = Rpa['pairs']
             (_, Rest) = decode_oci11_piggybacks(Rest)
         if not Rest:
             raise Truncated('11g native status: no OER yet')
         if Rest[0] != TTI_OER:
             raise DataError(f'11g native status: token {Rest[0]} where the OER is')
-        (Oer, Rest) = _OCI_OER_FROM_OCI(Rest, _OCI11_OER_GIVEN)
         Rowid = None
+        if Eleven1:
+            (Oer, Rest) = _o111_status(Rest)
+            if (
+                Executed
+                and Oer['command_type'] in _OCI11_DML_COMMANDS
+                and not Oer['error_code']
+                and Oer.get('oerrdd')
+            ):
+                from seerdb.common.types import urowid_to_string
+
+                Rowid = urowid_to_string(bytes(Oer['oerrdd']))
+        else:
+            (Oer, Rest) = _OCI_OER_FROM_OCI(Rest, _OCI11_OER_GIVEN)
         if (
-            Executed
+            not Eleven1
+            and Executed
             and Oer['command_type'] in _OCI11_DML_COMMANDS
             and not Oer['error_code']
         ):

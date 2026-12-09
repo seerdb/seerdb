@@ -22,8 +22,10 @@ from seerdb.common.tns import (
     O8I_STMT_SELECT,
     OCI11_STMT_COMMIT,
     OCI11_STMT_ROLLBACK,
+    decode_oci11_block,
     decode_oci11_describe,
     decode_oci11_piggybacks,
+    decode_oci11_rows,
     decode_oci11_status,
     encode_oci11_close_cursors,
     encode_oci11_execute,
@@ -2084,10 +2086,6 @@ class Native11RefBindTest(_At11g):
             _encode_oci11_bind_oac(DbRef(b'x'))
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class Native111LoginTest(unittest.TestCase):
     # Oracle 11.1's native login (#3027), against sqlplus 11.2's to 11.1.0.6.
 
@@ -2136,3 +2134,94 @@ class Native111LoginTest(unittest.TestCase):
         # And 11.2's widths are not 11.1's: at them the OSESSKEY is longer.
         Wide = tns.encode_osesskey_oci11(Theirs['seq'], b'pyo', Theirs['mode'], Pairs)
         self.assertEqual(len(Wide) - len(Ours), 4 * 7 + 4)
+
+
+class Native111QueryTest(unittest.TestCase):
+    # Oracle 11.1's native queries and DML (#3027), against sqlplus 11.2's
+    # dedicated session with 11.1.0.6.
+
+    def setUp(self):
+        set_decode_field_versions(FIELD_VERSION_11_1, FIELD_VERSION_11_1)
+        self.addCleanup(set_decode_field_versions, 6, 6)
+
+    def _execute(self, Captured, Sql, Binds=None):
+        Type = oci11_stmt_type(Sql.decode().upper())
+        return encode_oci11_execute(
+            Captured[2], Sql, Type, 1, Binds, FieldVersion=FIELD_VERSION_11_1
+        )
+
+    def test_the_execute_is_sqlplus_11_2s_to_11_1(self):
+        Captured = _capture('oci111_query_request.hexdump')
+        Sql = b"select 1, 'abc', sysdate from dual"
+        self.assertEqual(self._execute(Captured, Sql), Captured)
+
+    def test_the_close_and_the_binds_are_sqlplus_11_2s_to_11_1(self):
+        # A finished cursor's close ahead of the execute, then 29-byte bind
+        # descriptors without a lead byte. sqlplus declares the VARCHAR2 the
+        # size of its VARIABLE (30), seerdb the value's (5).
+        Captured = _capture('oci111_bound_query_request.hexdump')
+        Close = encode_oci11_close_cursors(Captured[2], [4], FIELD_VERSION_11_1)
+        self.assertEqual(Captured[: len(Close)], Close)
+        Rest = Captured[len(Close) :]
+        Sql = b'select :n * 2, upper(:s) from dual'
+        Mine = self._execute(Rest, Sql, [42, 'bound'])
+        Size = Mine.index(b'\x01\x03\x00\x00\x05') + 4
+        self.assertEqual(Rest[Size], 30)
+        self.assertEqual(Mine[:Size] + Mine[Size + 1 :], Rest[:Size] + Rest[Size + 1 :])
+
+    def test_a_query_reply_reads_its_columns_row_and_status(self):
+        Columns, Rest = decode_oci11_describe(_capture('oci111_query_reply.hexdump'))
+        self.assertEqual([C['column_name'] for C in Columns], ['1', "'ABC'", 'SYSDATE'])
+        Rows, Terminal, _ = decode_oci11_rows(Rest, Columns)
+        self.assertEqual(Rows, [[1, 'abc', datetime.datetime(2026, 12, 10, 5, 50, 22)]])
+        # sqlplus asked for one row, so the end of the rows comes with a fetch.
+        Status = decode_oci11_status(Terminal)
+        self.assertEqual(
+            (Status['error_code'], Status['command_type'], Status['cursor']), (0, 3, 3)
+        )
+        self.assertIsNone(Status['message'])
+
+    def test_the_fetches_read_their_rows_behind_11_1s_row_header(self):
+        # Each row behind 11.1's header and its bit vector: the 30 rows of a
+        # query fetched 1, 15 and 14 at a time.
+        Columns, Rest = decode_oci11_describe(
+            _capture('oci111_rows_query_reply.hexdump')
+        )
+        (All, _, Last) = decode_oci11_rows(Rest, Columns)
+        for Name in (
+            'oci111_rows_fetch1_reply.hexdump',
+            'oci111_rows_fetch2_reply.hexdump',
+        ):
+            (Rows, Terminal, Last) = decode_oci11_rows(_capture(Name), Columns, Last)
+            All += Rows
+        self.assertEqual(All, [[N, 'r'.ljust(N)] for N in range(1, 31)])
+        self.assertEqual(decode_oci11_status(Terminal)['error_code'], 1403)
+
+    def test_an_insert_status_carries_its_rowid(self):
+        # 8i's status at fixed widths, behind 11.2's return parameters; its
+        # oerrdd is the row's universal rowid, which 11.2 sends behind its OER.
+        Status = decode_oci11_status(_capture('oci111_insert_reply.hexdump'))
+        self.assertEqual(Status['error_code'], 0)
+        self.assertEqual(Status['command_type'], 2)
+        self.assertEqual(Status['row_kind'], 1)
+        self.assertEqual(Status['cursor'], 7)
+        self.assertEqual(Status['rowid'], 'AAAVqRAAEAAAACAAAA')
+        # The same row as the status's own fields name it.
+        self.assertEqual(
+            (Status['rowid_object'], Status['rowid_file'], Status['rowid_block']),
+            (0x15A91, 4, 0x80),
+        )
+
+    def test_a_block_reply_reads_its_prompt_and_out_values(self):
+        # 11.1's bind prompt is thin's at its widths, 22 bytes where 11.2's is
+        # 50, then a direction a bind (two OUTs), the values and the status.
+        Directions, Values, Rest, _ = decode_oci11_block(
+            _capture('oci111_block_reply.hexdump'), 2
+        )
+        self.assertEqual(Directions, [0x10, 0x10])
+        self.assertEqual(Values, [b'\xc1+', b'bound'])
+        self.assertEqual(decode_oci11_status(Rest)['error_code'], 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

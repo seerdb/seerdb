@@ -2443,7 +2443,7 @@ class Oci11Dialect(Oall8Dialect):
         return encode_9i_sql_text(sql)  # UTF-8, the session's charset
 
     def _close_frames(self, cursors: list[int]) -> bytes:
-        return encode_oci11_close_cursors(self._next_seq(), cursors)
+        return encode_oci11_close_cursors(self._next_seq(), cursors, self._fv)
 
     def _closing(self) -> bytes:
         # OCI 11.2 sends an application context's change ahead of the cursors'
