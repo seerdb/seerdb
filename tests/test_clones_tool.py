@@ -138,3 +138,16 @@ class TestTheCommand(unittest.TestCase):
                 )
             self.assertIn('1 groups, 1 extra copies', out.getvalue())
             self.assertIn('a.py:2-10 one', out.getvalue())
+
+
+class TestTheLibraryHasNoCopies(unittest.TestCase):
+    # seerdb/common and seerdb/client at zero (#3039): a copy there is folded,
+    # not let in. Tests and tools are left to judgement; seerdb/server isn't
+    # measured yet. Sync and async twins are exempt, as the tool has it.
+    def test_common_and_client(self):
+        root = os.path.normpath(os.path.join(os.path.dirname(__file__), '..'))
+        paths = [os.path.join(root, 'seerdb', part) for part in ('common', 'client')]
+        groups = clones.find(paths)
+        self.assertEqual(
+            [[str(place) for place in group.places] for group in groups], []
+        )
