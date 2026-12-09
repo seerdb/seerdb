@@ -11184,6 +11184,8 @@ def _oci_status_frame_prefix(
             'cursor_id': cursor_id,
             'statement_mark': 0x02 if row_producing else mark,
             'dml_mark': 0x01 if dml else 0,
+            'pair_count': 0,
+            'registration': 0,
         }
     )
 
@@ -13596,8 +13598,10 @@ OCI_NLS_KEYWORDS = {
 }
 
 
-# Where the session-state pairs sit in the DDL status frame below 11.2 (#2020).
-_OCI_DDL_SESSION_STATE_OFF = 29
+# Where the session-state pairs sit in the DDL status frame below 11.2 (#2020):
+# at its pair count, which they replace along with the registration
+# (_oci_session_pairs writes both again) (#3023).
+_OCI_DDL_SESSION_STATE_OFF = wire_schema.offset(_OCI_STATUS_FRAME, 'pair_count', _OCI)
 
 
 def _oci_session_pairs(pairs: list[tuple[int, str]], *, count_width: int) -> bytes:

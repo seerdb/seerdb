@@ -2338,7 +2338,9 @@ _OCI_OER: wire_schema.Schema = (
 # whose exact meaning is unpinned, carried from the capture: offset 11 is `0x02`
 # on a value/row-producing status (describe / outbind / DML / rows), `0x01` on
 # the no-row status and `0` on DDL; offset 15 is `0x01` on the DML status and
-# `0` otherwise.
+# `0` otherwise. It ends as _OCI11_RPA does with no pairs: a ub2 count of the
+# session's pairs, which a DDL status below 11.2 carries ahead of the ub4
+# registration (#2020, #3023).
 _OCI_STATUS_FRAME: wire_schema.Schema = (
     ('const', b'\x08\x06'),
     ('pad', 2),
@@ -2347,7 +2349,9 @@ _OCI_STATUS_FRAME: wire_schema.Schema = (
     ('u8', 'statement_mark'),
     ('pad', 3),
     ('u8', 'dml_mark'),
-    ('pad', 19),
+    ('pad', 13),
+    ('n2', 'pair_count'),
+    ('n4', 'registration'),
 )
 
 
