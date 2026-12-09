@@ -3226,8 +3226,10 @@ _XID_HEAD: wire_schema.Schema = (
 # thin 11.2 on 10.2 and 9.2 (#2691, PROTOCOL.md §28) and OCI 11.2 on 10g and
 # 11g:
 # - the switch's internal and external names are 11g's, not 10.2's or 9.2's
-#   (`has_names`). Thin sends their bytes behind the app value; seerdb sends
-#   none, and OCI's zero pointers and lengths are 32 bytes;
+#   (`has_names`). OCI's zero pointers and lengths are 32 bytes. Their bytes
+#   go behind the app value: as they are at 11g (`names_raw`), and from 12.1
+#   each that is present as a byte string, its length first (`names_counted`),
+#   which 12.1 to 23ai wait for; sent raw, the switch stalls (#3019);
 # - OCI writes four bytes no field is known for behind the switch's timeout,
 #   and behind a wide change of state's state;
 # - 9.2's change of state has no flags (`has_flags`).
@@ -3258,10 +3260,18 @@ _TPC_SWITCH: wire_schema.Schema = (
     ('n4', 'app_value'),
     (
         'when',
-        'has_names',
+        'names_raw',
         (
             ('bytes', 'internal_name', 'internal_name_length'),
             ('bytes', 'external_name', 'external_name_length'),
+        ),
+    ),
+    (
+        'when',
+        'names_counted',
+        (
+            ('when', 'internal_name_present', (('value', 'internal_name'),)),
+            ('when', 'external_name_present', (('value', 'external_name'),)),
         ),
     ),
 )

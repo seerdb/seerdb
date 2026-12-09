@@ -9173,9 +9173,7 @@ def parse_tpc_switch(body: bytes, field_version: int) -> tuple[int, int, int, by
     the id is the xid's gtrid (empty for a suspend, which sends no xid)."""
     Token = _DECODE_FIELD_VERSION.set(field_version)
     try:
-        Fields, _ = _TPC_SWITCH_FROM_THIN(
-            body, {'has_names': field_version >= FIELD_VERSION_11_1}
-        )
+        Fields, _ = _TPC_SWITCH_FROM_THIN(body, _tpc_names_form(field_version))
     finally:
         _DECODE_FIELD_VERSION.reset(Token)
     xid = Fields['xid'] if Fields['xid_present'] else b''
@@ -21799,21 +21797,41 @@ def _tpc_fields(Seq: int, Operation: int, Xid, Context: bytes | None) -> dict:
 _TPC_SWITCH_NAMES_11_1 = (b'seerdb', b'seerdb_1')
 
 
+def _tpc_names_form(FieldVersion: int, Oci: bool = False) -> dict:
+    # How a switch at `FieldVersion` carries the names: not at all below 11.1
+    # (#2691), and each as a byte string from 12.1 (#3019). At 11g thin sends
+    # their bytes as they are, but OCI 11.2 counts each even to an 11.2 server
+    # (`09 INTNAME_I 09 EXTNAME_E`, captured); a raw name there stalls the
+    # switch, the server never answering.
+    Counted = FieldVersion >= (FIELD_VERSION_11_1 if Oci else FIELD_VERSION_12_1)
+    return {
+        'has_names': FieldVersion >= FIELD_VERSION_11_1,
+        'names_raw': FieldVersion >= FIELD_VERSION_11_1 and not Counted,
+        'names_counted': Counted,
+    }
+
+
 def _tpc_names(
-    FieldVersion: int, InternalName: bytes | None, ExternalName: bytes | None
+    FieldVersion: int,
+    InternalName: bytes | None,
+    ExternalName: bytes | None,
+    Oci: bool = False,
 ) -> dict:
     # A switch's internal and external names: 11g's fields, absent from 10.2
-    # and 9.2 (#2691), and required by 11.1.
+    # and 9.2 (#2691), and required by 11.1. OCI's length ahead of each is the
+    # name's in the worst case, three bytes a byte, as in its end-to-end call;
+    # the counted name itself carries its own (captured, #3019).
     if FieldVersion == FIELD_VERSION_11_1:
         InternalName = InternalName or _TPC_SWITCH_NAMES_11_1[0]
         ExternalName = ExternalName or _TPC_SWITCH_NAMES_11_1[1]
+    Scale = 3 if Oci else 1
     return {
-        'has_names': FieldVersion >= FIELD_VERSION_11_1,
+        **_tpc_names_form(FieldVersion, Oci),
         'internal_name_present': bool(InternalName),
-        'internal_name_length': len(InternalName or b''),
+        'internal_name_length': len(InternalName or b'') * Scale,
         'internal_name': InternalName or b'',
         'external_name_present': bool(ExternalName),
-        'external_name_length': len(ExternalName or b''),
+        'external_name_length': len(ExternalName or b'') * Scale,
         'external_name': ExternalName or b'',
     }
 
@@ -21831,13 +21849,15 @@ def encode_oci11_tpc_switch(
     Timeout: int,
     Context: bytes | None,
     FieldVersion: int = FIELD_VERSION_11_2,
+    InternalName: bytes | None = None,
+    ExternalName: bytes | None = None,
 ) -> bytes:
     """Start, resume or detach a global transaction branch on a native 10g or
-    11g session."""
+    11g session, with the names from 11.1 (#3019)."""
     return _TPC_SWITCH_OCI_WIDE(
         {
             **_oci11_tpc_fields(Seq, Operation, Xid, Context),
-            **_tpc_names(FieldVersion, None, None),
+            **_tpc_names(FieldVersion, InternalName, ExternalName, Oci=True),
             'flags': Flags,
             'timeout': Timeout,
             'app_value_present': True,

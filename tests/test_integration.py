@@ -40,6 +40,7 @@ from typing import Any, NamedTuple
 import seerdb
 from seerdb.common.tns_consts import (
     FIELD_VERSION_10_2,
+    FIELD_VERSION_11_1,
     FIELD_VERSION_11_2,
     FIELD_VERSION_12_1,
     FIELD_VERSION_12_2,
@@ -8162,6 +8163,42 @@ class TpcIntegration(_ThrottleRetry, unittest.TestCase):
             xid = self._prepare(conn, 'whole', 1)
             conn.tpc_commit(xid)
         self.assertEqual(self._rows(), [1])
+
+    @_requires(_TPC)
+    def test_a_branch_with_names_prepares_and_commits(self):
+        # The names go with each switch from 11.1: as they are at 11g, each as
+        # a byte string from 12.1, where 18c to 23ai wait for that and stalled
+        # on them raw, as python-oracledb sends them (#3019). 10.2 and below
+        # have no field for them.
+        with self._connect() as conn:
+            conn.internal_name = 'seerdb_internal'
+            conn.external_name = 'seerdb_ext'
+            xid = self._prepare(conn, 'named', 1)
+            conn.tpc_commit(xid)
+            self.assertEqual(
+                (conn.internal_name, conn.external_name),
+                ('seerdb_internal', 'seerdb_ext'),
+            )
+        self.assertEqual(self._rows(), [1])
+
+    @_requires(_TPC)
+    def test_11_1_reads_the_internal_name_it_is_sent(self):
+        # 11.1 alone checks a name's length, so it shows the switch carries
+        # the caller's: an internal name past 16 bytes is refused, ORA-00162
+        # "external dbid length", as for OCI's OCI_ATTR_INTERNAL_NAME (#3019).
+        from seerdb.common.exceptions import DatabaseError
+
+        with self._connect() as conn:
+            if _sql_fv(conn) != FIELD_VERSION_11_1:
+                self.skipTest('only 11.1 checks the names')
+            conn.internal_name = 'i' * 17
+            xid = _tpc_xid('long-name')
+            with self.assertRaisesRegex(DatabaseError, 'ORA-00162'):
+                conn.tpc_begin(xid)
+            conn.internal_name = 'i' * 16
+            conn.tpc_begin(xid)
+            conn.tpc_end(xid)
+            conn.tpc_rollback(xid)
 
     @_requires(_TPC)
     def test_a_branch_prepares_and_rolls_back(self):

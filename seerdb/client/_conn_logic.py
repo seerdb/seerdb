@@ -698,6 +698,11 @@ class _ConnectionLogic:
         self._session_keywords: dict[int, str | bytes | None] = {}
         # The logical transaction id the server last reported (#2650).
         self._ltxid = b''
+        # The names a two-phase commit branch is logged with (#3019).
+        self._tpc_names: dict[str, str | None] = {
+            'internal_name': None,
+            'external_name': None,
+        }
         # Whether a DRCP pooled server has answered (#2544), which a release
         # is sent only to.
         self._pooled_server = False
@@ -1605,6 +1610,54 @@ class _ConnectionLogic:
         if self.conn_state != CONN_STATE_AUTHENTICATED:
             raise InterfaceError('ltxid needs an open connection')
         return self._ltxid
+
+    @property
+    def internal_name(self) -> str | None:
+        """The internal database name a two-phase commit branch is logged
+        with, sent with each switch of a branch from Oracle 11.1 on; ``None``
+        until set. As python-oracledb's (#3019). InterfaceError on a connection
+        that isn't open."""
+        return self._tpc_name('internal_name')
+
+    @internal_name.setter
+    def internal_name(self, value: str | None) -> None:
+        self._set_tpc_name('internal_name', value)
+
+    @property
+    def external_name(self) -> str | None:
+        """The external database id a two-phase commit branch is logged with,
+        sent with each switch of a branch from Oracle 11.1 on; ``None`` until
+        set. As python-oracledb's (#3019). InterfaceError on a connection that
+        isn't open."""
+        return self._tpc_name('external_name')
+
+    @external_name.setter
+    def external_name(self, value: str | None) -> None:
+        self._set_tpc_name('external_name', value)
+
+    def _tpc_name(self, attribute: str) -> str | None:
+        if self.conn_state != CONN_STATE_AUTHENTICATED:
+            raise InterfaceError(f'{attribute} needs an open connection')
+        return self._tpc_names[attribute]
+
+    def _set_tpc_name(self, attribute: str, value: str | None) -> None:
+        # Their lengths are the server's to check: 11.1 refuses an internal
+        # name past 16 bytes at the switch (ORA-00162, which calls it the
+        # external dbid, to OCI too), 11.2 to 23ai take any.
+        if self.conn_state != CONN_STATE_AUTHENTICATED:
+            raise InterfaceError(f'{attribute} needs an open connection')
+        if value is not None and not isinstance(value, str):
+            raise TypeError(f'{attribute} must be a str or None')
+        self._tpc_names[attribute] = value
+
+    def _tpc_switch_names(self) -> tuple[bytes | None, bytes | None]:
+        # The names a branch switch carries, as python-oracledb encodes them.
+        Internal = self._tpc_names['internal_name']
+        External = self._tpc_names['external_name']
+        return (
+            None if Internal is None else Internal.encode(),
+            None if External is None else External.encode(),
+        )
 
     def _require_txn_priority(self) -> None:
         if not self._supports_txn_priority():

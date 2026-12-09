@@ -10056,6 +10056,30 @@ serve a client that can't send the native form there.
   [0]`). With no thin reference, seerdb raises NotSupportedError. A heuristically
   completed branch is cleared with `DBMS_TRANSACTION.PURGE_LOST_DB_ENTRY`.
 
+**The switch's internal and external names (#3019, measured 2026-12-09).** A
+connection's `internal_name` and `external_name` go in every switch from 11.1
+on, sessionless ones included, the internal one first, as OCI 11.2 sends
+`OCI_ATTR_INTERNAL_NAME` and `OCI_ATTR_EXTERNAL_NAME`. Each pointer and its ub4
+length are written whether or not the name is set. Behind the application value:
+- at 11.1 and 11.2 in thin, each name's bytes as they are, as JDBC thin 11.2
+  sends its own (`jdbc_ttc_impl`, `jdbc_1`);
+- from 12.1 in thin, each name that is set as a byte string, its length first
+  (`0f` then 15 bytes). 23ai at field versions 12.1, 12.2, 18c and 19c, 18c and
+  21c answer that at once. Sent as they are, the names stall the switch: the
+  server never replies. python-oracledb 26.2 thin sends
+  them that way, so a switch from it with the names set stalls on 12.1 and later;
+- OCI 11.2 writes each as a byte string even to 11.2, in its own dialect, and
+  the ub4 length ahead of it as the name's in the worst case, three bytes a byte
+  (`1b` for a 9-byte name, then `09` and the name). 11.2 doesn't answer a
+  native switch whose names are sent as they are.
+
+Only 11.1 checks their lengths: an internal name past 16 bytes is refused with
+ORA-00162, "external dbid length *n* is greater than maximum (16)", to OCI
+too. An external name of 200 bytes is refused with ORA-00163, "internal
+database name length 200 is greater than maximum (64)", though one of 65 went
+through. 11.2 to 23ai took 65 bytes of either. With neither set, 11.1 refuses a switch,
+so seerdb sends `seerdb` and `seerdb_1` there (#3011).
+
 ## 29. Advanced Queuing (#128)
 
 Enqueue/dequeue via `connection.queue(name[, payload_type])` →

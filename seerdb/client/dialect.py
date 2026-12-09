@@ -1270,8 +1270,9 @@ class Oall8Dialect:
             raise connection_closed(f'{self._wire} two-phase commit call')
         return received[1]
 
-    def tpc_switch(self, operation, xid, flags, timeout, context):
-        # Start or detach a branch; returns the server's context.
+    def tpc_switch(self, operation, xid, flags, timeout, context, names=(None, None)):
+        # Start or detach a branch; returns the server's context. 9.2's and
+        # 8i's switch has no field for the names (#2691).
         reply = yield from self._tpc_call(
             self._closing()
             + encode_pre10_tpc_switch(
@@ -2977,11 +2978,19 @@ class Oci11Dialect(Oall8Dialect):
         status = self._status(rest)
         return (status.get('error_code', 0), status.get('message'))
 
-    def tpc_switch(self, operation, xid, flags, timeout, context):
+    def tpc_switch(self, operation, xid, flags, timeout, context, names=(None, None)):
         # Start, resume or detach a branch (#131); returns the server's context.
+        # `names` are the internal and external names, sent from 11.1 (#3019).
         reply = yield from self._tpc_call(
             encode_oci11_tpc_switch(
-                self._next_seq(), operation, xid, flags, timeout, context, self._fv
+                self._next_seq(),
+                operation,
+                xid,
+                flags,
+                timeout,
+                context,
+                self._fv,
+                *names,
             )
         )
         (returned, rest) = decode_oci11_tpc_context(reply)

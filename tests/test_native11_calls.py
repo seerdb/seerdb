@@ -1919,6 +1919,27 @@ class Native11TpcTest(_At11g):
             encode_oci11_tpc_switch(Captured[2], 1, self.XID, 1, 60, None), Captured
         )
 
+    def test_a_start_with_names_counts_them_as_oci_11_2_does(self):
+        # Even to 11.2, where thin sends the names' bytes as they are, OCI
+        # counts each; 11.2 never answers them raw (#3019).
+        from seerdb.common.tns import encode_oci11_tpc_switch
+
+        Captured = _capture('oci11_tpc_start_names.hexdump')
+        self.assertTrue(Captured.endswith(b'\x09INTNAME_I\x09EXTNAME_E'))
+        self.assertEqual(
+            encode_oci11_tpc_switch(
+                Captured[2],
+                1,
+                (1518, b'tpcnames-gtrid', b'bq'),
+                1,
+                60,
+                None,
+                InternalName=b'INTNAME_I',
+                ExternalName=b'EXTNAME_E',
+            ),
+            Captured,
+        )
+
     def test_a_detach_carries_the_context(self):
         from seerdb.common.tns import encode_oci11_tpc_switch
 

@@ -1922,7 +1922,12 @@ class AsyncOracleConnect(_ConnectionLogic):
                 'bytes | None',
                 await self._drive(
                     self._dialect.tpc_switch(
-                        TNS_TPC_TXN_START, xid, flags, timeout, None
+                        TNS_TPC_TXN_START,
+                        xid,
+                        flags,
+                        timeout,
+                        None,
+                        self._tpc_switch_names(),
                     )
                 ),
             )
@@ -1935,6 +1940,8 @@ class AsyncOracleConnect(_ConnectionLogic):
             flags,
             timeout,
             None,
+            0,
+            *self._tpc_switch_names(),
         )
         self._transaction_context = _decode_tpc_context(await self._tpc_request(Data))
 
@@ -1942,7 +1949,12 @@ class AsyncOracleConnect(_ConnectionLogic):
         if dialect_tpc(self._dialect):
             await self._drive(
                 self._dialect.tpc_switch(
-                    TNS_TPC_TXN_DETACH, xid, flags, 0, self._transaction_context
+                    TNS_TPC_TXN_DETACH,
+                    xid,
+                    flags,
+                    0,
+                    self._transaction_context,
+                    self._tpc_switch_names(),
                 )
             )
             self._transaction_context = None
@@ -1955,6 +1967,8 @@ class AsyncOracleConnect(_ConnectionLogic):
             flags,
             0,
             self._transaction_context,
+            0,
+            *self._tpc_switch_names(),
         )
         await self._tpc_request(Data)
         self._transaction_context = None
@@ -2099,7 +2113,15 @@ class AsyncOracleConnect(_ConnectionLogic):
         if transaction_id is not None:
             xid = Xid(TNS_TPC_SESSIONLESS_FORMAT_ID, transaction_id, b'')
         Data = encode_tpc_switch(
-            self._next_seq(), self.field_version, operation, xid, flags, timeout, None
+            self._next_seq(),
+            self.field_version,
+            operation,
+            xid,
+            flags,
+            timeout,
+            None,
+            0,
+            *self._tpc_switch_names(),
         )
         await self._tpc_request(Data)
 
