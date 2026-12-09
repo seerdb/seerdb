@@ -125,6 +125,7 @@ PAIRS: dict[str, dict[str, str]] = {
         '_handle_response': 'e3b0c44298fc',
         '_handle_rpa': '5fd1c5f92481',
         '_kerberos_rounds': 'b4548e0227b0',
+        '_login_once': 'e3b0c44298fc',
         '_ltz_load': 'e3b0c44298fc',
         '_negotiate_ano': '53a229a50e07',
         '_negotiate_capabilities': 'dcfbe09b7426',

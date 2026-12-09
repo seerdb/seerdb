@@ -531,6 +531,14 @@ class AsyncOracleConnect(_ConnectionLogic):
         self._redirects = 0
         await self._open_transport()
         try:
+            await self._login_once()
+        except BaseException:
+            # See the sync twin: a failed login closes its socket.
+            await self.disconnect()
+            raise
+
+    async def _login_once(self) -> None:
+        try:
             result = await self.handle_login()
         except ConnectionError as Exc:
             # See the sync twin (#805).
