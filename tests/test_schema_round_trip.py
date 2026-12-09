@@ -144,7 +144,7 @@ class _Values:
     def fill(self, schema: wire_schema.Schema, values: dict[str, Any]) -> None:
         for field in schema:
             kind = field[0]
-            if kind in ('const', 'pad'):
+            if kind in ('const', 'pad', 'n8_rest'):
                 continue
             if kind == 'only':
                 if _in_dialect(field[1], self.codec_name):
@@ -260,7 +260,7 @@ def _carried(schema: wire_schema.Schema) -> set[str]:
     for field in schema:
         if field[0] in ('when', 'only'):
             names |= _carried(field[2])
-        elif field[0] not in ('const', 'pad', 'each'):
+        elif field[0] not in ('const', 'pad', 'n8_rest', 'each'):
             names.add(field[1])
     return names
 
@@ -289,7 +289,7 @@ def _given_flags(schema: wire_schema.Schema, codec_name: str) -> set[str]:
                     walk(field[2])
             elif field[0] == 'each':
                 walk(field[3])
-            elif field[0] not in ('const', 'pad'):
+            elif field[0] not in ('const', 'pad', 'n8_rest'):
                 carried.add(field[1])
 
     walk(schema)

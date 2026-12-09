@@ -1367,6 +1367,31 @@ Only per-database identifiers differ: LOB locators and type OIDs. Both forms
 write to a persistent LOB, the converted one with the amount 10g needs
 (§14.2, #2803).
 
+#### 4.1.6 The native form on 11.1 (client side, #3027)
+
+Oracle 11.1 (field version 5) doesn't take the native form's data-type request
+as 10g and 11.2 do. Measured with sqlplus 11.2 against 11.1.0.6, through its
+DRCP pool and to a dedicated server, the same session also run against 11.2
+and the two compared message by message:
+
+- **The data-type request carries the type table.** The client's runtime
+  capabilities offer to leave the table out with bit `0x02` at index 6, and
+  11.1's own vector lacks it (`… 18 00 01` against 11.2's `… 18 00 03`). So
+  sqlplus sends 11.1 the 67 bytes it sends 10g, then its full type table:
+  2590 bytes of big-endian `ub2` entries in the shapes of §4.2's single-byte
+  table, ending at a zero `ub2` (`_DTY_OCI111_ENTRIES`). 11.1 echoes it back in
+  a 2478-byte reply. Sent no table, 11.1 waits for one and the login times out.
+- **After the table, a pointer is one byte and a ub8 count four.** The server
+  answers in the representations the table negotiates. sqlplus's OSESSKEY to
+  11.1 is the one it sends 11.2 with its four pointers `01` rather than
+  `fe ff ff ff ff ff ff ff`, and its pair count in 4 bytes rather than 8: the
+  widths 8i has (`_O8iCodec`). seerdb writes 11.1's messages with `_O111Codec`,
+  OCI's primitives with those two widths, which the schemas' OCI fields
+  otherwise keep. The OCI count's unset high half is an `n8_rest` field.
+
+The login runs so. The calls after it are measured from the same captures, one
+at a time; until each is, a native session to 11.1 is refused.
+
 ### 4.2 Data Type Negotiation (TTI_DTY)
 
 TTI_DTY (message type `2`, `TNS_MSG_TYPE_DATA_TYPES`) advertises the client's

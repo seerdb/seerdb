@@ -44,6 +44,9 @@ A schema is a tuple of fields:
   ``00`` -- as in a TTI_PRO banner; the bytes must not contain a ``00``;
 - ``('pad', size)``: ``size`` bytes no field is known for, zero when written
   and passed over when read;
+- ``('n8_rest',)``: what a count a 64-bit client writes as a ub8 has past
+  its low ub4, which it leaves unset: the codec's ``n8`` width less 4
+  bytes, zero when written and passed over when read;
 - ``('derive', name, function)``: no bytes; reading sets ``name`` to
   ``function(values)`` of the fields read so far, for a ``when`` to test;
 - ``('raw', name)``: bytes already encoded, written as they are; a schema
@@ -118,6 +121,13 @@ class Codec(Protocol):
     def read_n1(self, data: bytes) -> tuple[int, bytes]: ...
 
 
+def _n8_rest(codec: Codec | None) -> int:
+    # An n8_rest field's width in ``codec``: its ub8's less the low ub4.
+    if codec is None:
+        raise ValueError('an n8_rest field has no size without a codec')
+    return len(codec.n8(0)) - 4
+
+
 def _encode_part(field: tuple[Any, ...], codec: Codec) -> Callable[[dict], bytes]:
     kind = field[0]
     if kind == 'const':
@@ -141,6 +151,9 @@ def _encode_part(field: tuple[Any, ...], codec: Codec) -> Callable[[dict], bytes
     if kind == 'pad':
         zeros = bytes(field[1])
         return lambda values: zeros
+    if kind == 'n8_rest':
+        rest = bytes(_n8_rest(codec))
+        return lambda values: rest
     if kind == 'derive':
         return lambda values: b''
     if kind in _PRIMITIVES:
@@ -229,8 +242,8 @@ def _decode_part(field: tuple[Any, ...], codec: Codec) -> _Step:
             raise IndexError('cstr: no terminating NUL')
 
         return cstr
-    if kind == 'pad':
-        size = field[1]
+    if kind in ('pad', 'n8_rest'):
+        size = field[1] if kind == 'pad' else _n8_rest(codec)
 
         def pad(data: memoryview, values: dict, given: Any) -> memoryview:
             if len(data) < size:
@@ -389,6 +402,8 @@ def fixed_size(schema: Schema, codec: Codec | None = None) -> int:
             size += len(field[1])
         elif kind == 'pad':
             size += field[1]
+        elif kind == 'n8_rest':
+            size += _n8_rest(codec)
         elif kind == 'bytes' and isinstance(field[2], int):
             size += field[2]
         elif kind != 'derive':
@@ -404,6 +419,9 @@ def offset(schema: Schema, name: str, codec: Codec | None = None) -> int:
     one before it has no fixed size."""
     for at, field in enumerate(schema):
         # A `when` names the field it tests, not one of its own.
-        if field[0] not in ('const', 'pad', 'when', 'only') and field[1] == name:
+        if (
+            field[0] not in ('const', 'pad', 'n8_rest', 'when', 'only')
+            and field[1] == name
+        ):
             return fixed_size(schema[:at], codec)
     raise ValueError(f'no field {name!r}')
