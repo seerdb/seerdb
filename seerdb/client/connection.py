@@ -1089,6 +1089,18 @@ class OracleConnect(_ConnectionLogic):
         self._redirects = 0
         self._open_transport()
         try:
+            self._login_once()
+        except BaseException:
+            # A failed login closes its socket before raising. Left open, it
+            # lived as long as the caller kept the exception: a session the
+            # server held for nothing, and on a DRCP pool a pooled server
+            # taken from the pool, so the next pooled connects waited out the
+            # connect timeout.
+            self.disconnect()
+            raise
+
+    def _login_once(self) -> None:
+        try:
             result = self.handle_login()
         except ConnectionError as Exc:
             # A reset or broken pipe mid-handshake is the same failure as a

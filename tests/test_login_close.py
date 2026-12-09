@@ -9,10 +9,12 @@
 # the first statement instead, blaming that statement rather than the login that
 # had actually failed -- which is how it cost a long diagnosis during #790.
 
+import asyncio
 import socket
 import struct
 import threading
 import unittest
+from unittest import mock
 
 import seerdb
 from seerdb.common.exceptions import OperationalError
@@ -108,3 +110,95 @@ class TestServerClosesDuringLogin(unittest.TestCase):
                 self.fail('connect() returned a connection to a closed socket')
         self.assertIn('closed the connection', Message)
         self.assertNotIn('DML', Message)
+
+
+class _HoldingListener:
+    """Accepts one connection and holds it, recording whether the client closes
+    it before the test's deadline."""
+
+    def __init__(self) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.bind(('127.0.0.1', 0))
+        self._sock.listen(1)
+        self.port = self._sock.getsockname()[1]
+        self.closed = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        (conn, _addr) = self._sock.accept()
+        conn.settimeout(5)
+        with conn:
+            try:
+                while conn.recv(4096):
+                    continue
+                self.closed.set()
+            except OSError:
+                # Timed out: the client kept the socket open, which is what
+                # the test reports by leaving `closed` unset.
+                pass
+
+    def stop(self) -> None:
+        self._sock.close()
+        self._thread.join(timeout=6)
+
+    def kwargs(self) -> dict:
+        return dict(
+            host='127.0.0.1',
+            port=self.port,
+            service_name='XE',
+            user='pyo',
+            password='pyo123',
+        )
+
+
+class TestAFailedLoginClosesItsSocket(unittest.TestCase):
+    # A login that fails after the TCP connect closes the socket before raising.
+    # Left open, it lived as long as the caller kept the exception, and on a
+    # DRCP pool held a pooled server, so the next pooled connects timed out.
+
+    def test_sync(self):
+        from seerdb.client.connection import OracleConnect
+
+        def refuse(_self):
+            raise seerdb.DatabaseError('refused by the test')
+
+        Listener = _HoldingListener()
+        Held: BaseException | None = None
+        try:
+            with mock.patch.object(OracleConnect, 'handle_login', refuse):
+                try:
+                    seerdb.connect(**Listener.kwargs())
+                except seerdb.DatabaseError as Exc:
+                    # Kept with its traceback, as a caller's handler keeps it:
+                    # the traceback holds the connection, so its socket is not
+                    # closed by the garbage collector either.
+                    Held = Exc
+            self.assertIsNotNone(Held)
+            self.assertTrue(Listener.closed.wait(3))
+        finally:
+            Listener.stop()
+
+    def test_async(self):
+        from seerdb.client.aconnection import AsyncOracleConnect
+
+        async def refuse(_self):
+            raise seerdb.DatabaseError('refused by the test')
+
+        async def run(Listener) -> bool:
+            Held: BaseException | None = None
+            with mock.patch.object(AsyncOracleConnect, 'handle_login', refuse):
+                try:
+                    await seerdb.connect_async(**Listener.kwargs())
+                except seerdb.DatabaseError as Exc:
+                    Held = Exc  # see test_sync
+            self.assertIsNotNone(Held)
+            # Asked while the loop still runs, so nothing has closed it on exit.
+            Loop = asyncio.get_running_loop()
+            return await Loop.run_in_executor(None, Listener.closed.wait, 3)
+
+        Listener = _HoldingListener()
+        try:
+            self.assertTrue(asyncio.run(run(Listener)))
+        finally:
+            Listener.stop()
