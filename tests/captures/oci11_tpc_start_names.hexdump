@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Peter Lemenkov <lemenkov@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# OCI 11.2's OCITransStart of a new branch with OCI_ATTR_INTERNAL_NAME
+# 'INTNAME_I' and OCI_ATTR_EXTERNAL_NAME 'EXTNAME_E' set on the server handle,
+# to Oracle 11g XE 11.2.0.2, the piggyback ahead of it left out (#3019).
+# Captured 2026-12-09 through tools/capture_proxy.py: an OCI 11.2 program
+# (instant client 11.2, x86-64 Linux; an XID of format 1518, gtrid
+# 'tpcnames-gtrid', bqual 'bq'). Each name ends the call counted, its length
+# first, as 12.1 on want them from thin too. The TTC payload, without the
+# packet's header, as `hexdump -C` output; the offset column and the |ascii|
+# gutter are ignored by tests.replay.parse_hexdump.
+00000000  03 67 05 01 00 00 00 00  00 00 00 00 00 00 00 00  |.g..............|
+00000010  00 00 00 00 00 00 00 ee  05 00 00 0e 00 00 00 02  |................|
+00000020  00 00 00 fe ff ff ff ff  ff ff ff 80 00 00 00 01  |................|
+00000030  00 00 00 3c 00 00 00 00  00 00 00 fe ff ff ff ff  |...<............|
+00000040  ff ff ff fe ff ff ff ff  ff ff ff fe ff ff ff ff  |................|
+00000050  ff ff ff fe ff ff ff ff  ff ff ff 1b 00 00 00 00  |................|
+00000060  00 00 00 fe ff ff ff ff  ff ff ff 1b 00 00 00 00  |................|
+00000070  00 00 00 74 70 63 6e 61  6d 65 73 2d 67 74 72 69  |...tpcnames-gtri|
+00000080  64 62 71 00 00 00 00 00  00 00 00 00 00 00 00 00  |dbq.............|
+00000090  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+000000a0  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+000000b0  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+000000c0  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+000000d0  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+000000e0  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+000000f0  00 00 00 00 00 00 00 09  49 4e 54 4e 41 4d 45 5f  |........INTNAME_|
+00000100  49 09 45 58 54 4e 41 4d  45 5f 45                 |I.EXTNAME_E|
+0000010b

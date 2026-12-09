@@ -5,10 +5,19 @@
 # change-state request encoders, and the response decoders. The full
 # begin/prepare/commit/rollback flow is covered live on 21c/23ai.
 
+import asyncio
 import itertools
 import unittest
 
-from seerdb.client.connection import Xid, _decode_tpc_context, _decode_tpc_state
+from seerdb.client.aconnection import AsyncOracleConnect
+from seerdb.client.connection import (
+    OracleConnect,
+    Xid,
+    _decode_tpc_context,
+    _decode_tpc_state,
+)
+from seerdb.common import tns
+from seerdb.common.exceptions import InterfaceError
 from seerdb.common.tns import (
     _DECODE_FIELD_VERSION,
     _ENCODE_FIELD_VERSION,
@@ -18,6 +27,7 @@ from seerdb.common.tns import (
     encode_tpc_switch,
 )
 from seerdb.common.tns_consts import (
+    CONN_STATE_AUTHENTICATED,
     FIELD_VERSION_9_2,
     FIELD_VERSION_10_2,
     FIELD_VERSION_11_2,
@@ -194,7 +204,7 @@ class TestTheCallsReadBack(unittest.TestCase):
             return decode(
                 data,
                 {
-                    'has_names': fv >= FIELD_VERSION_11_2,
+                    **tns._tpc_names_form(fv),
                     'has_flags': fv >= FIELD_VERSION_10_2,
                 },
             )
@@ -235,6 +245,38 @@ class TestTheCallsReadBack(unittest.TestCase):
                 else:
                     self.assertNotIn(b'INAME', data)
 
+    def test_a_switch_counts_its_names_from_12_1(self):
+        # 11g takes the names' bytes as they are; 12.1 to 23ai wait for each as
+        # a byte string, its length first, and stall on them raw: the bytes
+        # below are a begin 23ai answered at 12.1, 18c and 19c (#3019).
+        xid = Xid(0x5EE, b'tpcnames-gtrid', b'bq')
+        names = (b'seerdb_internal', b'seerdb_ext')
+        for fv, tail in (
+            (FIELD_VERSION_11_2, b'seerdb_internalseerdb_ext'),
+            (FIELD_VERSION_12_1, b'\x0fseerdb_internal\x0aseerdb_ext'),
+            (FIELD_VERSION_23_4, b'\x0fseerdb_internal\x0aseerdb_ext'),
+        ):
+            with self.subTest(fv=fv):
+                data = encode_tpc_switch(
+                    3, fv, TNS_TPC_TXN_START, xid, 1, 0, None, 0, *names
+                )
+                self.assertTrue(data.endswith(bytes(128 - 16) + b'\x00' + tail))
+                fields, rest = self._read(_TPC_SWITCH_FROM_THIN, data, fv)
+                self.assertEqual(rest, b'')
+                self.assertEqual(
+                    (fields['internal_name'], fields['external_name']), names
+                )
+
+    def test_a_switch_with_one_name_counts_only_that_one(self):
+        xid = Xid(1, b'g', b'b')
+        data = encode_tpc_switch(
+            3, FIELD_VERSION_23_4, TNS_TPC_TXN_START, xid, 1, 0, None, 0, None, b'EXT'
+        )
+        self.assertTrue(data.endswith(b'\x00\x03EXT'))
+        fields, rest = self._read(_TPC_SWITCH_FROM_THIN, data, FIELD_VERSION_23_4)
+        self.assertEqual((rest, fields['external_name']), (b'', b'EXT'))
+        self.assertFalse(fields['internal_name_present'])
+
     def test_a_change_of_state(self):
         xid = Xid(9, b'g1', b'b1')
         for fv in self.VERSIONS:
@@ -249,3 +291,99 @@ class TestTheCallsReadBack(unittest.TestCase):
                 self.assertEqual(
                     fields.get('flags'), 2 if fv >= FIELD_VERSION_10_2 else None
                 )
+
+
+class _Sent(Exception):
+    """Raised by a stub request to stop a call once its message is captured."""
+
+
+def _open(cls):
+    # A connection that reads as open, with no socket behind it.
+    conn = cls()
+    conn.conn_state = CONN_STATE_AUTHENTICATED
+    return conn
+
+
+class TestTheNamesAttributes(unittest.TestCase):
+    """internal_name / external_name, read-write as python-oracledb's (#3019)."""
+
+    def test_unset_until_set(self):
+        for cls in (OracleConnect, AsyncOracleConnect):
+            with self.subTest(cls=cls.__name__):
+                conn = _open(cls)
+                self.assertEqual((conn.internal_name, conn.external_name), (None, None))
+                conn.internal_name = 'seerdb_internal'
+                conn.external_name = 'seerdb_ext'
+                self.assertEqual(
+                    (conn.internal_name, conn.external_name),
+                    ('seerdb_internal', 'seerdb_ext'),
+                )
+                conn.internal_name = None
+                self.assertIsNone(conn.internal_name)
+
+    def test_a_name_is_a_str(self):
+        conn = _open(OracleConnect)
+        with self.assertRaises(TypeError):
+            conn.internal_name = b'bytes'  # type: ignore[assignment]
+
+    def test_a_closed_connection_raises(self):
+        conn = OracleConnect()
+        for name in ('internal_name', 'external_name'):
+            with self.subTest(name=name):
+                with self.assertRaises(InterfaceError):
+                    getattr(conn, name)
+                with self.assertRaises(InterfaceError):
+                    setattr(conn, name, 'x')
+
+    def _switch(self, conn, fv):
+        sent = []
+
+        def request(data):
+            sent.append(data)
+            raise _Sent
+
+        conn._server_below_10_2 = lambda: False
+        conn._tpc_field_version = lambda: fv
+        conn._next_seq = lambda: 3
+        conn._tpc_request = request
+        return sent
+
+    def test_begin_and_end_send_them(self):
+        xid = Xid(0x5EE, b'tpcnames-gtrid', b'bq')
+        for fv, tail in (
+            (FIELD_VERSION_11_2, b'seerdb_internalseerdb_ext'),
+            (FIELD_VERSION_23_4, b'\x0fseerdb_internal\x0aseerdb_ext'),
+        ):
+            with self.subTest(fv=fv):
+                conn = _open(OracleConnect)
+                conn.internal_name = 'seerdb_internal'
+                conn.external_name = 'seerdb_ext'
+                sent = self._switch(conn, fv)
+                for call in (conn.tpc_begin, conn.tpc_end):
+                    with self.assertRaises(_Sent):
+                        call(xid)
+                self.assertEqual(len(sent), 2)
+                self.assertTrue(all(data.endswith(tail) for data in sent))
+
+    def test_the_async_begin_sends_them(self):
+        xid = Xid(0x5EE, b'tpcnames-gtrid', b'bq')
+        conn = _open(AsyncOracleConnect)
+        conn.internal_name = 'seerdb_internal'
+        conn.external_name = 'seerdb_ext'
+        sent = self._switch(conn, FIELD_VERSION_23_4)
+
+        async def request(data):
+            sent.append(data)
+            raise _Sent
+
+        conn._tpc_request = request
+        with self.assertRaises(_Sent):
+            asyncio.run(conn.tpc_begin(xid))
+        self.assertTrue(sent[0].endswith(b'\x0fseerdb_internal\x0aseerdb_ext'))
+
+    def test_without_names_none_are_sent(self):
+        conn = _open(OracleConnect)
+        sent = self._switch(conn, FIELD_VERSION_23_4)
+        with self.assertRaises(_Sent):
+            conn.tpc_begin(Xid(1, b'g', b'b'))
+        self.assertTrue(sent[0].endswith(bytes(128 - 2) + b'\x00'))
