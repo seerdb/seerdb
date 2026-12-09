@@ -693,3 +693,41 @@ def test_fixed_size_is_what_both_dialects_write() -> None:
 def test_fixed_size_refuses_a_field_whose_size_varies(field: tuple) -> None:
     with pytest.raises(ValueError, match=repr(field[0])):
         wire_schema.fixed_size((('u8', 'a'), field))
+
+
+_COUNTED: wire_schema.Schema = (
+    ('const', b'\x03\x60'),
+    ('ptr', 'p'),
+    ('n4', 'a'),
+    ('wn4', 'b'),
+    ('n8', 'c'),
+    ('when', 'p', (('n4', 'x'),)),
+    ('bytes', 'd', 'a'),
+)
+
+
+def test_fixed_size_in_a_codec_counts_its_one_width_primitives() -> None:
+    # OCI writes its pointers and counts at one width, the wide codec its wn4
+    # as a ub8; thin its pointers as one byte but its counts in any width
+    # (#3023).
+    head = _COUNTED[:5]
+    assert wire_schema.fixed_size(head, tns._OCI) == 2 + 8 + 4 + 4 + 8
+    assert wire_schema.fixed_size(head, tns._OCI_WIDE) == 2 + 8 + 4 + 8 + 8
+    for codec in (tns._OCI, tns._OCI_WIDE):
+        wire = wire_schema.compile_encoder(head, codec)(
+            {'p': True, 'a': 7, 'b': 2**31, 'c': 2**63}
+        )
+        assert len(wire) == wire_schema.fixed_size(head, codec)
+    with pytest.raises(ValueError, match="'n4'"):
+        wire_schema.fixed_size(head, tns._THIN)
+
+
+def test_offset_is_the_size_of_the_fields_before() -> None:
+    assert wire_schema.offset(_COUNTED, 'c', tns._OCI) == 2 + 8 + 4 + 4
+    assert wire_schema.offset(_COUNTED, 'c', tns._OCI_WIDE) == 2 + 8 + 4 + 8
+    # The `when` that tests `p` doesn't stand for it, and has no fixed size.
+    assert wire_schema.offset(_COUNTED, 'p', tns._THIN) == 2
+    with pytest.raises(ValueError, match="'when'"):
+        wire_schema.offset(_COUNTED, 'd', tns._OCI)
+    with pytest.raises(ValueError, match="no field 'z'"):
+        wire_schema.offset(_COUNTED, 'z')

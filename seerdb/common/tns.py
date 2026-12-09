@@ -3776,10 +3776,11 @@ def parse_options(options: int) -> tuple[bool, bool]:
 # narrow form, a 135-byte header before the locator (#1287), and sqlplus 11.2
 # the wide one, 163 bytes (#2251). An indicator at 91 marks the narrow form:
 # in the wide one that is where the offset sits, and no offset reads as
-# `fe ff ff ff ff ff ff ff`.
-_OCI_LOBOPS_NARROW_IND_OFF = 91
-_OCI_LOBOPS_NARROW_HEADER = 135
-_OCI_LOBOPS_WIDE_HEADER = 163
+# `fe ff ff ff ff ff ff ff`. The indicator is the amount's pointer, and each
+# width is where the locator starts, in its own codec (#3023).
+_OCI_LOBOPS_NARROW_IND_OFF = wire_schema.offset(_LOBOPS_READ, 'amount_present', _OCI)
+_OCI_LOBOPS_NARROW_HEADER = wire_schema.offset(_LOBOPS_READ, 'locator', _OCI)
+_OCI_LOBOPS_WIDE_HEADER = wire_schema.offset(_LOBOPS_READ, 'locator', _OCI_WIDE)
 
 
 _OCI_LOB_CHUNK = 0xFF  # content bytes per 11g LOB_DATA chunk (matches live 11g)
