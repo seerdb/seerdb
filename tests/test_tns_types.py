@@ -10,6 +10,7 @@
 
 import datetime
 import math
+import struct
 import unittest
 from decimal import Decimal
 
@@ -400,6 +401,28 @@ class TestOtherTypeVectors(unittest.TestCase):
         for value, raw in cases:
             self.assertEqual(encode_token_binary_double(value), raw)
             self.assertEqual(decode_binary_double(raw), value)
+
+    def test_binary_float_and_double_order_and_round_trip_alike(self):
+        # One transform at both widths (#3039): the encoded bytes sort as the
+        # values do, each value reads back, and a short image reads as None.
+        values = [-math.inf, -1e30, -1.5, -0.0, 0.0, 1e-30, 1.5, 1e30, math.inf]
+        for encode, decode, size, fmt in (
+            (encode_token_binary_float, decode_binary_float, 4, '>f'),
+            (encode_token_binary_double, decode_binary_double, 8, '>d'),
+        ):
+            with self.subTest(size=size):
+                images = [encode(v) for v in values]
+                self.assertEqual({len(i) for i in images}, {size})
+                self.assertEqual(images, sorted(images))
+                for value, image in zip(values, images):
+                    back = decode(image)
+                    # The value as that width holds it.
+                    self.assertEqual(
+                        back, struct.unpack(fmt, struct.pack(fmt, value))[0]
+                    )
+                    self.assertEqual(math.copysign(1, back), math.copysign(1, value))
+                self.assertIsNone(decode(images[0][:-1]))
+                self.assertTrue(math.isnan(decode(encode(math.nan))))
 
     def test_interval_year_to_month(self):
         # dump(cast(TO_YMINTERVAL('2021-10') as INTERVAL YEAR TO MONTH)) → 128,0,7,229,70.

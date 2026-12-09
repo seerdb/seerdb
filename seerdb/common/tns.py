@@ -25690,23 +25690,24 @@ def encode_token_num(Token: int | float) -> bytes:
         raise Exception('Unhandled number token', Token)
 
 
-def encode_token_binary_float(Value: float) -> bytes:
-    # BINARY_FLOAT is a 32-bit IEEE-754 value stored in Oracle's order-
-    # preserving form: for a positive number the sign bit is set, for a
-    # negative number every bit is flipped. Decoding reverses this.
-    Raw = struct.pack('>f', Value)
+def _encode_ordered_ieee(Value: float, Format: str) -> bytes:
+    # An IEEE-754 value in Oracle's order-preserving form: for a positive
+    # number the sign bit is set, for a negative number every bit is flipped.
+    # Decoding (types._decode_ordered_ieee) reverses this.
+    Raw = struct.pack(Format, Value)
     if Raw[0] & 0x80:
         return bytes(B ^ 0xFF for B in Raw)
     return bytes([Raw[0] ^ 0x80]) + Raw[1:]
+
+
+def encode_token_binary_float(Value: float) -> bytes:
+    """A BINARY_FLOAT, the 32-bit IEEE-754 form."""
+    return _encode_ordered_ieee(Value, '>f')
 
 
 def encode_token_binary_double(Value: float) -> bytes:
-    # BINARY_DOUBLE: same order-preserving transform as BINARY_FLOAT over the
-    # 64-bit IEEE-754 representation.
-    Raw = struct.pack('>d', Value)
-    if Raw[0] & 0x80:
-        return bytes(B ^ 0xFF for B in Raw)
-    return bytes([Raw[0] ^ 0x80]) + Raw[1:]
+    """A BINARY_DOUBLE, the 64-bit IEEE-754 form."""
+    return _encode_ordered_ieee(Value, '>d')
 
 
 def encode_token_interval_ds(TD: datetime.timedelta) -> bytes:
