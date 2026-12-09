@@ -3514,9 +3514,6 @@ _OCI11_LOBOPS_REPLY: wire_schema.Schema = (
 )
 
 
-_OCI11_LOBOPS_CREATE_TEMP = _LOBOPS_CREATE_TEMP
-
-
 # Its reply: TTI_RPA, the new locator (a ub2 length and the body, 40 bytes in
 # all) in the 86 bytes the request's took, the rest zero, the charset again
 # and a ub8 of 1, then the status.

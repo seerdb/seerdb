@@ -1075,7 +1075,7 @@ fetches, DDL, DML, `COMMIT`, `ROLLBACK` and a failing statement.
   form in the source offset (1 a CLOB, 2 an NCLOB, 0 a BLOB), the type in the
   destination offset (112 or 113), an empty 86-byte locator (`00 54` and
   zeros), then the charset as a ub2 (873 for a CLOB or an NCLOB, 0 for a BLOB),
-  one zero ub4 SCN slot and the duration as a ub8 (`_OCI11_LOBOPS_CREATE_TEMP`).
+  one zero ub4 SCN slot and the duration as a ub8 (`_LOBOPS_CREATE_TEMP`).
   The reply is `TTI_RPA`, the new 40-byte locator (`00 26` and 38 bytes) in the
   86 bytes the request's took, the charset and a ub8 of 1, then the status
   (`_OCI11_CREATE_TEMP_REPLY`). A pooled session's temporary LOBs are gone once
@@ -5056,7 +5056,7 @@ streamed-LONG path. The feature needs a server that makes a temporary LOB:
 **Below 12.1** 10.2 and 11.2 refuse the `CREATE_TEMP` above outright
 (immediate FIN, no error packet). JDBC thin 11.2 (`ojdbc6`) sends both the
 same one instead (#2803), the shape OCI 11.2 sends in its own widths
-(`_LOBOPS_CREATE_TEMP`, which `_OCI11_LOBOPS_CREATE_TEMP` reuses):
+(`_LOBOPS_CREATE_TEMP`, one schema for both):
 
 - the SCN array's pointer set and its length 1, and the amount's pointer set;
 - the empty locator is OCI's (`00 54`, then zeros) cut to the 40 bytes the
