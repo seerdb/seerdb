@@ -39,12 +39,6 @@ _DECODED_IMAGE_TYPES = (TNS_TYPE_JSON, TNS_TYPE_VECTOR)
 # python-oracledb hands back the locator (#1101).
 _EXTERNAL_LOB_TYPES = (TNS_TYPE_BFILE,)
 
-# Where a BFILE locator's two names begin, counted from the start of `raw` --
-# so it spans raw's own ub2 inner length and the 14 fixed bytes behind it.
-# Everything before it is the server's header and is never rebuilt; see
-# LOB.setfilename.
-_BFILE_NAMES_OFFSET = 16
-
 _LOCATOR_OVERHEAD = 102
 
 # The mode a LOB OPEN carries in its amount field. Measured against a live 23ai:
@@ -162,14 +156,15 @@ class LOB:
         return parts[1] if parts else None
 
     def _parse_bfile_locator(self) -> tuple[str, str] | None:
-        # A BFILE locator: a ub2 of the length of what follows, a fixed head of
-        # 14 bytes, then the directory and the file name, each after a ub2 of
-        # its length, read with the schema the Mirror writes them with (#2993).
-        from seerdb.common.tns import decode_bfile_names
+        # A BFILE locator: a ub2 of the length of what follows, a fixed head,
+        # then the directory and the file name, each after a ub2 of its
+        # length, read with the schemas the Mirror writes them with (#2993,
+        # #3023).
+        from seerdb.common.tns import read_bfile_names
 
         if not self.is_file:
             return None
-        return decode_bfile_names(self.raw[_BFILE_NAMES_OFFSET:])
+        return read_bfile_names(self.raw)
 
     @property
     def content_size(self) -> int:
@@ -291,20 +286,16 @@ class LOB:
         Local: nothing is sent. Whether either name exists is only settled when
         the file is asked about -- ``fileexists()`` or a read.
 
-        Only the NAMES are replaced. The 16 bytes in front of them are the
+        Only the NAMES are replaced. The bytes in front of them are the
         server's own locator header and are kept verbatim: a locator built from
         scratch is answered ``ORA-22275: invalid LOB locator specified``, because
         what makes a locator valid is that the server minted it. Each name rides
         behind a ub2 length, as the Mirror writes them (#2993).
         """
-        from seerdb.common.tns import encode_bfile_names
+        from seerdb.common.tns import retarget_bfile_locator
 
         self._require_file('setfilename()')
-        # `raw` opens with the ub2 length of everything after it, so the header
-        # to keep is what follows that prefix up to the names, and the prefix
-        # is recomputed for the new names.
-        Body = self.raw[2:_BFILE_NAMES_OFFSET] + encode_bfile_names(directory, filename)
-        self.raw = len(Body).to_bytes(2, 'big') + Body
+        self.raw = retarget_bfile_locator(self.raw, directory, filename)
 
     def fileexists(self) -> bool:
         """Whether the file this BFILE names is there (#1109).

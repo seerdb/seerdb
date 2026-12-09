@@ -9172,6 +9172,49 @@ class TestBfileLocatorNames(unittest.TestCase):
             + b'pyo_missing_file.txt'.hex(),
         )
 
+    # 23ai's BFILE locator for PYO_MISSING_DIR / pyo_missing_file.txt (#1102).
+    CAPTURED_23AI = bytes.fromhex(
+        '0035000108080000000100000000000000'
+        + '0f'
+        + b'PYO_MISSING_DIR'.hex()
+        + '0014'
+        + b'pyo_missing_file.txt'.hex()
+    )
+
+    def test_the_names_start_after_the_prefix_schema(self):
+        # The names start where _BFILE_LOCATOR_PREFIX ends, 16 bytes in, as in
+        # the locator 23ai sends (#3023).
+        from seerdb.common import tns
+
+        self.assertEqual(tns._BFILE_LOCATOR_PREFIX_LEN, 16)
+        self.assertEqual(
+            tns.decode_bfile_names(self.CAPTURED_23AI[tns._BFILE_LOCATOR_PREFIX_LEN :]),
+            ('PYO_MISSING_DIR', 'pyo_missing_file.txt'),
+        )
+        self.assertEqual(
+            tns.read_bfile_names(self.CAPTURED_23AI),
+            ('PYO_MISSING_DIR', 'pyo_missing_file.txt'),
+        )
+
+    def test_a_retargeted_locator_keeps_the_server_head(self):
+        # Whatever head the server minted stays, byte for byte; only the names
+        # and the length in front change (#1109).
+        from seerdb.common.tns import read_bfile_names, retarget_bfile_locator
+
+        minted = self.CAPTURED_23AI[:2] + bytes(range(1, 15)) + self.CAPTURED_23AI[16:]
+        moved = retarget_bfile_locator(minted, 'PYO_DIR', 'f.txt')
+        self.assertEqual(moved[2:16], bytes(range(1, 15)))
+        self.assertEqual(int.from_bytes(moved[:2], 'big'), len(moved) - 2)
+        self.assertEqual(read_bfile_names(moved), ('PYO_DIR', 'f.txt'))
+
+    def test_a_locator_shorter_than_its_prefix_has_no_names(self):
+        from seerdb.common.exceptions import InterfaceError
+        from seerdb.common.tns import read_bfile_names, retarget_bfile_locator
+
+        self.assertIsNone(read_bfile_names(self.CAPTURED_23AI[:15]))
+        with self.assertRaises(InterfaceError):
+            retarget_bfile_locator(self.CAPTURED_23AI[:15], 'PYO_DIR', 'f.txt')
+
     def test_a_locator_cut_short_has_no_names(self):
         from seerdb.common.tns import decode_bfile_locator, encode_bfile_locator
 

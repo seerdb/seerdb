@@ -1930,6 +1930,17 @@ _BFILE_NAMES: wire_schema.Schema = (
 )
 
 
+# A BFILE locator as fetched, up to its names (_BFILE_NAMES): a big-endian ub2
+# of the length of everything after it, then the server's fixed head of 14
+# bytes (#1102). The client keeps that head verbatim when it points the BFILE
+# elsewhere, since a locator the server didn't mint is refused (#1109); the
+# Mirror writes the head 23ai sends (#3023).
+_BFILE_LOCATOR_PREFIX: wire_schema.Schema = (
+    ('be2', 'locator_length'),
+    ('bytes', 'head', 14),
+)
+
+
 # What a TTI_LOBOPS reply leads with: the RPA token, then the locator as the
 # server now sees it, as a locator field (§14.4). The same in every dialect.
 _LOB_LOCATOR_REPLY: wire_schema.Schema = (
