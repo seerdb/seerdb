@@ -19687,9 +19687,15 @@ def encode_dictionary_lobops(Dictionary: dict) -> bytes:
     return _LOBOPS_REQUEST_THIN(Fields)
 
 
-# Where the connect data starts in a CONNECT packet: the legacy 58 plus the
-# 16 trailing bytes of the 319-era layout (large SDU/TDU + connect flags).
-_CONNECT_DATA_OFFSET = 74
+# Where the connect data starts in a CONNECT packet, from the packet's start:
+# after the legacy header (a CONNECT goes out before the ACCEPT can switch to
+# the large one), the head and the rest, the 319-era SDU/TDU and connect-flag
+# block included (#3023). 74, as python-oracledb's 319 CONNECT has it.
+_CONNECT_DATA_OFFSET = (
+    wire_schema.fixed_size(_PACKET_HEADER_LEGACY)
+    + wire_schema.fixed_size(_CONNECT_HEAD)
+    + wire_schema.fixed_size(_CONNECT_REST)
+)
 
 
 def encode_dictionary_login(Dictionary: dict) -> bytes:
