@@ -352,30 +352,22 @@ SQL_COMMAND_TYPES: dict[str, int] = {
 # (#825). Modern sqlplus sends it once, immediately after login, carrying its
 # module name -- and it is a PREFIX: a real call follows in the same message.
 #
-# Only ONE live sample exists (sqlplus 23.26 at field version 6, module
-# "SQL*Plus"), and several field layouts fit it, so the block is NOT decoded
-# here. What the sample does establish is its shape: a fixed head whose
-# marshalled fields include client pointer values -- `fe ff ff ff ff ff ff ff`
-# (OCI_INDICATOR) at offset 43 and a heap address at 59, which vary per run --
-# followed by the attribute values as length-prefixed strings, and then the
-# call. Offset 139 is where the values begin in that sample, and 0x18
-# (MODULE | ACTION, exactly what sqlplus sets) sits at offset 19.
+# Its head is the one OCI 11.2 sends (_OCI11_END_TO_END): in sqlplus 23.26's
+# sample at field version 6, module "SQL*Plus", the flags 0x18 (MODULE |
+# ACTION) sit at offset 19, the module's pointer (OCI_INDICATOR) at 43 and the
+# action's (a heap address, varying per run) at 59, and the values begin
+# behind the head, at OCI_E2E_VALUES_OFF in seerdb.common.tns, worked out from
+# that schema. Then comes the call.
 #
-# So the walker below reads the values and then CHECKS ITS OWN ANSWER: it must
+# The walker below reads the values and then CHECKS ITS OWN ANSWER: it must
 # land on a TTI_FUN byte, or it reports failure and the caller refuses the
 # message. A wrong offset therefore costs a legible ORA-03115 and a session that
 # stays usable -- never a desynchronised stream, which is the failure mode that
 # guessing a layout invites.
-OCI_E2E_VALUES_OFF = 139
-# At the 12c band the head is 16 bytes longer, so the values begin 16 bytes
-# later (sqlplus 23.26 against a live 18c; the same walk lands on the call).
-OCI_E2E_VALUES_OFF_12C = 155
 OCI_E2E_MAX_VALUES = 9  # client_identifier, module, action, ... (thin's slots)
 
 
-def strip_oci_e2e_piggyback(
-    body: bytes, values_off: int = OCI_E2E_VALUES_OFF
-) -> bytes | None:
+def strip_oci_e2e_piggyback(body: bytes, values_off: int) -> bytes | None:
     """The real call behind an OCI end-to-end tracing piggyback, or ``None``.
 
     ``None`` means "this does not walk", and the caller must refuse the message

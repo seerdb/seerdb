@@ -53,8 +53,6 @@ from seerdb.common.oci import (
     OCI_CMD_MERGE,
     OCI_CMD_ROLLBACK,
     OCI_CMD_UPDATE,
-    OCI_E2E_VALUES_OFF,
-    OCI_E2E_VALUES_OFF_12C,
     OCI_SALT_HEXLEN,
     strip_oci_e2e_piggyback,
 )
@@ -91,6 +89,8 @@ from seerdb.common.tns import (
     LOBOPS_ERR_NOT_OPENED,
     O7_NOT_PLSQL,
     OCI8I_CHARSETS,
+    OCI_E2E_VALUES_OFF,
+    OCI_E2E_VALUES_OFF_12C,
     OCI_NLS_KEYWORDS,
     ArrayOutBind,
     AuthWalk,

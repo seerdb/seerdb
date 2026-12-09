@@ -22029,6 +22029,20 @@ _OCI11_APP_CONTEXT_FROM_OCI_WIDE = wire_schema.compile_decoder(
 
 _OCI11_END_TO_END_OCI_WIDE = wire_schema.compile_encoder(_OCI11_END_TO_END, _OCI_WIDE)
 
+# Where an OCI end-to-end piggyback's values begin, for oci.strip_oci_e2e_piggyback
+# (#825, #3023): behind _OCI11_END_TO_END's fixed head, which sqlplus 23.26
+# sends as OCI 11.2 does.
+OCI_E2E_VALUES_OFF = wire_schema.fixed_size(
+    tuple(Field for Field in _OCI11_END_TO_END if Field[0] != 'when'), _OCI_WIDE
+)
+# At the 12c band the head is 16 bytes longer (sqlplus 23.26 against a live
+# 18c; the same walk lands on the call). That is the size of a pointer and a
+# length, as thin's dbop field, new at 12.1, would take; where they sit in the
+# head is not pinned, which the walk does not need.
+OCI_E2E_VALUES_OFF_12C = OCI_E2E_VALUES_OFF + wire_schema.fixed_size(
+    (('ptr', 'dbop_present'), ('wn4', 'dbop_length')), _OCI_WIDE
+)
+
 
 def encode_oci11_end_to_end(Seq: int, Attrs: dict) -> bytes:
     """The end-to-end tracing attributes in `Attrs` (name: value, None to clear)

@@ -2168,20 +2168,40 @@ def test_oci_tracing_piggyback_is_walked_to_the_call_behind_it() -> None:
     # wrappers, so this one fell through and the session was closed on the
     # client -- sqlplus then reported ORA-03114 for every statement (#825).
     #
-    # Its thick-OCI block is not decoded: only one live sample exists and
-    # several layouts fit it. The walker reads the length-prefixed values and
-    # then CHECKS its landing, returning None rather than guessing, so an
-    # unknown shape becomes a refusal instead of a desynchronised stream.
+    # Its head is OCI 11.2's (_OCI11_END_TO_END), the values behind it. The
+    # walker reads the length-prefixed values and then CHECKS its landing,
+    # returning None rather than guessing, so an unknown shape becomes a
+    # refusal instead of a desynchronised stream.
+    from seerdb.common import schemas, tns, wire_schema
     from seerdb.common.oci import strip_oci_e2e_piggyback
+    from seerdb.common.tns import OCI_E2E_VALUES_OFF
     from seerdb.common.tns_consts import TTI_COMMIT, TTI_FUN
 
-    behind = strip_oci_e2e_piggyback(_OCI_E2E_PIGGYBACK_SQLPLUS)
+    # The schema's head reads the sample: MODULE | ACTION set, the module's
+    # pointer and its length (eight bytes, three a byte), the action's pointer
+    # (a heap address) with no length, and the values begin behind it, at 139,
+    # where the hand-written offset put them (#3023).
+    head = tuple(f for f in schemas._OCI11_END_TO_END if f[0] != 'when')
+    fields, values = wire_schema.compile_decoder(head, tns._OCI_WIDE)(
+        _OCI_E2E_PIGGYBACK_SQLPLUS, {}
+    )
+    assert (fields['flags'], fields['module_present'], fields['module_length']) == (
+        0x18,
+        True,
+        24,
+    )
+    assert (fields['action_present'], fields['action_length']) == (True, 0)
+    assert OCI_E2E_VALUES_OFF == len(_OCI_E2E_PIGGYBACK_SQLPLUS) - len(values) == 139
+    assert values.startswith(b'\x08SQL*Plus')
+
+    off = OCI_E2E_VALUES_OFF
+    behind = strip_oci_e2e_piggyback(_OCI_E2E_PIGGYBACK_SQLPLUS, off)
     assert behind == bytes([TTI_FUN, TTI_COMMIT, 3])
 
     # A shape it cannot walk is reported, never guessed at: a block whose values
     # run off the end, and one that never reaches a TTI_FUN.
-    assert strip_oci_e2e_piggyback(_OCI_E2E_PIGGYBACK_SQLPLUS[:145]) is None
-    assert strip_oci_e2e_piggyback(bytes([0x11, 0x87]) + bytes(200)) is None
+    assert strip_oci_e2e_piggyback(_OCI_E2E_PIGGYBACK_SQLPLUS[:145], off) is None
+    assert strip_oci_e2e_piggyback(bytes([0x11, 0x87]) + bytes(200), off) is None
 
 
 def test_oci_loop_refuses_an_unknown_call_instead_of_closing_the_session() -> None:

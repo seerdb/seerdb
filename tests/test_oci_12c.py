@@ -12,9 +12,11 @@ from collections.abc import Iterator
 
 import pytest
 
-from seerdb.common.oci import OCI_E2E_VALUES_OFF_12C, strip_oci_e2e_piggyback
+from seerdb.common.oci import strip_oci_e2e_piggyback
 from seerdb.common.tns import (
     _ENCODE_FIELD_VERSION,
+    OCI_E2E_VALUES_OFF,
+    OCI_E2E_VALUES_OFF_12C,
     ColumnMeta,
     encode_describe_oci,
     encode_describe_reply_oci,
@@ -218,4 +220,5 @@ def test_e2e_piggyback_walks_in_the_12c_layout() -> None:
     assert strip_oci_e2e_piggyback(_E2E_PIGGYBACK_18C, OCI_E2E_VALUES_OFF_12C) == (
         bytes([0x03, 0x0E, 0x0A])
     )
-    assert strip_oci_e2e_piggyback(_E2E_PIGGYBACK_18C) is None
+    assert OCI_E2E_VALUES_OFF_12C == 155
+    assert strip_oci_e2e_piggyback(_E2E_PIGGYBACK_18C, OCI_E2E_VALUES_OFF) is None
