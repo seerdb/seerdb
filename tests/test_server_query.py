@@ -2518,9 +2518,9 @@ def test_national_char_values_and_describe_ride_as_utf16be() -> None:
     # NCHAR / NVARCHAR2 (csfrm 2) go on the wire as UTF-16BE (AL16UTF16), and the
     # describe metadata is sized so sqlplus renders NCHAR(3) and the client decodes
     # the value as UTF-16 — verified against live 11g.
+    from seerdb.common import schemas, tns, wire_schema
     from seerdb.common.tns import (
         _OCI_DCB_CHAR_SEMANTICS_FLAG,
-        _OCI_DCB_CHAR_SEMANTICS_OFF,
         AL16UTF16_CHARSET,
         _encode_dcb_column_oci,
         _national_wire_value,
@@ -2549,11 +2549,18 @@ def test_national_char_values_and_describe_ride_as_utf16be() -> None:
     assert _national_wire_value('abc', plain) == 'abc'
     assert _national_wire_value(None, nchar) is None
 
-    # 2) the SELECT DCB flags character-length semantics for national only.
+    # 2) the SELECT DCB flags character-length semantics for national only, in
+    # the second byte of its cont_flags (#3023), read back with _DCB_COLUMN.
+    head = schemas._DCB_COLUMN[: schemas._DCB_COLUMN.index(('n4', 'cont_flags')) + 1]
+    read = wire_schema.compile_decoder(head, tns._OCI)
     dcb_n = _encode_dcb_column_oci(nchar, 0, first=True)
     dcb_p = _encode_dcb_column_oci(plain, 0, first=True)
-    assert dcb_n[_OCI_DCB_CHAR_SEMANTICS_OFF] == _OCI_DCB_CHAR_SEMANTICS_FLAG
-    assert dcb_p[_OCI_DCB_CHAR_SEMANTICS_OFF] == 0
+    assert read(dcb_n, {'oci_12c': False})[0]['cont_flags'] == (
+        _OCI_DCB_CHAR_SEMANTICS_FLAG << 8
+    )
+    assert read(dcb_p, {'oci_12c': False})[0]['cont_flags'] == 0
+    # Where the old hand-written offset pointed: 15, as in the live 11g describe.
+    assert dcb_n[15] == _OCI_DCB_CHAR_SEMANTICS_FLAG
 
     # 3) the DESCRIBE reply carries the byte length + national flag + char length.
     n_block, p_block = _desc_block(nchar), _desc_block(plain)

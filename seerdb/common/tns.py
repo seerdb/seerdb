@@ -12387,13 +12387,13 @@ _OCI_UNSIZED_TYPES = _OCI_LONG_TYPES | _OCI_LOB_TYPES
 
 
 _OCI_DCB_CHAR_FLAG = 0x80
-# Character-length-semantics flag (pre offset 15): set on a column whose declared
-# length is a character count rather than a byte count. NCHAR / NVARCHAR2 are
-# always character-semantic, and the flag tells sqlplus to size the column by the
+# Character-length-semantics flag, in the second byte of the column's
+# `cont_flags` (_DCB_COLUMN): set on a column whose declared length is a
+# character count rather than a byte count. NCHAR / NVARCHAR2 are always
+# character-semantic, and the flag tells sqlplus to size the column by the
 # character max_size (e.g. NCHAR(5) -> width 5) instead of the wider UTF-16 byte
 # buffer (data_length 10). Verified against a live 11g NCHAR describe (the one
 # byte that differed).
-_OCI_DCB_CHAR_SEMANTICS_OFF = 15
 _OCI_DCB_CHAR_SEMANTICS_FLAG = 0x10
 
 
