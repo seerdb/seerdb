@@ -31,7 +31,7 @@ from seerdb.common.tns import (
     oci11_stmt_type,
     set_decode_field_versions,
 )
-from seerdb.common.tns_consts import FIELD_VERSION_11_2
+from seerdb.common.tns_consts import FIELD_VERSION_11_1, FIELD_VERSION_11_2
 
 # Where sqlplus 11.2 leaves its own address in a pointer field of the execute
 # (al8txn); seerdb sends the indicator there.
@@ -2086,3 +2086,53 @@ class Native11RefBindTest(_At11g):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Native111LoginTest(unittest.TestCase):
+    # Oracle 11.1's native login (#3027), against sqlplus 11.2's to 11.1.0.6.
+
+    def test_the_data_type_request_carries_the_type_table(self):
+        # 11.1 waits for the type table the request to 11.2 leaves out. Past
+        # the flag byte, which seerdb sends as 2 and sqlplus as 0x83 (11.1 and
+        # 11.2 take either), the request is sqlplus's, table and all.
+        from seerdb.common.tns import AL32UTF8_CHARSET, encode_dty_oci11
+
+        Ours = encode_dty_oci11(AL32UTF8_CHARSET, FIELD_VERSION_11_1)
+        Captured = _capture('oci111_dty_request.hexdump')
+        self.assertEqual(Ours[:5] + Ours[6:], Captured[:5] + Captured[6:])
+
+    def test_the_osesskey_is_at_11_1_widths(self):
+        # After the table, a pointer is one byte and the pair count four: the
+        # 11.1 codec reads sqlplus's OSESSKEY whole, and seerdb's back the same.
+        from seerdb.common import tns, wire_schema
+        from seerdb.common.schemas import _AUTH_HEAD, _KEY_VALUE_PAIR
+
+        Decode = wire_schema.compile_decoder(
+            (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR)), tns._O111
+        )
+        Given = {'user_prefixed': True, 'user_raw': False}
+        (Theirs, Rest) = Decode(_capture('oci111_osesskey_request.hexdump'), Given)
+        self.assertEqual(Rest, b'')
+        self.assertEqual(Theirs['user'], b'pyo')
+        Pairs = [(P['key'], P.get('value', b'')) for P in Theirs['pairs']]
+        self.assertEqual(
+            [K for K, _ in Pairs],
+            [
+                b'AUTH_TERMINAL',
+                b'AUTH_PROGRAM_NM',
+                b'AUTH_MACHINE',
+                b'AUTH_PID',
+                b'AUTH_SID',
+            ],
+        )
+        Ours = tns.encode_osesskey_oci11(
+            Theirs['seq'], b'pyo', Theirs['mode'], Pairs, FIELD_VERSION_11_1
+        )
+        (Back, Rest) = Decode(Ours, Given)
+        self.assertEqual(Rest, b'')
+        self.assertEqual(
+            [(P['key'], P.get('value', b'')) for P in Back['pairs']], Pairs
+        )
+        # And 11.2's widths are not 11.1's: at them the OSESSKEY is longer.
+        Wide = tns.encode_osesskey_oci11(Theirs['seq'], b'pyo', Theirs['mode'], Pairs)
+        self.assertEqual(len(Wide) - len(Ours), 4 * 7 + 4)

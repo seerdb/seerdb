@@ -1047,7 +1047,10 @@ _AUTH_HEAD: wire_schema.Schema = (
     ('n4', 'mode'),
     ('ptr', 'pointer_2'),
     ('only', 'thin', (('n8', 'pair_count'),)),
-    ('only', 'oci', (('n4', 'pair_count'), ('pad', 4))),
+    # A 64-bit OCI client's count is a ub8 whose high half it leaves unset --
+    # sqlplus 9.2 leaves what was in the buffer there -- and 11.1 reads it
+    # in 4 bytes (#3027).
+    ('only', 'oci', (('n4', 'pair_count'), ('n8_rest',))),
     ('only', 'o8i', (('n4', 'pair_count'),)),
     ('ptr', 'pointer_3'),
     ('ptr', 'pointer_4'),

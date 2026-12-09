@@ -1974,8 +1974,23 @@ class _Thin92Codec(_ThinCodec):
         return b'\x00' if data is None else _OciCodec._chunked(data)
 
 
+class _O111Codec(_OciCodec):
+    """OCI's primitives as Oracle 11.1 reads and writes them once the client has
+    sent its type table (#3027): a one-byte pointer and 4 bytes where a 64-bit
+    client writes a ub8, as 8i's (_O8iCodec), and OCI's in everything else.
+    Measured against sqlplus 11.2 logging in to 11.1.0.6, whose OSESSKEY is the
+    one it sends 11.2 with those two widths narrowed. Named as OCI's, its
+    schemas' OCI fields are 11.1's."""
+
+    ptr = staticmethod(_O8iCodec.ptr)
+    read_ptr = staticmethod(_O8iCodec.read_ptr)
+    n8 = staticmethod(_O8iCodec.n8)
+    read_n8 = staticmethod(_O8iCodec.read_n8)
+
+
 _THIN = _ThinCodec()
 _OCI = _OciCodec()
+_O111 = _O111Codec()
 _OCI_WIDE = _OciWideCodec()
 _O8I = _O8iCodec()
 _O9I = _O9iCodec()
@@ -10500,22 +10515,356 @@ def _datatype_table_12c() -> bytes:
     return bytes(Out)
 
 
-def encode_dty_table(entries: list) -> bytes:
+# The type table sqlplus 11.2 sends Oracle 11.1 in its data-type request, whose
+# runtime capabilities don't offer to leave it out (#3027): 11.1 waits for it
+# and echoes it back, and the session's messages after it are at the widths it
+# negotiates (_O111Codec). Captured, in encode_dty_table's entry shapes, at
+# two bytes a value.
+_DTY_OCI111_ENTRIES = [
+    (1, 1, 1),
+    (2, 2, 10),
+    (8, 8, 1),
+    (12, 12, 10),
+    (23, 23, 1),
+    (24, 24, 1),
+    (25, 25, (24, 25), 1),
+    (26, 26, (25, 26), 1),
+    (27, 27, (10, 27), 1),
+    (28, 28, (22, 28), 1),
+    (29, 29, (23, 29), 1),
+    (30, 30, (23, 30), 1),
+    (31, 31, (25, 31), 1),
+    (32, 32, (12, 32), 1),
+    (33, 33, (12, 33), 1),
+    (10, 10, 1),
+    (11, 11, 1),
+    (40, 40, 1),
+    (41, 41, 1),
+    (117, 117, 1),
+    (120, 120, 1),
+    (290, 290, 1),
+    (291, 291, (1, 291), 1),
+    (292, 292, 1),
+    (293, 293, 1),
+    (294, 294, 1),
+    (298, 298, 1),
+    (299, 299, 1),
+    (300, 300, 1),
+    (301, 301, 1),
+    (302, 302, 1),
+    (303, 303, 1),
+    (304, 304, 1),
+    (305, 305, 1),
+    (306, 306, 1),
+    (307, 307, 1),
+    (308, 308, 1),
+    (309, 309, 1),
+    (310, 310, 1),
+    (311, 311, 1),
+    (312, 312, 1),
+    (313, 313, 1),
+    (315, 315, 1),
+    (316, 316, 1),
+    (317, 317, 1),
+    (318, 318, 1),
+    (319, 319, 1),
+    (320, 320, 1),
+    (321, 321, 1),
+    (322, 322, 1),
+    (323, 323, 1),
+    (327, 327, 1),
+    (328, 328, 1),
+    (329, 329, 1),
+    (331, 331, 1),
+    (333, 333, 1),
+    (334, 334, 1),
+    (335, 335, 1),
+    (336, 336, 1),
+    (337, 337, 1),
+    (338, 338, 1),
+    (339, 339, 1),
+    (340, 340, 1),
+    (341, 341, 1),
+    (342, 342, 1),
+    (343, 343, (1, 343), 1),
+    (344, 344, 1),
+    (345, 345, 1),
+    (346, 346, 1),
+    (348, 348, 1),
+    (349, 349, 1),
+    (354, 354, 1),
+    (355, 355, 1),
+    (359, 359, 1),
+    (363, 363, 1),
+    (380, 380, (1, 322), 1),
+    (381, 381, 1),
+    (382, 382, 1),
+    (383, 383, 1),
+    (384, 384, 1),
+    (385, 385, 1),
+    (386, 386, 1),
+    (387, 387, 1),
+    (388, 388, 1),
+    (389, 389, 1),
+    (390, 390, 1),
+    (391, 391, 1),
+    (393, 393, 1),
+    (394, 394, 1),
+    (395, 395, 1),
+    (396, 396, 1),
+    (397, 397, 1),
+    (398, 398, 1),
+    (399, 399, 1),
+    (400, 400, 1),
+    (401, 401, 1),
+    (404, 404, (1, 293), 1),
+    (405, 405, 1),
+    (406, 406, 1),
+    (407, 407, 1),
+    (413, 413, 1),
+    (414, 414, 1),
+    (415, 415, 1),
+    (416, 416, 1),
+    (417, 417, 1),
+    (418, 418, 1),
+    (419, 419, 1),
+    (420, 420, 1),
+    (421, 421, 1),
+    (422, 422, 1),
+    (423, 423, 1),
+    (424, 424, 1),
+    (425, 425, 1),
+    (426, 426, 1),
+    (427, 427, 1),
+    (429, 429, 1),
+    (430, 430, 1),
+    (431, 431, 1),
+    (432, 432, 1),
+    (433, 433, 1),
+    (449, 449, 1),
+    (450, 450, (1, 293), 1),
+    (454, 454, 1),
+    (455, 455, 1),
+    (456, 456, 1),
+    (457, 457, 1),
+    (458, 458, (1, 415), 1),
+    (459, 459, (1, 416), 1),
+    (460, 460, (1, 418), 1),
+    (461, 461, (1, 419), 1),
+    (462, 462, (1, 433), 1),
+    (463, 463, (1, 290), 1),
+    (466, 466, 1),
+    (467, 467, (1, 427), 1),
+    (468, 468, 1),
+    (469, 469, 1),
+    (470, 470, 1),
+    (471, 471, 1),
+    (472, 472, 1),
+    (473, 473, 1),
+    (474, 474, 1),
+    (475, 475, 1),
+    (476, 476, 1),
+    (477, 477, 1),
+    (478, 478, 1),
+    (479, 479, 1),
+    (480, 480, 1),
+    (481, 481, 1),
+    (482, 482, 1),
+    (483, 483, (1, 363), 1),
+    (484, 484, 1),
+    (485, 485, 1),
+    (486, 486, 1),
+    (490, 490, 1),
+    (491, 491, 1),
+    (492, 492, 1),
+    (493, 493, 1),
+    (494, 494, 1),
+    (495, 495, 1),
+    (496, 496, 1),
+    (498, 498, 1),
+    (499, 499, 1),
+    (500, 500, 1),
+    (501, 501, 1),
+    (502, 502, 1),
+    (509, 509, 1),
+    (510, 510, 1),
+    (513, 513, 1),
+    (514, 514, 1),
+    (516, 516, 1),
+    (517, 517, 1),
+    (518, 518, 1),
+    (519, 519, 1),
+    (520, 520, 1),
+    (521, 521, 1),
+    (522, 522, 1),
+    (523, 523, 1),
+    (524, 524, 1),
+    (525, 525, 1),
+    (526, 526, 1),
+    (527, 527, 1),
+    (528, 528, 1),
+    (529, 529, 1),
+    (530, 530, 1),
+    (531, 531, 1),
+    (532, 532, 1),
+    (533, 533, 1),
+    (534, 534, 1),
+    (535, 535, 1),
+    (536, 536, 1),
+    (537, 537, 1),
+    (538, 538, 1),
+    (539, 539, 1),
+    (540, 540, 1),
+    (541, 541, 1),
+    (542, 542, 1),
+    (543, 543, 1),
+    (544, 544, 1),
+    (545, 545, 1),
+    (546, 546, 1),
+    (547, 547, 1),
+    (548, 548, 1),
+    (549, 549, 1),
+    (550, 550, 1),
+    (551, 551, 1),
+    (552, 552, 1),
+    (553, 553, 1),
+    (554, 554, 1),
+    (555, 555, 1),
+    (556, 556, 1),
+    (557, 557, 1),
+    (558, 558, 1),
+    (559, 559, 1),
+    (560, 560, 1),
+    (561, 561, 1),
+    (562, 562, 1),
+    (563, 563, 1),
+    (564, 564, 1),
+    (565, 565, 1),
+    (566, 566, 1),
+    (567, 567, 1),
+    (568, 568, 1),
+    (569, 569, 1),
+    (570, 570, 1),
+    (571, 571, 1),
+    (572, 572, 1),
+    (573, 573, 1),
+    (574, 574, 1),
+    (575, 575, 1),
+    (576, 576, 1),
+    (577, 577, 1),
+    (578, 578, 1),
+    (579, 579, 1),
+    (580, 580, 1),
+    (581, 581, 1),
+    (582, 582, 1),
+    (583, 583, 1),
+    (584, 584, 1),
+    (585, 585, 1),
+    (3, 2, 10),
+    (4, 2, 10),
+    (5, 1, 1),
+    (6, 2, 10),
+    (7, 2, 10),
+    (9, 1, 1),
+    (13,),
+    (14,),
+    (15, 23, 1),
+    (16,),
+    (17,),
+    (18,),
+    (19,),
+    (20,),
+    (21,),
+    (22,),
+    (39, 120, (1, 349, 1, 294), 1),
+    (58, 58, 1),
+    (68, 2, 10),
+    (69,),
+    (70,),
+    (74, 109, 1),
+    (76,),
+    (91, 2, 10),
+    (94, 1, 1),
+    (95, 23, 1),
+    (96, 96, 1),
+    (97, 96, 1),
+    (100, 100, 1),
+    (101, 101, 1),
+    (102, 102, 1),
+    (104,),
+    (105,),
+    (106, 106, 1),
+    (108, 109, 1),
+    (109, 109, 1),
+    (110, 111, 1),
+    (111, 111, 1),
+    (112, 112, 1),
+    (113, 113, 1),
+    (114, 114, 1),
+    (115, 115, 1),
+    (116, 102, 1),
+    (118,),
+    (119,),
+    (121, 121, 1),
+    (122, 122, 1),
+    (123, 123, 1),
+    (136,),
+    (146, 146, 1),
+    (147, 147, 1),
+    (152, 2, 10),
+    (153, 2, 10),
+    (154, 2, 10),
+    (155, 1, 1),
+    (156, 12, 10),
+    (172, 2, 10),
+    (178, 178, 1),
+    (179, 179, 1),
+    (180, 180, 1),
+    (181, 181, (1, 181), 1),
+    (182, 182, 1),
+    (183, 183, 1),
+    (184, 12, 10),
+    (185, 178, 1),
+    (186, 179, 1),
+    (187, 180, 1),
+    (188, 181, 1),
+    (189, 182, 1),
+    (190, 183, 1),
+    (191,),
+    (192,),
+    (195, 112, 1),
+    (196, 113, 1),
+    (197, 114, 1),
+    (208, 208, 1),
+    (209,),
+    (231, 231, 1),
+    (232, 231, 1),
+    (233, 233, 1),
+    (241, 109, 1),
+    (515, 515, 1),
+]
+
+
+def encode_dty_table(entries: list, Width: int = 1) -> bytes:
     """Render an fv2 / 8i DATA_TYPES conversion-table body — the older single-byte
     form (vs the 12c UB2 quads). Each entry is ``<type> <conv> <rep> 00``, a
     type-only entry is ``<type> 00``, and a type that accepts extra conversion
     sources adds them before ``rep``: ``<type> <conv> <src>... <rep> 00``. A final
     ``00`` terminates the table. Inverse of :func:`decode_dty_table`."""
+
+    def run(values: tuple) -> bytes:
+        return b''.join(V.to_bytes(Width, 'big') for V in values)
+
     out = bytearray()
     for entry in entries:
         if len(entry) == 1:  # type only
-            out += bytes([entry[0], 0])
+            out += run((entry[0], 0))
         elif len(entry) == 3:  # type, conv, rep
-            out += bytes([entry[0], entry[1], entry[2], 0])
+            out += run((entry[0], entry[1], entry[2], 0))
         else:  # type, conv, (extra conversion sources...), rep
             typ, conv, extra, rep = entry
-            out += bytes([typ, conv]) + bytes(extra) + bytes([rep, 0])
-    return bytes(out) + b'\x00'
+            out += run((typ, conv, *extra, rep, 0))
+    return bytes(out) + run((0,))
 
 
 def decode_dty_table(body: bytes) -> list:
@@ -20650,6 +20999,9 @@ def _pre10_auth_value(Decode: Callable, Packet: bytes, Key: bytes) -> bytes | No
 _AUTH_OCI = wire_schema.compile_encoder(
     (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR)), _OCI
 )
+_AUTH_O111 = wire_schema.compile_encoder(
+    (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR)), _O111
+)
 
 
 def _oall8_auth(
@@ -20782,6 +21134,11 @@ def encode_dty_oci11(
             if FieldVersion >= FIELD_VERSION_11_2
             else _OCI10_DTY_TRAILER
         )
+        + (
+            encode_dty_table(_DTY_OCI111_ENTRIES, 2)
+            if FieldVersion == FIELD_VERSION_11_1
+            else b''
+        )
     )
 
 
@@ -20791,12 +21148,14 @@ def _auth_call_oci(
     User: bytes,
     Mode: int,
     Pairs: list[tuple[bytes, bytes, int]],
+    FieldVersion: int = FIELD_VERSION_11_2,
 ) -> bytes:
     # An OCI OSESSKEY or AUTH as sqlplus 11.2 sends it (_AUTH_HEAD and its pairs
-    # at OCI's widths). It declares every length -- the user's, each key's and
-    # each value's -- at three bytes a character, its buffers' size, where 9.2
-    # declares the bytes themselves (_oall8_auth).
-    return _AUTH_OCI(
+    # at OCI's widths, 11.1's to 11.1, #3027). It declares every length -- the
+    # user's, each key's and each value's -- at three bytes a character, its
+    # buffers' size, where 9.2 declares the bytes themselves (_oall8_auth).
+    Encode = _AUTH_O111 if FieldVersion == FIELD_VERSION_11_1 else _AUTH_OCI
+    return Encode(
         {
             'subtype': Subtype,
             'seq': Seq,
@@ -20825,15 +21184,24 @@ def _auth_call_oci(
 
 
 def encode_osesskey_oci11(
-    Seq: int, User: bytes, Mode: int, Pairs: list[tuple[bytes, bytes]]
+    Seq: int,
+    User: bytes,
+    Mode: int,
+    Pairs: list[tuple[bytes, bytes]],
+    FieldVersion: int = FIELD_VERSION_11_2,
 ) -> bytes:
     """The 11g native login's first phase (#2466): an OSESSKEY asking for the
-    session key, with the session's pairs (program, machine, pid, osuser)."""
-    return _auth_call_oci(TTI_SESS, Seq, User, Mode, [(K, V, 0) for K, V in Pairs])
+    session key, with the session's pairs (program, machine, pid, osuser).
+    ``FieldVersion`` is the server's: 11.1's widths to 11.1 (#3027)."""
+    return _auth_call_oci(
+        TTI_SESS, Seq, User, Mode, [(K, V, 0) for K, V in Pairs], FieldVersion
+    )
 
 
 def encode_auth_oci11(
-    Dictionary: dict, Pairs: list[tuple[bytes, bytes]]
+    Dictionary: dict,
+    Pairs: list[tuple[bytes, bytes]],
+    FieldVersion: int = FIELD_VERSION_11_2,
 ) -> tuple[bytes, bytes]:
     """The 11g native login's second phase (#2466): the O5LOGON proof
     (AUTH_SESSKEY, AUTH_PASSWORD) and the DRCP pairs, as the converted AUTH
@@ -20871,7 +21239,10 @@ def encode_auth_oci11(
     Out.append((_LOGIN_TIME_ZONE, _alter_session_clause(Dictionary), 1))
     Out += [(K, V, 0) for K, V in Pairs]
     Mode = (Env.get('role', 0) * 32) | (Env.get('prelim', 0) * 128) | 1 | 256
-    return (_auth_call_oci(TTI_AUTH, Dictionary['seq'], User, Mode, Out), ConnKey)
+    return (
+        _auth_call_oci(TTI_AUTH, Dictionary['seq'], User, Mode, Out, FieldVersion),
+        ConnKey,
+    )
 
 
 _AUTH_REPLY_FROM_OCI = wire_schema.compile_decoder(_PRE10_AUTH_REPLY, _OCI)

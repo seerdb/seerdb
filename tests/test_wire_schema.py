@@ -731,3 +731,24 @@ def test_offset_is_the_size_of_the_fields_before() -> None:
         wire_schema.offset(_COUNTED, 'd', tns._OCI)
     with pytest.raises(ValueError, match="no field 'z'"):
         wire_schema.offset(_COUNTED, 'z')
+
+
+def test_n8_rest_is_what_a_codecs_ub8_has_past_its_low_ub4() -> None:
+    # A count a 64-bit OCI client writes as a ub8 and 8i or 11.1 reads as a
+    # ub4 (#3027): 4 unset bytes in OCI's codec, none in theirs. Read, the
+    # bytes are passed over whatever they hold, as sqlplus 9.2 leaves them.
+    from seerdb.common.tns import _O8I, _O111, _OCI
+
+    schema: wire_schema.Schema = (('n4', 'count'), ('n8_rest',), ('u8', 'next'))
+    for codec, rest in ((_OCI, 4), (_O8I, 0), (_O111, 0)):
+        wire = wire_schema.compile_encoder(schema, codec)({'count': 5, 'next': 7})
+        assert wire == bytes([5, 0, 0, 0]) + bytes(rest) + b'\x07'
+        assert wire_schema.fixed_size(schema, codec) == 4 + rest + 1
+        assert wire_schema.offset(schema, 'next', codec) == 4 + rest
+    decode = wire_schema.compile_decoder(schema, _OCI)
+    assert decode(bytes([5, 0, 0, 0]) + b'\xde\xad\xbe\xef' + b'\x07') == (
+        {'count': 5, 'next': 7},
+        b'',
+    )
+    with pytest.raises(ValueError, match='n8_rest'):
+        wire_schema.fixed_size((('n8_rest',),))

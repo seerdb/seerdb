@@ -1197,6 +1197,7 @@ class _ConnectionLogic:
             self.user.encode('utf-8'),
             self._o7_logon_mode(),
             self._o7_session_pairs(),
+            self.field_version,
         )
 
     def _native11_auth(self, Auth: dict) -> tuple[bytes, bytes]:
@@ -1204,7 +1205,9 @@ class _ConnectionLogic:
         # converted AUTH sends them below 12.1. Returns (message, ConnKey).
         from seerdb.common.tns import encode_auth_oci11
 
-        return encode_auth_oci11(self._make_dict(DictionaryType.auth, auth=Auth), [])
+        return encode_auth_oci11(
+            self._make_dict(DictionaryType.auth, auth=Auth), [], self.field_version
+        )
 
     def _native11_session(self, SessionId: int, Serial: int) -> None:
         # The pooled session the server handed over: its own SID and SERIAL#,
