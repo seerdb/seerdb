@@ -3317,6 +3317,40 @@ _OCI_LOBOPS_READ_WIDE_MIRROR = bytes.fromhex(
 )
 
 
+def test_the_lob_read_offsets_come_from_its_schema() -> None:
+    # The narrow form's indicator is the amount's pointer, and each form's
+    # header ends where its locator starts, worked out from _LOBOPS_READ in
+    # its own codec (#3023); the captures hold them there.
+    from seerdb.common import oci, tns
+
+    assert (
+        tns._OCI_LOBOPS_NARROW_IND_OFF,
+        tns._OCI_LOBOPS_NARROW_HEADER,
+        tns._OCI_LOBOPS_WIDE_HEADER,
+    ) == (91, 135, 163)
+    ind = tns._OCI_LOBOPS_NARROW_IND_OFF
+    assert _OCI_LOBOPS_READ_TWO_CLOBS[ind : ind + 8] == oci.OCI_INDICATOR
+    for capture, decode, header in (
+        (
+            _OCI_LOBOPS_READ_TWO_CLOBS,
+            tns._LOBOPS_READ_FROM_OCI,
+            tns._OCI_LOBOPS_NARROW_HEADER,
+        ),
+        (
+            _OCI_LOBOPS_READ_WIDE_11G,
+            tns._LOBOPS_READ_FROM_OCI_WIDE,
+            tns._OCI_LOBOPS_WIDE_HEADER,
+        ),
+        (
+            _OCI_LOBOPS_READ_WIDE_MIRROR,
+            tns._LOBOPS_READ_FROM_OCI_WIDE,
+            tns._OCI_LOBOPS_WIDE_HEADER,
+        ),
+    ):
+        (read, _) = decode(capture)
+        assert read['locator'] == capture[header : header + read['source_length']]
+
+
 def test_parse_lobops_read_extracts_offset_and_amount() -> None:
     # sqlplus's TTI_LOBOPS READ carries a 1-based source offset and an amount;
     # the Mirror serves exactly that slice so the read loop terminates (#405). A

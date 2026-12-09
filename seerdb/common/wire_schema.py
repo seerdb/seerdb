@@ -341,19 +341,49 @@ def compile_decoder(schema: Schema, codec: Codec) -> Decoder:
 _FIXED_WIDTHS = {'u8': 1, **_BIG_ENDIAN, **_LITTLE_ENDIAN}
 
 
-def fixed_size(schema: Schema) -> int:
+# The smallest and the largest value of each primitive a codec may write at
+# one width: a codec does when it writes both at the same width.
+_PRIMITIVE_RANGES: dict[str, tuple[Any, Any]] = {
+    'ptr': (False, True),
+    'token': (None, 0xFFFF),
+    'n1': (0, 0xFF),
+    'n2': (0, 0xFFFF),
+    'n4': (0, 0xFFFFFFFF),
+    'wn4': (0, 0xFFFFFFFF),
+    'n8': (0, 2**64 - 1),
+}
+
+
+def _primitive_width(kind: str, codec: Codec | None) -> int | None:
+    # The width `codec` writes a `kind` at whatever its value, or None.
+    if codec is None or kind not in _PRIMITIVE_RANGES:
+        return None
+    write = getattr(codec, kind)
+    (smallest, largest) = (len(write(v)) for v in _PRIMITIVE_RANGES[kind])
+    return smallest if smallest == largest else None
+
+
+def fixed_size(schema: Schema, codec: Codec | None = None) -> int:
     """How many bytes ``schema`` takes on the wire, when that is the same for
     every message and every dialect: for a header whose length a message counts
     in its own length field, say. Work it out once, at import, beside the
     schema, rather than writing the number out by hand.
 
+    Given a ``codec``, the size in that dialect, which counts the primitives it
+    writes at one width whatever their value: OCI's pointers and counts, say,
+    but none of thin's variable-width ones (#3023).
+
     Raises :class:`ValueError` for a field whose size varies: a primitive a
-    codec packs, a ``bytes`` sized by another field, a ``cstr``, a ``raw``, or
-    a ``when``, ``each`` or ``only``."""
+    codec packs (unless ``codec`` packs it at one width), a ``bytes`` sized by
+    another field, a ``cstr``, a ``raw``, or a ``when``, ``each`` or
+    ``only``."""
     size = 0
     for field in schema:
         kind = field[0]
-        if kind in _FIXED_WIDTHS:
+        width = _primitive_width(kind, codec)
+        if width is not None:
+            size += width
+        elif kind in _FIXED_WIDTHS:
             size += _FIXED_WIDTHS[kind]
         elif kind == 'const':
             size += len(field[1])
@@ -364,3 +394,16 @@ def fixed_size(schema: Schema) -> int:
         elif kind != 'derive':
             raise ValueError(f'a {kind!r} field has no fixed size')
     return size
+
+
+def offset(schema: Schema, name: str, codec: Codec | None = None) -> int:
+    """Where the field ``name`` starts in ``schema``: the :func:`fixed_size` of
+    the fields before it, in ``codec``'s dialect when given one (#3023).
+
+    Raises :class:`ValueError` when no top-level field is called ``name``, or
+    one before it has no fixed size."""
+    for at, field in enumerate(schema):
+        # A `when` names the field it tests, not one of its own.
+        if field[0] not in ('const', 'pad', 'when', 'only') and field[1] == name:
+            return fixed_size(schema[:at], codec)
+    raise ValueError(f'no field {name!r}')
