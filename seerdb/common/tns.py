@@ -1309,9 +1309,10 @@ def decode_error_reply(Packet: bytes, Form: str = '') -> tuple[int, str | None]:
     error.
 
     ``Form`` is the session's native form, whose AQ calls end in that form's
-    status instead (#2805): ``'oci'`` (an OCI 11 status), ``'o9i'`` (9i's
-    OALL8 status) or ``'o8i'`` (8i's). Empty for a thin session."""
-    if Form == 'oci':
+    status instead (#2805): ``'oci'`` or ``'o111'`` (an OCI 11 status),
+    ``'o9i'`` (9i's OALL8 status) or ``'o8i'`` (8i's). Empty for a thin
+    session."""
+    if Form in ('oci', 'o111'):
         try:
             Status = decode_oci11_status(Packet, Executed=False)
         except DataError:
@@ -25634,6 +25635,17 @@ def _aq_pre_9(Pre9: bool) -> dict:
     return {'pre_9': Pre9, 'has_enq_tail': not Pre9, 'has_deq_tail': not Pre9}
 
 
+def _aq_pre_11_2(Pre112: bool) -> dict:
+    # What 11.1's enqueue leaves out, as OCI 11.2 writes it to 11.1.0.6
+    # (#3027): the 12 bytes after the extensions and the sender's two charset
+    # pointers. A decoder derives both from `pre_11_2`.
+    return {
+        'pre_11_2': Pre112,
+        'has_enq_block': not Pre112,
+        'has_sender_charsets': not Pre112,
+    }
+
+
 def _aq_msg_props_values(Props, FieldVersion: int, Pre102: bool = False) -> dict:
     # A message's properties as a request carries them (_AQ_MSG_PROPS), the
     # values python-oracledb's write_msg_props gives: no attempts and no
@@ -25730,14 +25742,16 @@ _OBJECT_IMAGE_FROM_THIN = wire_schema.compile_decoder(_OBJECT_IMAGE, _THIN)
 
 # The native forms' AQ codecs (#2805), by the form a session speaks: OCI 11.2's
 # to 10g and 11g ('oci'), OCI 9.2's to 9.2 ('o9i') and to 8.1.7 ('o8i'). The
-# dequeue's is OCI 11.2's narrow one to 10g ('oci10').
+# dequeue's is OCI 11.2's narrow one to 10g ('oci10'). OCI 11.2 writes 11.1 its
+# narrow form at 11.1's widths ('o111', #3027).
 _AQ_FORM_CODEC: dict[str, Any] = {
     'oci': _OCI_WIDE,
     'oci10': _OCI,
+    'o111': _O111,
     'o9i': _O9I,
     'o8i': _O8I,
 }
-_AQ_FORMS = ('oci', 'o9i', 'o8i')
+_AQ_FORMS = ('oci', 'o111', 'o9i', 'o8i')
 # A queue's payload in a native form, a RAW or JSON queue's as an object
 # queue's, is the image an object bind carries, both ways (_OBJECT_IMAGE).
 _OBJECT_IMAGE_FORM = {
@@ -25906,7 +25920,7 @@ def decode_aq_payload(
     """A message's payload (#128): an object queue's object image, as a column
     of that type reads, or a RAW or JSON queue's image past its header; None
     for none. The caller makes the object or the JSON value of it. ``Form``
-    reads a native form's: 'oci', 'o9i' or 'o8i' (#2805)."""
+    reads a native form's: 'oci', 'o111', 'o9i' or 'o8i' (#2805)."""
     if IsObject and Form:
         from seerdb.common.dbobject import ObjectImage
 
@@ -25990,8 +26004,8 @@ def encode_aq_enq(
 ) -> bytes:
     """An enqueue (TNS_FUNC_AQ_ENQ, #128): _AQ_ENQ after the function header,
     then the payload. ``Pre102`` writes it as a 9.2 or 8.1.7 server reads it,
-    ``Form`` in a native form (#2805): 'oci' to 10g or 11g, 'o9i' to 9.2,
-    'o8i' to 8.1.7."""
+    ``Form`` in a native form (#2805): 'oci' to 10g or 11.2, 'o111' to 11.1,
+    'o9i' to 9.2, 'o8i' to 8.1.7."""
     QName = Queue.name.encode('utf-8')
     Object = Queue.payload_type is not None
     Raw = not Queue.is_json and not Object
@@ -26000,6 +26014,7 @@ def encode_aq_enq(
         **_AQ_ENQ_FIXED,
         **_aq_msg_props_values(Props, FieldVersion, Pre102),
         **_aq_pre_9(Form == 'o8i'),
+        **_aq_pre_11_2(Form == 'o111'),
         **_aq_texts(FieldVersion, Form),
         'queue_name_length': len(QName),
         'queue_name': QName,
@@ -26057,8 +26072,8 @@ def encode_aq_deq(Seq: int, FieldVersion: int, Queue, Form: str = '') -> bytes:
     elif Form == 'oci' and FieldVersion < FIELD_VERSION_11_2:
         Body = _AQ_DEQ_FORM['oci10'](_aq_unsigned(Values))
     else:
-        # The wide form, OCI 11.2's to 11g and OCI 9.2's to 9.2; 8.1.7's is
-        # the narrow one at its codec's widths.
+        # The wide form, OCI 11.2's to 11g and OCI 9.2's to 9.2; 8.1.7's and
+        # 11.1's are the narrow one at their codecs' widths.
         Wide = Form in ('oci', 'o9i')
         Body = _AQ_DEQ_FORM[Form]({**_aq_unsigned(Values), 'deq_wide': Wide})
     return _fun_header(TNS_FUNC_AQ_DEQ, Seq, FieldVersion) + Body

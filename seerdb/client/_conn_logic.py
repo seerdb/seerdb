@@ -2339,10 +2339,11 @@ class _ConnectionLogic:
 
     def _aq_form(self) -> str:
         # The native form a session's AQ calls take (encode_aq_enq's `Form`):
-        # OCI 11.2's on a native 10g or 11g session, OCI 9.2's on a native 9.2
-        # one and on 8i; none on a thin session, whose calls are thin's.
+        # OCI 11.2's on a native 10g or 11g session, at 11.1's widths to 11.1
+        # (#3027), OCI 9.2's on a native 9.2 one and on 8i; none on a thin
+        # session, whose calls are thin's.
         if getattr(self, '_native11', False):
-            return 'oci'
+            return 'o111' if self.field_version == FIELD_VERSION_11_1 else 'oci'
         Dialect = getattr(self, '_dialect', None)
         if isinstance(Dialect, O8iDialect):
             return 'o8i'
