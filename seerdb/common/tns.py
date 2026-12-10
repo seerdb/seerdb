@@ -21772,8 +21772,10 @@ def encode_chgpwd_oci11(
     Current: str,
     New: str,
     Pairs: list[tuple[bytes, bytes]],
+    FieldVersion: int = FIELD_VERSION_11_2,
 ) -> bytes:
-    """Change the session user's password, in 11g's native form."""
+    """Change the session user's password, in 11g's native form. ``FieldVersion``
+    is the server's: 11.1's widths to 11.1, as the login's (#3027)."""
     Out: list[tuple[bytes, bytes, int]] = [
         (b'AUTH_SESSKEY', b'', 1),
         (
@@ -21788,7 +21790,7 @@ def encode_chgpwd_oci11(
         ),
     ]
     Out += [(K, V, 0) for K, V in Pairs]
-    return _auth_call_oci(TTI_AUTH, Seq, User, _OCI11_CHGPWD_MODE, Out)
+    return _auth_call_oci(TTI_AUTH, Seq, User, _OCI11_CHGPWD_MODE, Out, FieldVersion)
 
 
 def decode_chgpwd_reply_oci11(Data: bytes) -> bytes:

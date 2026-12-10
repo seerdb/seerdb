@@ -1798,6 +1798,7 @@ class AsyncOracleConnect(_ConnectionLogic):
                             old_password,
                             new_password,
                             self._o7_session_pairs(),
+                            self.field_version,
                         )
                     )
                 )

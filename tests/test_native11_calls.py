@@ -2139,6 +2139,38 @@ class Native111LoginTest(unittest.TestCase):
         self.assertEqual(len(Wide) - len(Ours), 4 * 7 + 4)
 
 
+class Native111ChangePasswordTest(unittest.TestCase):
+    # A password change on an open session to Oracle 11.1 (#3027), as OCI
+    # 11.2's OCIPasswordChange sends it to 11.1.0.6: the login's AUTH at 11.1's
+    # widths. Sent at 11.2's, 11.1 refused it with ORA-01075.
+    @staticmethod
+    def _read(Message):
+        from seerdb.common import wire_schema
+        from seerdb.common.schemas import _AUTH_HEAD, _KEY_VALUE_PAIR
+        from seerdb.common.tns import _O111
+
+        Read = wire_schema.compile_decoder(
+            (*_AUTH_HEAD, ('each', 'pairs', 'pair_count', _KEY_VALUE_PAIR)), _O111
+        )
+        (Fields, Rest) = Read(Message, {'user_prefixed': True, 'user_raw': False})
+        return (Fields, bytes(Rest))
+
+    def test_the_change_is_ocis_at_11_1s_widths(self):
+        from seerdb.common.tns import encode_chgpwd_oci11
+
+        (Theirs, _) = self._read(_capture('oci111_change_password.hexdump'))
+        Message = encode_chgpwd_oci11(
+            Theirs['seq'], b'pyo', bytes(32), 'pyo456', 'pyo123', [], FIELD_VERSION_11_1
+        )
+        (Ours, Rest) = self._read(Message)
+        self.assertEqual(Rest, b'')
+        Head = ('subtype', 'seq', 'mode', 'user_length', 'user')
+        self.assertEqual([Ours[F] for F in Head], [Theirs[F] for F in Head])
+        Keys = [bytes(P['key']) for P in Ours['pairs']]
+        self.assertEqual(Keys, [b'AUTH_SESSKEY', b'AUTH_PASSWORD', b'AUTH_NEWPASSWORD'])
+        self.assertEqual(Keys, [bytes(P['key']) for P in Theirs['pairs']][:3])
+
+
 class Native111ObjectBindTest(unittest.TestCase):
     # An object's and a REF's bind descriptor to Oracle 11.1 (#3027): 11.1's
     # (_OAC_111), OCI 11.2's without its lead byte, which a descriptor of

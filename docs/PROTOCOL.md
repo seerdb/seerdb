@@ -1389,8 +1389,11 @@ and the two compared message by message:
   OCI's primitives with those two widths, which the schemas' OCI fields
   otherwise keep. The OCI count's unset high half is an `n8_rest` field.
 
-The login runs so. The calls after it follow the same widths, with each
-message's own differences from 11.2:
+The login runs so, and so does a password change on the open session: OCI
+11.2's OCIPasswordChange sends 11.1 the login's AUTH at these widths. Sent at
+11.2's, 11.1 refuses it with ORA-01075 (*you are currently logged on*). The
+calls after it follow the same widths, with each message's own differences from
+11.2:
 
 - **The execute** is 10g's narrow head at 11.1's widths, then 10g's four zeros
   and two indicators and 14 zeros, where 11.2 sends 32. Its bind descriptors are
