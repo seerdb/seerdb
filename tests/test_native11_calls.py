@@ -2058,6 +2058,24 @@ class Native11RefBindTest(_At11g):
                 self.assertEqual(_encode_oci11_bind_oac(Ref), Descriptor)
                 self.assertEqual(_encode_oci11_bind_value(Ref), Value)
 
+    def test_an_execute_carries_the_bind(self):
+        # The execute reads each descriptor's declared size, for its wide
+        # binds; a REF's descriptor, an object's in all but its type, is read
+        # as well as a scalar's.
+        from seerdb.common.dbobject import DbRef
+
+        Captured = _capture('oci11_ref_bind.hexdump')
+        (Descriptor, Toid, Value) = self._parts('oci11_ref_bind.hexdump')
+        Message = encode_oci11_execute(
+            Captured[2],
+            Native11BindRequestTest._sql_of(Captured),
+            3,
+            1,
+            [DbRef(Value[1:], type_oid=Toid)],
+        )
+        self.assertIn(Descriptor, Message)
+        self.assertTrue(Message.endswith(Value))
+
     def test_a_ref_column_keeps_its_type_identity(self):
         from seerdb.common.tns import _o9i_oall8_columns
         from seerdb.common.tns_consts import TNS_TYPE_REF
@@ -2453,6 +2471,30 @@ class Native111ReturningTest(unittest.TestCase):
         Rows, Terminal, _ = decode_oci11_rows(Rest, Columns)
         self.assertEqual(Rows, [['AAAXpPAAEAAAAGQAAA', 1]])
         self.assertEqual(decode_oci11_status(Terminal)['error_code'], 0)
+
+
+class Native111WideBindTest(unittest.TestCase):
+    # A bind declared wider than 4000 bytes goes behind the row's others, at
+    # 11.1 as at 11.2 (#3027). 11.1's descriptor has no lead byte, so its
+    # declared size sits a byte earlier than in OCI's; read at OCI's offset, a
+    # declared VARCHAR Var stayed in place and swapped columns with the next
+    # bind.
+    def test_a_declared_var_goes_behind_a_plain_bind(self):
+        from seerdb.common.datatypes import Var
+
+        for FieldVersion in (FIELD_VERSION_11_1, FIELD_VERSION_11_2):
+            with self.subTest(FieldVersion):
+                Wide = Var(str)
+                Wide.setvalue(0, 'first')
+                Message = encode_oci11_execute(
+                    3,
+                    b'INSERT INTO t VALUES (:1, :2, :3)',
+                    3,
+                    1,
+                    [1, Wide, 'second'],
+                    FieldVersion=FieldVersion,
+                )
+                self.assertLess(Message.index(b'second'), Message.index(b'first'))
 
 
 class Native111RowImageTest(unittest.TestCase):
