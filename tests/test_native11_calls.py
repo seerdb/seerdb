@@ -2566,6 +2566,42 @@ class Native111RowImageTest(unittest.TestCase):
             decode_oci11_rows(Cut, Columns)
 
 
+class Native111BatchErrorsTest(unittest.TestCase):
+    # 11.1's status after an array DML in batch-errors mode (#3027), as 11.1.0.6
+    # answers OCI 11.2's own inserts: each of the three arrays follows its own
+    # count inside the status, the codes and the offsets each packed into one
+    # value. Read at 11.2's layout, the status ran past its end and the reader
+    # waited for bytes that never came.
+    def setUp(self):
+        from seerdb.common.tns import _DECODE_FIELD_VERSION
+
+        Token = _DECODE_FIELD_VERSION.set(FIELD_VERSION_11_1)
+        self.addCleanup(_DECODE_FIELD_VERSION.reset, Token)
+
+    def _errors(self, Name):
+        Status = decode_oci11_status(_capture(Name))
+        self.assertEqual(
+            (Status['error_code'], Status['message']),
+            (24381, 'ORA-24381: error(s) in array DML'),
+        )
+        return Status['batch_errors']
+
+    def test_one_failed_row(self):
+        Errors = self._errors('oci111_batch_errors_1_reply.hexdump')
+        self.assertEqual([(E['offset'], E['code']) for E in Errors], [(1, 1)])
+        self.assertTrue(Errors[0]['message'].startswith('ORA-00001: unique constraint'))
+
+    def test_two_failed_rows(self):
+        Errors = self._errors('oci111_batch_errors_2_reply.hexdump')
+        self.assertEqual([(E['offset'], E['code']) for E in Errors], [(1, 1), (3, 1)])
+
+    def test_a_hundred_failed_rows_chunk_their_offsets(self):
+        # 400 bytes of offsets go in chunks, the 200 of codes in one piece.
+        Errors = self._errors('oci111_batch_errors_100_reply.hexdump')
+        self.assertEqual([E['offset'] for E in Errors], list(range(1, 101)))
+        self.assertEqual({E['code'] for E in Errors}, {1})
+
+
 class Native111LobTest(unittest.TestCase):
     # A LOB's calls to Oracle 11.1 (#3027), against sqlplus 11.2's dedicated
     # session with 11.1.0.6: the offsets and amounts are TTC's ub8s.

@@ -1422,7 +1422,12 @@ message's own differences from 11.2:
 - **The status** is 8i's (`_O8I_STATUS`) behind a `ub4` call status and the
   `ub2` sequence, at fixed widths (`_O111_STATUS`): 66 bytes, where 11.2's OER
   is 136. A DML's oerrdd is the touched row's universal rowid, which 11.2 sends
-  behind its OER instead.
+  behind its OER instead. An array DML's batch errors are inside it, each array
+  behind its own count, where 11.2 puts the three counts in its OER and the
+  arrays after it: the codes and the offsets each one value of `ub2`s or
+  `ub4`s (a length byte, or past 252 bytes `0xFE`, chunks and a zero; 100
+  failed rows chunk their offsets), the messages a count, an indicator byte
+  (`0x0e`) and each message's `ub4` length, text and six bytes.
 - **The cursor close** is 11.2's at 11.1's widths.
 - **A LOB's calls** are 10g's narrow ones at 11.1's widths, but a LOB offset or
   amount is TTC's ub8, a length byte and the magnitude, as thin writes it

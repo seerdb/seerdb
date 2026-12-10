@@ -1662,12 +1662,23 @@ _O8I_RPA: wire_schema.Schema = (
 # batch-error arrays, which 8i never fills (it has no array DML); and, when
 # the code is set, the message. Read from 311 statuses of a live 8.1.7 with
 # nothing left over.
+def _o111_batch_array(name: str, count: str) -> wire_schema.Schema:
+    # A batch-error code or offset array as Oracle 11.1 writes it in the native
+    # form (#3027): the count, then, when there are elements, one value of them
+    # all at their fixed widths, framed as any value is: a length byte, or past
+    # 252 bytes 0xFE, chunks and a zero. Measured with 1, 2 and 100 failed rows.
+    return (('n4', count), ('when', count, (('value', name),)))
+
+
 # Oracle 11.1's status in the native form (#3027): 8i's (_O8I_STATUS) behind
 # a ub4 call status and the end-to-end sequence, its rowid without the pad 9i
 # adds, at fixed widths. A DML's oerrdd is the touched row's universal rowid,
 # where 11.2 sends it behind the OER. Measured against sqlplus 11.2's session
 # with 11.1.0.6: a query's status is 66 bytes, an insert's 80, and an error's
-# message follows the batch counts.
+# message follows the batch arrays. Each array follows its own count: the
+# codes' and the offsets' (_o111_batch_array), then the messages', a count, an
+# indicator (0x0e from 11.1.0.6) and each message's length, text and six bytes,
+# as OCI 11.2 reads them from 11.1.0.6 with 1, 2 and 100 failed rows.
 _O111_STATUS: wire_schema.Schema = (
     ('const', bytes([TTI_OER])),
     ('n4', 'status'),
@@ -1696,9 +1707,16 @@ _O111_STATUS: wire_schema.Schema = (
     ('n4', 'iterations'),
     ('n2', 'oerrdd_length'),
     ('when', 'oerrdd_length', (('value', 'oerrdd'),)),
-    ('n4', 'batch_code_count'),
-    ('n4', 'batch_offset_count'),
+    *_o111_batch_array('batch_codes', 'batch_code_count'),
+    *_o111_batch_array('batch_offsets', 'batch_offset_count'),
     ('n4', 'batch_message_count'),
+    ('when', 'batch_message_count', (('u8', 'batch_message_indicator'),)),
+    (
+        'each',
+        'batch_messages',
+        'batch_message_count',
+        (('n4', 'length'), ('chr', 'text'), ('pad', 6)),
+    ),
 )
 
 
