@@ -17059,6 +17059,44 @@ _SQLSTATE_TO_ORA = {
 _ORA_UNHANDLED_USER_EXCEPTION = 6510
 _USER_EXCEPTION_STATE = re.compile(r'U[0-9A-Z]{4}\Z')
 
+# TO_DATE's and TO_TIMESTAMP's format errors (#2903). PostgreSQL files them all
+# under invalid_datetime_format or datetime_field_overflow; Oracle names each,
+# and PostgreSQL's message says which: the field the value was read for, or
+# the 12-hour clock. Each is (a pattern on the message, matched without regard
+# to case, by Python and by PostgreSQL's ~*; Oracle's code), the first that
+# matches winning. Measured against 23ai and 11.2:
+# - a blank value (the field read nothing) is ORA-01840 on 23ai, ORA-01841 on
+#   11.2 (SQL*Loader binds a blank date field so); 23ai's is taken;
+# - a year's is ORA-01841, a month name's ORA-01843, any other field's (a
+#   number's) ORA-01858;
+# - a 12-hour clock's hour of 13 or more is ORA-01849.
+# A value out of its field's range (month 13, day 32, hour 25) is one message,
+# `date/time field value out of range`, for every field, where Oracle has a
+# code for each; it is left unmapped.
+_ORA_DATE_INPUT_TOO_SHORT = 1840
+_ORA_DATE_YEAR = 1841
+_ORA_DATE_MONTH = 1843
+_ORA_DATE_HOUR_12 = 1849
+_ORA_DATE_NON_NUMERIC = 1858
+_DATETIME_STATES = ('22007', '22008')
+_DATETIME_ERRORS = (
+    ('^invalid value "" for ', _ORA_DATE_INPUT_TOO_SHORT),
+    ('^invalid value ".*" for "(s?y,?yyy|yyy|yy|y|rrrr|rr)"', _ORA_DATE_YEAR),
+    ('^invalid value ".*" for "(mon|month)"', _ORA_DATE_MONTH),
+    ('^invalid value ', _ORA_DATE_NON_NUMERIC),
+    ('^hour ".*" is invalid for the 12-hour clock', _ORA_DATE_HOUR_12),
+)
+
+
+def _datetime_error(sqlstate: str, message: str) -> int | None:
+    # A TO_DATE format error's Oracle code (_DATETIME_ERRORS), None for any
+    # other error.
+    if sqlstate in _DATETIME_STATES:
+        for pattern, code in _DATETIME_ERRORS:
+            if re.match(pattern, message, re.IGNORECASE):
+                return code
+    return None
+
 
 _ORA_MESSAGE = {
     _ORA_VIRTUAL_COLUMN_INSERT: 'INSERT operation disallowed on virtual columns',
@@ -17080,6 +17118,13 @@ _ORA_MESSAGE = {
     # The same in every release (#2110).
     ORA_NAME_ALREADY_USED: 'name is already used by an existing object',
     _ORA_UNHANDLED_USER_EXCEPTION: 'PL/SQL: unhandled user-defined exception',
+    _ORA_DATE_INPUT_TOO_SHORT: 'input value not long enough for date format',
+    _ORA_DATE_YEAR: '(full) year must be between -4713 and +9999, and not be 0',
+    _ORA_DATE_MONTH: 'not a valid month',
+    _ORA_DATE_HOUR_12: 'hour must be between 1 and 12',
+    _ORA_DATE_NON_NUMERIC: (
+        'a non-numeric character was found where a numeric was expected'
+    ),
 }
 
 
@@ -17177,6 +17222,9 @@ def _ora_code_for(exc) -> int:
     if _USER_EXCEPTION_STATE.match(sqlstate):
         # A PL/SQL block's own exception, raised and not caught (#2444).
         return _ORA_UNHANDLED_USER_EXCEPTION
+    datetime = _datetime_error(sqlstate, _primary_message(exc))
+    if datetime is not None:
+        return datetime
     return _SQLSTATE_TO_ORA.get(sqlstate, ORA_INVALID_SQL_STATEMENT)
 
 
@@ -17434,6 +17482,10 @@ _PLSQL_ERROR_DDL = (
     f'THEN -{_ORA_JSON_SYNTAX_ERROR} '
     "WHEN $1 = '42601' AND $2 ~ '^syntax error at .* of jsonpath input' "
     f'THEN -{_ORA_JSON_PATH_SYNTAX_ERROR} '
+    + ''.join(
+        f'WHEN $1 IN {_DATETIME_STATES!r} AND $2 ~* {_sql_text(pattern)} THEN -{code} '
+        for pattern, code in _DATETIME_ERRORS
+    )
     + ''.join(
         f"WHEN $1 = '{state}' THEN -{code} " for state, code in _SQLSTATE_TO_ORA.items()
     )
