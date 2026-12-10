@@ -1389,8 +1389,29 @@ and the two compared message by message:
   OCI's primitives with those two widths, which the schemas' OCI fields
   otherwise keep. The OCI count's unset high half is an `n8_rest` field.
 
-The login runs so. The calls after it are measured from the same captures, one
-at a time; until each is, a native session to 11.1 is refused.
+The login runs so. The calls after it follow the same widths, with each
+message's own differences from 11.2:
+
+- **The execute** is 10g's narrow head at 11.1's widths, then 10g's four zeros
+  and two indicators and 14 zeros, where 11.2 sends 32. Its bind descriptors are
+  `_OAC`'s non-OCI fields only, 29 bytes: no lead byte, padding or column id
+  (`_OAC_111`). seerdb's execute of a query is sqlplus's byte for byte.
+- **The describe** has no lead byte after a column's marker, and so none of a
+  plain column's padding or its column id (`_DCB_COLUMN_111`); its trailer
+  carries the query key, as 11.2's does.
+- **The row header and the bind prompt** are python-oracledb's, at fixed widths:
+  a flags byte, a `ub2` count, two `ub4`s and a `ub2`, then the bit vector's and
+  the rowid's `ub4` lengths (`_O111_RXH`, `_IOV`), 22 bytes without a vector,
+  where 11.2's are 9.2's 50.
+- **The status** is 8i's (`_O8I_STATUS`) behind a `ub4` call status and the
+  `ub2` sequence, at fixed widths (`_O111_STATUS`): 66 bytes, where 11.2's OER
+  is 136. A DML's oerrdd is the touched row's universal rowid, which 11.2 sends
+  behind its OER instead.
+- **The cursor close** is 11.2's at 11.1's widths.
+
+Queries, fetches, binds, DML and PL/SQL blocks run so. What else a session
+does is measured the same way; until all of it is, a native session to 11.1 is
+refused.
 
 ### 4.2 Data Type Negotiation (TTI_DTY)
 
