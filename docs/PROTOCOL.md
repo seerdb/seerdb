@@ -1402,7 +1402,10 @@ message's own differences from 11.2:
 - **The row header and the bind prompt** are python-oracledb's, at fixed widths:
   a flags byte, a `ub2` count, two `ub4`s and a `ub2`, then the bit vector's and
   the rowid's `ub4` lengths (`_O111_RXH`, `_IOV`), 22 bytes without a vector,
-  where 11.2's are 9.2's 50.
+  where 11.2's are 9.2's 50. A DML RETURNING's reply has the same prompt, then
+  11.2's returned rows.
+- **A ROWID column's cell** is 8i's, unaligned: a size and 13 bytes (`0e
+  4f7a0100 0400 00 90010000 0000`), where 9.2's and 11.2's are 16.
 - **Row images** are 11.2's, with the same `0x08` bit in the header's flags
   byte (`06 1a`, against `06 02` for plain rows). 11.1 sends them for a SELECT
   of a table's whole row whose columns are all plain scalars, read with no sort.

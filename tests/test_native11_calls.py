@@ -25,6 +25,7 @@ from seerdb.common.tns import (
     decode_oci11_block,
     decode_oci11_describe,
     decode_oci11_piggybacks,
+    decode_oci11_returning,
     decode_oci11_rows,
     decode_oci11_status,
     encode_oci11_close_cursors,
@@ -2221,6 +2222,33 @@ class Native111QueryTest(unittest.TestCase):
         self.assertEqual(Directions, [0x10, 0x10])
         self.assertEqual(Values, [b'\xc1+', b'bound'])
         self.assertEqual(decode_oci11_status(Rest)['error_code'], 0)
+
+
+class Native111ReturningTest(unittest.TestCase):
+    # A DML RETURNING's reply and a ROWID column at 11.1 (#3027), against
+    # sqlplus 11.2's dedicated session with 11.1.0.6.
+
+    def setUp(self):
+        set_decode_field_versions(FIELD_VERSION_11_1, FIELD_VERSION_11_1)
+        self.addCleanup(set_decode_field_versions, 6, 6)
+
+    def test_a_returning_reply_reads_behind_11_1s_bind_prompt(self):
+        # The 22-byte prompt and its OUT direction, then the returned 'two'.
+        Records, Rest, _ = decode_oci11_returning(
+            _capture('oci111_returning_reply.hexdump'), 1, [0], 1
+        )
+        self.assertEqual([R['return_values'] for R in Records], [[[b'two']]])
+        Status = decode_oci11_status(Rest)
+        self.assertEqual((Status['error_code'], Status['command_type']), (0, 2))
+
+    def test_a_rowid_column_is_8is_cell(self):
+        # 13 bytes unaligned, where 9.2's are 16.
+        Columns, Rest = decode_oci11_describe(
+            _capture('oci111_rowid_query_reply.hexdump')
+        )
+        Rows, Terminal, _ = decode_oci11_rows(Rest, Columns)
+        self.assertEqual(Rows, [['AAAXpPAAEAAAAGQAAA', 1]])
+        self.assertEqual(decode_oci11_status(Terminal)['error_code'], 0)
 
 
 class Native111RowImageTest(unittest.TestCase):
