@@ -22241,6 +22241,8 @@ _TPC_CHANGE_STATE_THIN = wire_schema.compile_encoder(_TPC_CHANGE_STATE, _THIN)
 _TPC_CHANGE_STATE_FROM_THIN = wire_schema.compile_decoder(_TPC_CHANGE_STATE, _THIN)
 _TPC_CHANGE_STATE_OCI_WIDE = wire_schema.compile_encoder(_TPC_CHANGE_STATE, _OCI_WIDE)
 _TPC_CHANGE_STATE_OCI = wire_schema.compile_encoder(_TPC_CHANGE_STATE, _OCI)
+_TPC_SWITCH_O111 = wire_schema.compile_encoder(_TPC_SWITCH, _O111)
+_TPC_CHANGE_STATE_O111 = wire_schema.compile_encoder(_TPC_CHANGE_STATE, _O111)
 
 
 def _tpc_fields(Seq: int, Operation: int, Xid, Context: bytes | None) -> dict:
@@ -22325,11 +22327,16 @@ def encode_oci11_tpc_switch(
     ExternalName: bytes | None = None,
 ) -> bytes:
     """Start, resume or detach a global transaction branch on a native 10g or
-    11g session, with the names from 11.1 (#3019)."""
-    return _TPC_SWITCH_OCI_WIDE(
+    11g session, with the names from 11.1 (#3019); to 11.1 at its widths
+    (#3027)."""
+    Encode = (
+        _TPC_SWITCH_O111 if FieldVersion == FIELD_VERSION_11_1 else _TPC_SWITCH_OCI_WIDE
+    )
+    return Encode(
         {
             **_oci11_tpc_fields(Seq, Operation, Xid, Context),
             **_tpc_names(FieldVersion, InternalName, ExternalName, Oci=True),
+            'has_timeout_pad': FieldVersion != FIELD_VERSION_11_1,
             'flags': Flags,
             'timeout': Timeout,
             'app_value_present': True,
@@ -22350,7 +22357,10 @@ def encode_oci11_tpc_change_state(
 ) -> bytes:
     """Prepare, commit or roll back a branch on a native 10g or 11g session."""
     Wide = FieldVersion >= FIELD_VERSION_11_2
-    Encode = _TPC_CHANGE_STATE_OCI_WIDE if Wide else _TPC_CHANGE_STATE_OCI
+    if FieldVersion == FIELD_VERSION_11_1:
+        Encode = _TPC_CHANGE_STATE_O111  # 11.1's widths (#3027)
+    else:
+        Encode = _TPC_CHANGE_STATE_OCI_WIDE if Wide else _TPC_CHANGE_STATE_OCI
     return Encode(
         {
             **_oci11_tpc_fields(Seq, Operation, Xid, Context),
@@ -22395,6 +22405,7 @@ def encode_pre10_tpc_switch(
         {
             **_oci11_tpc_fields(Seq, Operation, Xid, Context),
             **_tpc_names(FIELD_VERSION_9_2, None, None),
+            'has_timeout_pad': True,
             'flags': Flags,
             'timeout': Timeout,
             'app_value_present': True,

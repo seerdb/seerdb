@@ -3333,7 +3333,8 @@ _TPC_SWITCH: wire_schema.Schema = (
     *_XID_HEAD,
     ('n4', 'flags'),
     ('n4', 'timeout'),
-    ('only', 'oci', (('pad', 4),)),
+    # Four bytes no field is known for, which OCI sends all but 11.1 (#3027).
+    ('only', 'oci', (('when', 'has_timeout_pad', (('pad', 4),)),)),
     ('ptr', 'app_value_present'),
     ('ptr', 'return_context_present'),
     ('ptr', 'return_length_present'),

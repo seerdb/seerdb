@@ -10154,6 +10154,13 @@ database name length 200 is greater than maximum (64)", though one of 65 went
 through. 11.2 to 23ai took 65 bytes of either. With neither set, 11.1 refuses a switch,
 so seerdb sends `seerdb` and `seerdb_1` there (#3011).
 
+**11.1 in the native form (#3027).** OCI 11.2's OCITransStart, OCITransDetach,
+OCITransPrepare and OCITransCommit to 11.1.0.6 are 11.2's switch and change of
+state at 11.1's widths (§4.1.6): each pointer a byte, the operation a `ub4`,
+and none of the four bytes 11.2's switch has behind its timeout. Sent in 11.2's
+form, 11.1 closes the connection. seerdb's are OCI's byte for byte; the context
+11.1 returns is 152 bytes.
+
 ## 29. Advanced Queuing (#128)
 
 Enqueue/dequeue via `connection.queue(name[, payload_type])` →
