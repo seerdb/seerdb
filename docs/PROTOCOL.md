@@ -1451,9 +1451,9 @@ calls after it follow the same widths, with each message's own differences from
   two `ub4`s 8, the Kerberos key's and target's pointers and lengths 10. Sent
   in 11.2's form, 11.1 fails the call it rides on or closes the connection.
 
-Queries, fetches, binds, DML and PL/SQL blocks run so. What else a session
-does is measured the same way; until all of it is, a native session to 11.1 is
-refused.
+Everything else a session does was measured the same way, and runs so: a
+native session to 11.1, dedicated or pooled, passes the integration suite as one
+to 11.2 does.
 
 ### 4.2 Data Type Negotiation (TTI_DTY)
 

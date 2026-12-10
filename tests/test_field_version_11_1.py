@@ -75,19 +75,21 @@ class TestPro(unittest.TestCase):
                 self.assertEqual(conn.field_version, FIELD_VERSION_9_2)
                 self.assertIsInstance(conn._dialect, O8iDialect)
 
-    def test_the_native_form_is_refused_before_its_dty(self):
-        # 11.1 waits for a data-type table the native form doesn't send, so the
-        # login timed out; it is refused once the PRO names the release (#3020,
-        # #3027). The thin form goes on.
-        from seerdb.common.exceptions import NotSupportedError
+    def test_the_native_form_sends_its_type_table(self):
+        # 11.1 waits for a data-type table, which the native form sends it once
+        # the PRO names the release (#3027); without one the login timed out, and
+        # the native form to 11.1 was refused (#3020).
+        from seerdb.common.tns import _DTY_OCI111_ENTRIES, encode_dty_table
 
         for cls in (OracleConnect, AsyncOracleConnect):
             with self.subTest(cls=cls.__name__):
                 conn = self.negotiated(cls, PRO_11_1_WINDOWS)
-                conn._native11_check_release()
                 conn._native11 = True
-                with self.assertRaises(NotSupportedError):
-                    conn._native11_check_release()
+                self.assertTrue(
+                    conn._native11_dty().endswith(
+                        encode_dty_table(_DTY_OCI111_ENTRIES, 2)
+                    )
+                )
 
 
 class TestDescribe(unittest.TestCase):
