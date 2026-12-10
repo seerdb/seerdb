@@ -21841,6 +21841,7 @@ def decode_token_rpa_oci(Data: bytes) -> tuple:
 
 
 _SESSION_RELEASE_OCI = wire_schema.compile_encoder(_SESSION_RELEASE, _OCI)
+_SESSION_RELEASE_O111 = wire_schema.compile_encoder(_SESSION_RELEASE, _O111)
 SESSION_RELEASE_MODE_EXIT = 3
 _SESSION_RELEASE_ONEWAY_THIN = wire_schema.compile_encoder(
     _SESSION_RELEASE_ONEWAY, _THIN
@@ -21878,13 +21879,19 @@ def encode_session_release(
 
 
 def encode_session_release_oci(
-    Seq: int, Mode: int = SESSION_RELEASE_MODE_EXIT
+    Seq: int,
+    Mode: int = SESSION_RELEASE_MODE_EXIT,
+    FieldVersion: int = FIELD_VERSION_11_2,
 ) -> bytes:
     """Release a pooled 11g session in the native form (#2466), as sqlplus 11.2
-    does when it closes the connection."""
-    return _SESSION_RELEASE_OCI(
-        {'seq': Seq, 'tag_pointer': False, 'tag_length': 0, 'mode': Mode}
+    does when it closes the connection; to 11.1 at its widths (#3027), the tag
+    pointer a byte. 11.1 does not answer 11.2's, and keeps the pooled server."""
+    Encode = (
+        _SESSION_RELEASE_O111
+        if FieldVersion == FIELD_VERSION_11_1
+        else _SESSION_RELEASE_OCI
     )
+    return Encode({'seq': Seq, 'tag_pointer': False, 'tag_length': 0, 'mode': Mode})
 
 
 # --- The 11g native calls, for a pooled 11g session (#2466) -------------------

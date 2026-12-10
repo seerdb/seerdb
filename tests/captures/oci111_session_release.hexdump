@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Peter Lemenkov <lemenkov@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# sqlplus 11.2's session release to Oracle 11.1 (#3027) as it exits a
+# DRCP-pooled session: the tag pointer (a byte at 11.1's widths), the tag's
+# length and mode 3.
+# Captured 2026-12-10 through tools/capture_proxy.py: sqlplus 11.2 (instant
+# client 11.2, x86-64 Linux) with Oracle 11.1.0.6 (Windows, 32-bit) through
+# its pooled server (SERVER=POOLED). The TTC payload, without the packet's
+# header, as `hexdump -C` output; the offset column and the |ascii| gutter
+# are ignored by tests.replay.parse_hexdump.
+00000000  03 a3 19 00 00 00 00 00  03 00 00 00              |............|
+0000000c

@@ -2525,7 +2525,9 @@ class Oci11Dialect(Oall8Dialect):
         return decode_oci11_describe(reply)
 
     def _decode_rows(self, buf: bytes, columns: list, last_row: list | None) -> tuple:
-        return decode_oci11_rows(buf, columns, last_row)
+        # 11.1's pool sends its session return between a first query's
+        # describe and its rows (#3027), where 11.2's leads the reply.
+        return decode_oci11_rows(self._session_return(buf), columns, last_row)
 
     def _encode_query(self, sql_text: bytes, bind: list | None) -> bytes:
         self._check_binds(bind)

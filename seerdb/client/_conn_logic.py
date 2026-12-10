@@ -1228,7 +1228,9 @@ class _ConnectionLogic:
         from seerdb.common.tns import encode_logoff_oci, encode_session_release_oci
 
         if self.server_type == 'pooled':
-            return encode_session_release_oci(self._next_seq())
+            return encode_session_release_oci(
+                self._next_seq(), FieldVersion=self.field_version
+            )
         return encode_logoff_oci(self._next_seq())
 
     def _native11_refuse(self) -> None:
