@@ -1382,9 +1382,9 @@ The PostgreSQL backend does not reproduce all of Oracle. The main limits:
   is 2020-03-29 12:00 +01:00, the instant 23ai shows as 13:00 +02:00.
   Lifting this means a region field in the stored value
   ([#2628](https://github.com/seerdb/seerdb/issues/2628)). A TIMESTAMP
-  literal with a region, `TIMESTAMP '2020-03-28 12:00:00 Europe/Berlin'`, is
-  read at +00:00, a wrong instant; `FROM_TZ` with the region gets it right
-  ([#2633](https://github.com/seerdb/seerdb/issues/2633)).
+  literal with a region, `TIMESTAMP '2020-03-28 12:00:00 Europe/Berlin'`,
+  gets the instant and offset `FROM_TZ` gives it, and the same holds for it
+  from then on.
 - **A WITH TIME ZONE value's UTC time by 1582-10-15.** Where a value's
   offset puts its UTC time on the other side of 1582-10-15 from its wall
   clock, the UTC time is PostgreSQL's, a day in the gap ten days from

@@ -9845,14 +9845,31 @@ _IDIOM_REWRITES: list[
 # the instant via `TIMESTAMPTZ '…'` (which does honour the offset) and the offset
 # itself in seconds. A TIMESTAMP literal with no offset is an ordinary timestamp
 # and is left untouched (#519).
+#
+# A literal ending in a region instead -- TIMESTAMP '<ts> Europe/Berlin', with
+# an optional daylight-saving abbreviation after it (TZD, 'US/Pacific PDT') --
+# is built as FROM_TZ builds it: the wall clock at the region's offset at that
+# instant. PostgreSQL's parse ignored the region and put it at +00:00 (#2633).
+# The abbreviation only tells an ambiguous hour apart in Oracle, and is dropped.
+# A BC literal reaches here with its era after the time ('... 10:00:00 BC',
+# from the signed year's rule): the era stays with the timestamp, and is never
+# taken for a region.
 _TSTZ_LITERAL = re.compile(r"\bTIMESTAMP\s*'([^']*)'", re.IGNORECASE)
 _OFFSET_TAIL = re.compile(r'([+-])(\d{2}):(\d{2})\s*$')
+_REGION_TAIL = re.compile(
+    r'^(.*\d(?:\s+(?:BC|AD))?)\s+(?!(?:BC|AD)\b)'
+    r'([A-Za-z][A-Za-z0-9_/+-]*)(?:\s+[A-Za-z]{1,6})?\s*$',
+    re.IGNORECASE,
+)
 
 
 def _tstz_literal_sub(match: 're.Match') -> str:
     content = match.group(1)
     tail = _OFFSET_TAIL.search(content)
     if tail is None:
+        region = _REGION_TAIL.match(content)
+        if region is not None:
+            return f"from_tz(TIMESTAMP '{region.group(1)}', '{region.group(2)}')"
         return match.group(0)  # a plain TIMESTAMP literal — not WITH TIME ZONE
     sign = -1 if tail.group(1) == '-' else 1
     seconds = sign * (int(tail.group(2)) * 3600 + int(tail.group(3)) * 60)
