@@ -23206,6 +23206,16 @@ _OCI11_RETURN_CUT = 1406  # ORA-01406, fetched column value was truncated
 _OCI11_DML_COMMANDS = frozenset({2, 6, 7, 189})  # INSERT, UPDATE, DELETE, MERGE
 
 
+def _o111_batch_ints(Packed: bytes, Read) -> list[int]:
+    # A batch array's elements, packed into one value (_o111_batch_array).
+    Packed = bytes(Packed)
+    Out = []
+    while Packed:
+        (Value, Packed) = Read(Packed)
+        Out.append(Value)
+    return Out
+
+
 def _o111_status(Data: bytes) -> tuple[dict, bytes]:
     # 11.1's status (_O111_STATUS) under the names 11.2's OER gives the same
     # fields, for decode_oci11_status's readers.
@@ -23274,22 +23284,31 @@ def decode_oci11_status(Data: bytes, Executed: bool = True) -> dict:
             (Cell, Rest) = _O9I_UROWID_CELL_FROM_O9I(Rest)
             if Cell['length']:
                 Rowid = urowid_to_string(bytes(Cell['urowid']))
-        Batch: list[dict] = []
-        Codes = []
-        for _ in range(Oer['batch_code_count']):
-            (Code, Rest) = _OCI.read_n2(Rest)
-            Codes.append(Code)
-        Offsets = []
-        for _ in range(Oer['batch_offset_count']):
-            (Offset, Rest) = _OCI.read_n4(Rest)
-            Offsets.append(Offset)
-        Texts = []
-        for _ in range(Oer['batch_message_count']):
-            (_, Rest) = _OCI.read_n4(Rest)  # the message's length
-            (Text, Rest) = _OCI.read_chr(Rest)
-            _oci_fixed(Rest, 6, 'batch error')
-            Rest = Rest[6:]
-            Texts.append(bytes(Text).decode('utf-8', 'replace').rstrip())
+        if Eleven1:
+            # 11.1's arrays each follow their count, inside the status
+            # (_O111_STATUS); 11.2's follow the OER.
+            Codes = _o111_batch_ints(Oer.get('batch_codes', b''), _O111.read_n2)
+            Offsets = _o111_batch_ints(Oer.get('batch_offsets', b''), _O111.read_n4)
+            Texts = [
+                bytes(M['text']).decode('utf-8', 'replace').rstrip()
+                for M in Oer['batch_messages']
+            ]
+        else:
+            Codes = []
+            for _ in range(Oer['batch_code_count']):
+                (Code, Rest) = _OCI.read_n2(Rest)
+                Codes.append(Code)
+            Offsets = []
+            for _ in range(Oer['batch_offset_count']):
+                (Offset, Rest) = _OCI.read_n4(Rest)
+                Offsets.append(Offset)
+            Texts = []
+            for _ in range(Oer['batch_message_count']):
+                (_, Rest) = _OCI.read_n4(Rest)  # the message's length
+                (Text, Rest) = _OCI.read_chr(Rest)
+                _oci_fixed(Rest, 6, 'batch error')
+                Rest = Rest[6:]
+                Texts.append(bytes(Text).decode('utf-8', 'replace').rstrip())
         Batch = [
             {'offset': O, 'code': C, 'message': T}
             for (C, O, T) in zip(Codes, Offsets, Texts)
