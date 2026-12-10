@@ -3660,6 +3660,11 @@ def _aq_9_only(Name: str) -> wire_schema.Schema:
     return (('derive', Name, lambda v: not v.get('pre_9', False)),)
 
 
+def _aq_11_2_only(Name: str) -> wire_schema.Schema:
+    # A `when` key that is true unless the message is 11.1's (_aq_pre_11_2).
+    return (('derive', Name, lambda v: not v.get('pre_11_2', False)),)
+
+
 # A message's properties, as a dequeue, an array operation and a notification
 # return them (#128), python-oracledb's AqBaseMessage order. The enqueue time
 # is there when its flag is set. The extensions are each a text, a binary
@@ -3801,7 +3806,9 @@ def _aq_text(name: str) -> wire_schema.Schema:
 # at OCI's widths, the message version a ub2, and in place of the output
 # acknowledgement's byte 12 zero bytes no field is known for. OCI 9.2 writes
 # 9.2 the same at the 9i codec's widths, with 9.2's fields (_aq_pre_10_2), and
-# 8.1.7 at the 8i codec's, with none after the flags (_aq_pre_9).
+# 8.1.7 at the 8i codec's, with none after the flags (_aq_pre_9). To 11.1 OCI
+# 11.2 writes it at 11.1's widths without the 12 bytes and the sender's two
+# charset pointers (_aq_pre_11_2, #3027).
 _AQ_ENQ: wire_schema.Schema = (
     ('ptr', 'queue_name_present'),
     ('n4', 'queue_name_length'),
@@ -3822,6 +3829,8 @@ _AQ_ENQ: wire_schema.Schema = (
     ('n4', 'msgid_length'),
     ('n4', 'enq_flags'),
     *_aq_9_only('has_enq_tail'),
+    *_aq_11_2_only('has_enq_block'),
+    *_aq_11_2_only('has_sender_charsets'),
     (
         'when',
         'has_enq_tail',
@@ -3835,7 +3844,7 @@ _AQ_ENQ: wire_schema.Schema = (
             ('ptr', 'max_seq_present'),
             ('n4', 'max_seq_length'),
             ('only', 'thin', (('u8', 'output_ack_length'),)),
-            ('only', 'oci', (('pad', 12),)),
+            ('only', 'oci', (('when', 'has_enq_block', (('pad', 12),)),)),
             ('only', 'o9i', (('pad', 12),)),
         ),
     ),
@@ -3851,8 +3860,14 @@ _AQ_ENQ: wire_schema.Schema = (
             ('n4', 'sender_name_length'),
             ('ptr', 'sender_address_present'),
             ('n4', 'sender_address_length'),
-            ('ptr', 'sender_charset_present'),
-            ('ptr', 'sender_ncharset_present'),
+            (
+                'when',
+                'has_sender_charsets',
+                (
+                    ('ptr', 'sender_charset_present'),
+                    ('ptr', 'sender_ncharset_present'),
+                ),
+            ),
         ),
     ),
     ('when', 'has_json_flag', (('ptr', 'json_payload'),)),

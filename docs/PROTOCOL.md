@@ -10289,9 +10289,16 @@ properties (a ub4 1, a 36-byte item and 28 bytes after it) where seerdb sends
 none and the CSN, DSN and flags. Replayed with seerdb's values in their place,
 10g takes OCI's enqueue unchanged otherwise.
 
+**11.1 in the native form** (#3027). OCI 11.2's `OCIAQEnq` / `OCIAQDeq` to
+11.1.0.6 write the 10g form at 11.1's widths (§4.1.6): each pointer a byte, the
+lengths ub4s, the dequeue the narrow one. The enqueue has neither the 12 bytes
+after the extensions nor the sender's charset and ncharset pointers; sent with
+them, 11.1 closes the connection. The reply is the 10g one at those widths, an
+error in 11.1's status.
+
 **What seerdb takes:**
 - RAW and object queues on a 10g or 11g session, thin or native (`oall8=True`,
-  and a pooled 11g one), on 9i in its default thin OALL8 form or with
+  and a pooled 11g one; native to 11.1 as above), on 9i in its default thin OALL8 form or with
   `oall8=True`, and on 8i;
 - on 9i's compact form (`thin_oall8=False`), `connection.queue()` raises
   NotSupportedError, naming the other forms and the `DBMS_AQ` route.

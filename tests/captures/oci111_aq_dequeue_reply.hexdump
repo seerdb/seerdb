@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Peter Lemenkov <lemenkov@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# Oracle 11.1.0.6's reply to OCI 11.2's AQ dequeue (#3027): RAW queue PYO_AQ_OCI_CAP,
+# the message 'hello'.
+# Captured 2026-12-10 through tools/capture_proxy.py: a C program on OCI 11.2
+# (instant client 11.2.0.4, x86-64 Linux) with Oracle 11.1.0.6 (Windows,
+# 32-bit). The TTC payload, without the packet's header, as `hexdump -C`
+# output; the offset column and the |ascii| gutter are ignored by
+# tests.replay.parse_hexdump.
+00000000  08 01 00 00 00 00 00 00  00 00 00 ff ff ff ff 00  |................|
+00000010  00 00 00 04 00 00 00 00  00 00 00 00 00 00 00 01  |................|
+00000020  00 00 00 07 78 7e 0c 0a  09 31 26 00 00 00 00 04  |....x~...1&.....|
+00000030  00 00 00 0e 00 00 00 00  00 00 00 00 40 00 00 00  |............@...|
+00000040  00 00 00 00 00 00 41 00  00 00 00 00 00 00 00 00  |......A.........|
+00000050  42 00 00 00 00 00 00 00  00 00 45 00 00 00 00 00  |B.........E.....|
+00000060  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00000070  00 00 00 00 00 00 00 00  00 00 00 00 09 00 00 00  |................|
+00000080  01 04 09 00 00 00 05 68  65 6c 6c 6f 9f 45 86 4d  |.......hello.E.M|
+00000090  a2 04 4e 3c a6 e0 49 04  06 b2 7c c0 09 02 00 00  |..N<..I...|.....|
+000000a0  00 0b 00                                          |...|
+000000a3

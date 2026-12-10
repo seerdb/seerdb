@@ -344,6 +344,87 @@ class TestTheNativeForm(unittest.TestCase):
         self.assertTrue(message.startswith('ORA-25228: timeout or end-of-fetch'))
 
 
+class _Native111Conn(_NativeConn):
+    # A native session to 11.1 (#3027).
+    def _aq_form(self):
+        return 'o111'
+
+
+class TestThe111Form(unittest.TestCase):
+    # A native session to 11.1 (#3027) enqueues and dequeues as OCI 11.2 does to
+    # 11.1.0.6: its 10g form at 11.1's widths, each pointer a byte. The enqueue
+    # has neither the 12 bytes after the extensions nor the sender's two
+    # charset pointers; sent with them, 11.1 closed the connection. Each other
+    # difference from OCI's bytes below is one 10g and 11.2 take as well.
+
+    def _queue(self):
+        from seerdb.common.tns_consts import FIELD_VERSION_11_1
+
+        return Queue(_Native111Conn(FIELD_VERSION_11_1), 'PYO_AQ_OCI_CAP')
+
+    def test_a_native_session_to_11_1_takes_it(self):
+        from seerdb.client._conn_logic import _ConnectionLogic
+        from seerdb.common.tns_consts import FIELD_VERSION_11_1
+
+        for field_version, form in ((FIELD_VERSION_11_1, 'o111'), (16, 'oci')):
+            with self.subTest(field_version):
+                conn = _NativeConn(field_version)
+                self.assertEqual(_ConnectionLogic._aq_form(conn), form)
+
+    def test_the_enqueue_is_ocis_to_11_1(self):
+        from seerdb.common.tns_consts import FIELD_VERSION_11_1
+
+        theirs = _native_capture('oci111_aq_enqueue.hexdump')
+        ours = encode_aq_enq(
+            theirs[2],
+            FIELD_VERSION_11_1,
+            self._queue(),
+            MessageProperties(payload=b'hello'),
+            False,
+            'o111',
+        )
+        want = bytearray(theirs)
+        # The queue name's length three bytes a character, behind its one-byte
+        # pointer; seerdb's the name's own.
+        self.assertEqual(want[3:5], b'\x01\x2a')
+        want[4] = 14
+        # The byte ahead of the keyword pairs: OCI's 0x16, seerdb's thin 0x0E.
+        self.assertEqual(want[48], 0x16)
+        want[48] = 0x0E
+        # OCI's user properties, a ub4 1 and a 36-byte item with 28 bytes after
+        # it; seerdb's none, then the CSN, the DSN and the flags.
+        at = want.index(bytes.fromhex('24000000240022020800'))
+        self.assertEqual(want[at - 4 : at], b'\x01\x00\x00\x00')
+        want[at - 4 : at + 41 + 28] = bytes(16)
+        # OCI sets the pointer after the enqueue flags; seerdb leaves it unset.
+        slot = bytes.fromhex('011000000000000000') + b'\x01'
+        self.assertEqual(want.count(slot), 1)
+        want[want.index(slot) + 9] = 0
+        self.assertEqual(ours, bytes(want))
+
+    def test_the_dequeue_is_ocis_to_11_1(self):
+        from seerdb.common.tns_consts import FIELD_VERSION_11_1
+
+        theirs = _native_capture('oci111_aq_dequeue.hexdump')
+        q = self._queue()
+        q.deqoptions.wait = 0  # OCI_DEQ_NO_WAIT
+        ours = encode_aq_deq(theirs[2], FIELD_VERSION_11_1, q, 'o111')
+        want = bytearray(theirs)
+        self.assertEqual(want[3:5], b'\x01\x2a')
+        want[4] = 14
+        # OCI sets the consumer's pointer, and the correlation's, with lengths
+        # of 0; seerdb, with neither, leaves them unset.
+        self.assertEqual((want[12], want[38]), (1, 1))
+        (want[12], want[38]) = (0, 0)
+        self.assertEqual(ours, bytes(want))
+
+    def test_a_dequeue_reply_reads_back(self):
+        reply = _native_capture('oci111_aq_dequeue_reply.hexdump')
+        got = _decode_aq_deq(reply, self._queue())
+        self.assertEqual((got.priority, got.expiration, got.payload), (0, -1, b'hello'))
+        self.assertEqual(len(got.msgid), 16)
+
+
 class _Oci92Conn(_FakeConn):
     # A native 9.2 session (oall8=True) or an 8i one, speaking OCI 9.2's form.
     field_version = 2
