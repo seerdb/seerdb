@@ -17207,15 +17207,20 @@ def _encode_9i_bind_oac(Value: object) -> bytes:
     )
 
 
+def _native_oac() -> Any:
+    # The native form's bind descriptor encoder: OCI's before 12c (_OAC), and
+    # 11.1's own to 11.1 (_OAC_111), with no lead byte, padding or column id.
+    # A scalar's, an object's and a REF's alike (#3027): sent OCI's, 11.1 read
+    # every field a byte late and refused the bind (ORA-03115).
+    return _OAC_O111 if _ENCODE_FIELD_VERSION.get() == FIELD_VERSION_11_1 else _OAC_OCI
+
+
 def _native_bind_oac(
     DType: int, Flag: int, Size: int, Charset: int, Csfrm: int, MaxArray: int = 0
 ) -> bytes:
-    # A bind descriptor at OCI's widths before 12c (_OAC), as a native client
-    # writes one; 11.1's own to 11.1 (_OAC_111).
-    Encode = (
-        _OAC_O111 if _ENCODE_FIELD_VERSION.get() == FIELD_VERSION_11_1 else _OAC_OCI
-    )
-    return Encode(
+    # A bind descriptor at OCI's widths before 12c, as a native client writes
+    # one (_native_oac).
+    return _native_oac()(
         {
             'lead': 1,
             'data_type': DType,
@@ -17431,7 +17436,7 @@ def _oci11_object_type(Value: object) -> object:
 
 def _oci11_object_bind_oac(Value: object, Flags: int) -> bytes:
     Typ = cast(Any, _oci11_object_type(Value))
-    return _OAC_OCI(
+    return _native_oac()(
         {
             'lead': 0,
             'data_type': TNS_TYPE_ADT,
@@ -17539,7 +17544,7 @@ def _oci11_ref_bind_oac(Ref: Any) -> bytes:
             'cannot bind a REF without its referenced type OID; the value must '
             'come from a fetched DbRef whose describe carried the type identity'
         )
-    return _OAC_OCI(
+    return _native_oac()(
         {
             'lead': 0,
             'data_type': TNS_TYPE_REF,

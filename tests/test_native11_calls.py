@@ -2139,6 +2139,40 @@ class Native111LoginTest(unittest.TestCase):
         self.assertEqual(len(Wide) - len(Ours), 4 * 7 + 4)
 
 
+class Native111ObjectBindTest(unittest.TestCase):
+    # An object's and a REF's bind descriptor to Oracle 11.1 (#3027): 11.1's
+    # (_OAC_111), OCI 11.2's without its lead byte, which a descriptor of
+    # either kind carries no padding behind. Sent OCI's, 11.1 read every field
+    # a byte late and refused the bind (ORA-03115); sent so, it binds them.
+
+    def setUp(self):
+        from seerdb.common.tns import _ENCODE_FIELD_VERSION
+
+        Token = _ENCODE_FIELD_VERSION.set(FIELD_VERSION_11_1)
+        self.addCleanup(_ENCODE_FIELD_VERSION.reset, Token)
+
+    def test_an_object_binds_with_11_1s_descriptor(self):
+        from seerdb.common.datatypes import Var
+        from seerdb.common.dbobject import DbObjectType
+        from seerdb.common.tns import _encode_oci11_bind_oac
+
+        Captured = _capture('oci11_execute_object_null_out.hexdump')
+        Start = Captured.index(bytes.fromhex('006d000000d0070000'))
+        Theirs = Captured[Start : Start + 47]
+        Typ = DbObjectType('PYO', 'PYO_OBJ_T', Theirs[22:38], 1, [])
+        self.assertEqual(_encode_oci11_bind_oac(Var(Typ)), Theirs[1:])
+
+    def test_a_ref_binds_with_11_1s_descriptor(self):
+        from seerdb.common.dbobject import DbRef
+        from seerdb.common.tns import _encode_oci11_bind_oac
+
+        Captured = _capture('oci11_ref_bind.hexdump')
+        Start = Captured.index(bytes.fromhex('006f000000d0070000'))
+        Theirs = Captured[Start : Start + 47]
+        Ref = DbRef(b'', type_oid=Theirs[22:38])
+        self.assertEqual(_encode_oci11_bind_oac(Ref), Theirs[1:])
+
+
 class Native111QueryTest(unittest.TestCase):
     # Oracle 11.1's native queries and DML (#3027), against sqlplus 11.2's
     # dedicated session with 11.1.0.6.
