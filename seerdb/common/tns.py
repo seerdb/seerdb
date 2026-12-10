@@ -212,6 +212,7 @@ from seerdb.common.schemas import (
     _OCI11_UNOPENED_CURSOR_CELL,
     _OCI111_APP_CONTEXT,
     _OCI111_CURSOR_CELL,
+    _OCI111_END_TO_END,
     _OCI_DESC_BLOCK,
     _OCI_DESC_HEAD,
     _OCI_DESC_TRAILER_FRAME,
@@ -22493,6 +22494,7 @@ _OCI11_APP_CONTEXT_FROM_OCI_WIDE = wire_schema.compile_decoder(
 
 
 _OCI11_END_TO_END_OCI_WIDE = wire_schema.compile_encoder(_OCI11_END_TO_END, _OCI_WIDE)
+_OCI111_END_TO_END_O111 = wire_schema.compile_encoder(_OCI111_END_TO_END, _O111)
 
 # Where an OCI end-to-end piggyback's values begin, for oci.strip_oci_e2e_piggyback
 # (#825, #3023): behind _OCI11_END_TO_END's fixed head, which sqlplus 23.26
@@ -22509,9 +22511,12 @@ OCI_E2E_VALUES_OFF_12C = OCI_E2E_VALUES_OFF + wire_schema.fixed_size(
 )
 
 
-def encode_oci11_end_to_end(Seq: int, Attrs: dict) -> bytes:
+def encode_oci11_end_to_end(
+    Seq: int, Attrs: dict, FieldVersion: int = FIELD_VERSION_11_2
+) -> bytes:
     """The end-to-end tracing attributes in `Attrs` (name: value, None to clear)
-    as a native 10g or 11g session sends them ahead of its next call."""
+    as a native 10g or 11g session sends them ahead of its next call; to 11.1
+    in 11.1's form (#3027)."""
     Bits = {
         'client_identifier': TNS_END_TO_END_CLIENT_IDENTIFIER,
         'module': TNS_END_TO_END_MODULE,
@@ -22525,6 +22530,8 @@ def encode_oci11_end_to_end(Seq: int, Attrs: dict) -> bytes:
         Fields[f'{Name}_present'] = bool(Value)
         Fields[f'{Name}_length'] = len(Value) * 3
         Fields[Name] = Value
+    if FieldVersion == FIELD_VERSION_11_1:
+        return _OCI111_END_TO_END_O111(Fields)
     return _OCI11_END_TO_END_OCI_WIDE(Fields)
 
 

@@ -1436,6 +1436,12 @@ message's own differences from 11.2:
   where 11.2 sends eight (`_OCI111_APP_CONTEXT`). OCI gives each length as its
   buffer's, three bytes a character; 11.1 takes the bytes' as well. Sent in
   11.2's form, it fails the call it rides on with ORA-03146.
+- **The end-to-end tracing attributes** are 11.2's piggyback at 11.1's
+  widths, as OCI 11.2 sends them to 11.1: each pointer a byte, each length and
+  the flags a `ub4` (`_OCI111_END_TO_END`). Of the fields seerdb doesn't set,
+  the two pointers ahead of the flags are 2 bytes, the execution context id's
+  two `ub4`s 8, the Kerberos key's and target's pointers and lengths 10. Sent
+  in 11.2's form, 11.1 fails the call it rides on or closes the connection.
 
 Queries, fetches, binds, DML and PL/SQL blocks run so. What else a session
 does is measured the same way; until all of it is, a native session to 11.1 is

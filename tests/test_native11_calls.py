@@ -2253,6 +2253,31 @@ class Native111AppContextTest(unittest.TestCase):
         self.assertEqual(Ours, Theirs)
 
 
+class Native111EndToEndTest(unittest.TestCase):
+    # The end-to-end tracing attributes to Oracle 11.1 (#3027), as OCI 11.2
+    # sends them to 11.1.0.6: 11.2's fields at 11.1's widths, each pointer a
+    # byte and each length and the flags a ub4. Sent in 11.2's form, 11.1
+    # failed the call it rode on or closed the connection.
+
+    def test_the_piggyback_is_ocis(self):
+        from seerdb.common.tns import encode_oci11_end_to_end
+
+        Captured = _capture('oci111_end_to_end_request.hexdump')
+        Start = Captured.index(b'\x11\x87')
+        Theirs = Captured[Start : Captured.index(b'\x03\x5e', Start)]
+        Ours = encode_oci11_end_to_end(
+            Theirs[2],
+            {
+                'client_identifier': 'CID1',
+                'module': 'MOD1',
+                'action': 'ACT1',
+                'client_info': 'INFO1',
+            },
+            FIELD_VERSION_11_1,
+        )
+        self.assertEqual(Ours, Theirs)
+
+
 class Native111QueryTest(unittest.TestCase):
     # Oracle 11.1's native queries and DML (#3027), against sqlplus 11.2's
     # dedicated session with 11.1.0.6.

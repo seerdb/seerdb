@@ -2460,7 +2460,7 @@ class Oci11Dialect(Oall8Dialect):
         if self._take_end_to_end is not None:
             attrs = self._take_end_to_end()
             if attrs:
-                frames += encode_oci11_end_to_end(self._next_seq(), attrs)
+                frames += encode_oci11_end_to_end(self._next_seq(), attrs, self._fv)
         return frames
 
     def flush_cursors(self, cache: dict):
