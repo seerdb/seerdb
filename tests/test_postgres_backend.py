@@ -3495,6 +3495,71 @@ def test_translate_idioms_rewrites_offset_bearing_timestamp_literal() -> None:
     assert plain == "TIMESTAMP '2026-06-07 13:14:15.5'"
 
 
+def test_a_timestamp_literal_with_a_region_is_built_as_from_tz() -> None:
+    # TIMESTAMP '<ts> <region>' is the wall clock at the region's offset at
+    # that instant; PostgreSQL's parse ignored the region (#2633). A daylight-
+    # saving abbreviation after the region is dropped. A BC literal's era,
+    # which the signed year's rule puts after the time, is no region.
+    for literal, expected in (
+        (
+            "TIMESTAMP '-0044-03-15 10:00:00.25'",
+            "TIMESTAMP '0044-03-15 10:00:00.25 BC'",
+        ),
+        (
+            "TIMESTAMP '-0044-03-15 10:00:00 Europe/Berlin'",
+            "from_tz(TIMESTAMP '0044-03-15 10:00:00 BC', 'Europe/Berlin')",
+        ),
+        (
+            "TIMESTAMP '2020-03-28 12:00:00 Europe/Berlin'",
+            "from_tz(TIMESTAMP '2020-03-28 12:00:00', 'Europe/Berlin')",
+        ),
+        (
+            "timestamp '2020-07-01 08:30:00.25 US/Pacific PDT'",
+            "from_tz(TIMESTAMP '2020-07-01 08:30:00.25', 'US/Pacific')",
+        ),
+        (
+            "TIMESTAMP '2020-01-01 00:00:00 UTC'",
+            "from_tz(TIMESTAMP '2020-01-01 00:00:00', 'UTC')",
+        ),
+    ):
+        assert _translate_idioms(f'SELECT {literal} FROM dual') == (
+            f'SELECT {expected} FROM dual'
+        ), literal
+
+
+def test_a_timestamp_literal_with_a_region_gets_its_instant() -> None:
+    # Against 23ai (#2633): Berlin is +01:00 on 2020-03-28 and +02:00 in July.
+    # The value keeps its offset, not the region (#2628), so a day later is
+    # 12:00 +01:00 where 23ai shows 13:00 +02:00: the same instant in UTC.
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        for expr, fmt, expected in (
+            (
+                "TIMESTAMP '2020-03-28 12:00:00 Europe/Berlin'",
+                'YYYY-MM-DD HH24:MI TZH:TZM',
+                '2020-03-28 12:00 +01:00',
+            ),
+            (
+                "TIMESTAMP '2020-07-01 12:00:00 Europe/Berlin'",
+                'YYYY-MM-DD HH24:MI TZH:TZM',
+                '2020-07-01 12:00 +02:00',
+            ),
+            (
+                "SYS_EXTRACT_UTC(TIMESTAMP '2020-03-28 12:00:00 Europe/Berlin' "
+                "+ INTERVAL '1' DAY)",
+                'YYYY-MM-DD HH24:MI',
+                '2020-03-29 11:00',
+            ),
+        ):
+            (row,) = backend.execute(f"SELECT TO_CHAR({expr}, '{fmt}') FROM dual").rows
+            assert row[0] == expected, expr
+    finally:
+        backend.rollback()
+        backend.close()
+
+
 def test_numtoyminterval_and_to_yminterval_are_year_to_month() -> None:
     # NUMTOYMINTERVAL did not exist (#2153), and TO_YMINTERVAL described as
     # DAY TO SECOND, its months read as days (#2152). Measured on 23ai: n
