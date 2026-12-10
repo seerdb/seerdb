@@ -1395,7 +1395,10 @@ message's own differences from 11.2:
 - **The execute** is 10g's narrow head at 11.1's widths, then 10g's four zeros
   and two indicators and 14 zeros, where 11.2 sends 32. Its bind descriptors are
   `_OAC`'s non-OCI fields only, 29 bytes: no lead byte, padding or column id
-  (`_OAC_111`). seerdb's execute of a query is sqlplus's byte for byte.
+  (`_OAC_111`). seerdb's execute of a query is sqlplus's byte for byte. An
+  object's and a REF's descriptor is the same, with the type's OID: OCI 11.2's
+  without its lead byte. Sent with the lead byte, 11.1 refuses the bind with
+  ORA-03115.
 - **The describe** has no lead byte after a column's marker, and so none of a
   plain column's padding or its column id (`_DCB_COLUMN_111`); its trailer
   carries the query key, as 11.2's does.
