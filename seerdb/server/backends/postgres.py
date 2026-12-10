@@ -2705,6 +2705,299 @@ _HELPER_FUNCTIONS_DDL = (
 )
 
 
+# TO_DATE's input read against its format as Oracle reads it (#3064), ahead of
+# orafce's to_date, which runs PostgreSQL's to_timestamp: that one took a zero
+# year, month or day, input shorter than the format, and text after it, and
+# gave a date for each. sys.ora_to_date_checked returns the value when Oracle
+# would take it, and raises Oracle's error when it would not; orafce still
+# makes the date. Measured against 23ai and 11.2, which agree throughout:
+# - each number reads up to its element's width, past spaces and a sign, and is
+#   checked against its range (ORA-01841 a year of 0, ORA-01843 a month,
+#   ORA-01847 a day, ORA-01848 a day of the year, ORA-01849 / 01850 an hour,
+#   ORA-01851 minutes, ORA-01852 / 01853 seconds, ORA-01854 a Julian day; then
+#   ORA-01839 a day past its month's end); none where one is due is ORA-01841
+#   for a year, ORA-01858 for anything else;
+# - a separator in the format takes one punctuation character, or none before a
+#   digit; a letter where a number comes next is ORA-01861, as is quoted text
+#   that isn't there (compared without regard to case);
+# - a month (MON, MONTH or MM) may be its name or its first three letters, else
+#   ORA-01843 (other letters under MM are a number that isn't, ORA-01858); AM
+#   takes AM or PM and A.M. the dotted ones, else ORA-01855; AD and BC alike,
+#   ORA-01856;
+# - input may end before the format where only times, separators and quoted
+#   text are left, else ORA-01840; input past the format's end, spaces aside, is
+#   ORA-01830;
+# - under FX a separator must be the same character (ORA-01861), a number its
+#   full width unless FM (ORA-01862), and neither spaces nor an early end pass;
+# - an element twice is ORA-01810; HH24 with HH ORA-01813, with a meridian
+#   ORA-01818; two months ORA-01816; J with a month ORA-01833, a day ORA-01834.
+# A format with an element not listed here (DY, IW, Q, FF, TZH, Y,YYY, ...) is
+# left to orafce unchecked, and so is a year read twice: a literal format's RR
+# and SYYYY reach here as YYYY (_translate_rr_year, _translate_signed_year), so
+# YYYY RR, which Oracle takes, would read as YYYY twice. For the same reason
+# YYYY takes a sign, and a year of 00 in two digits passes (RR's 2000); 0000
+# does not.
+_TO_DATE_CHECK_DDL = """
+CREATE OR REPLACE FUNCTION sys.ora_date_raise(code integer) RETURNS void
+LANGUAGE plpgsql VOLATILE AS $$ BEGIN
+  RAISE EXCEPTION USING ERRCODE = 'P0001',
+    MESSAGE = 'ORA-' || lpad(code::text, 5, '0') || ': ' || sys.ora_error_message(code);
+END $$;
+CREATE OR REPLACE FUNCTION sys.ora_to_date_checked(v text, f text) RETURNS text
+LANGUAGE plpgsql STABLE STRICT AS $$
+DECLARE
+  fu text := upper(f);
+  vu text := upper(v);
+  fl integer := length(f);
+  vl integer := length(v);
+  toks text[] := '{}';
+  els text[] := ARRAY['SYYYY', 'RRRR', 'YYYY', 'YYY', 'YY', 'Y', 'RR', 'MONTH',
+    'MON', 'MM', 'DDD', 'DD', 'HH24', 'HH12', 'HH', 'MI', 'SSSSS', 'SS', 'A.M.',
+    'P.M.', 'AM', 'PM', 'A.D.', 'B.C.', 'AD', 'BC', 'J', 'FX', 'FM'];
+  years text[] := ARRAY['SYYYY', 'RRRR', 'YYYY', 'YYY', 'YY', 'Y', 'RR'];
+  dates text[] := ARRAY['SYYYY', 'RRRR', 'YYYY', 'YYY', 'YY', 'Y', 'RR', 'MONTH',
+    'MON', 'MM', 'DDD', 'DD', 'J', 'A.D.', 'B.C.', 'AD', 'BC'];
+  months text[] := ARRAY['JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE',
+    'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'];
+  t text;
+  nxt text;
+  c text;
+  i integer := 1;
+  k integer;
+  j integer;
+  w integer;
+  dg integer;
+  n integer;
+  fx boolean := false;
+  fm boolean := false;
+  neg boolean;
+  yr integer;
+  mo integer;
+  dd integer;
+  ddd integer;
+  leap boolean;
+BEGIN
+  IF v = '' THEN
+    RETURN v;
+  END IF;
+  -- The format's elements: a name, '"' and quoted text, or '-' and a separator.
+  WHILE i <= fl LOOP
+    c := substr(f, i, 1);
+    IF c = '"' THEN
+      k := strpos(substr(f, i + 1), '"');
+      IF k = 0 THEN
+        RETURN v;
+      END IF;
+      toks := toks || ('"' || substr(f, i + 1, k - 1));
+      i := i + k + 1;
+      CONTINUE;
+    END IF;
+    t := NULL;
+    FOREACH nxt IN ARRAY els LOOP
+      IF substr(fu, i, length(nxt)) = nxt THEN
+        t := nxt;
+        EXIT;
+      END IF;
+    END LOOP;
+    IF t IS NOT NULL AND NOT (t = 'Y' AND substr(f, i + 1, 1) = ',') THEN
+      toks := toks || t;
+      i := i + length(t);
+    ELSIF c ~ '[[:alnum:]]' OR t IS NOT NULL THEN
+      RETURN v;
+    ELSE
+      toks := toks || ('-' || c);
+      i := i + 1;
+    END IF;
+  END LOOP;
+  -- What the format itself refuses.
+  FOREACH t IN ARRAY toks LOOP
+    IF left(t, 1) NOT IN ('"', '-') AND t NOT IN ('FX', 'FM') AND t <> ALL (years)
+        AND (SELECT count(*) FROM unnest(toks) AS u(x) WHERE x = t) > 1 THEN
+      PERFORM sys.ora_date_raise(1810);
+    END IF;
+  END LOOP;
+  IF ('HH24' = ANY (toks) AND ('HH' = ANY (toks) OR 'HH12' = ANY (toks)))
+      OR ('HH' = ANY (toks) AND 'HH12' = ANY (toks)) THEN
+    PERFORM sys.ora_date_raise(1813);
+  END IF;
+  IF 'HH24' = ANY (toks) AND toks && ARRAY['AM', 'PM', 'A.M.', 'P.M.'] THEN
+    PERFORM sys.ora_date_raise(1818);
+  END IF;
+  IF (SELECT count(*) FROM unnest(toks) AS u(x) WHERE x IN ('MM', 'MON', 'MONTH')) > 1 THEN
+    PERFORM sys.ora_date_raise(1816);
+  END IF;
+  IF 'J' = ANY (toks) AND toks && ARRAY['MM', 'MON', 'MONTH'] THEN
+    PERFORM sys.ora_date_raise(1833);
+  END IF;
+  IF 'J' = ANY (toks) AND 'DD' = ANY (toks) THEN
+    PERFORM sys.ora_date_raise(1834);
+  END IF;
+  -- The input, read element by element.
+  i := 1;
+  FOR k IN 1 .. coalesce(array_length(toks, 1), 0) LOOP
+    t := toks[k];
+    IF t = 'FX' THEN
+      fx := NOT fx;
+      CONTINUE;
+    ELSIF t = 'FM' THEN
+      fm := NOT fm;
+      CONTINUE;
+    END IF;
+    IF NOT fx AND left(t, 1) <> '"' THEN
+      WHILE i <= vl AND substr(v, i, 1) = ' ' LOOP
+        i := i + 1;
+      END LOOP;
+    END IF;
+    IF i > vl THEN
+      IF left(t, 1) IN ('"', '-') OR (NOT fx AND t <> ALL (dates)) THEN
+        CONTINUE;
+      END IF;
+      PERFORM sys.ora_date_raise(1840);
+    END IF;
+    c := substr(v, i, 1);
+    IF left(t, 1) = '-' THEN
+      IF fx THEN
+        IF c <> substr(t, 2) THEN
+          PERFORM sys.ora_date_raise(1861);
+        END IF;
+        i := i + 1;
+      ELSIF c ~ '[[:alpha:]]' THEN
+        nxt := NULL;
+        FOR j IN k + 1 .. array_length(toks, 1) LOOP
+          IF left(toks[j], 1) <> '-' AND toks[j] NOT IN ('FX', 'FM') THEN
+            nxt := toks[j];
+            EXIT;
+          END IF;
+        END LOOP;
+        IF nxt IN ('SYYYY', 'RRRR', 'YYYY', 'YYY', 'YY', 'Y', 'RR', 'DDD', 'DD',
+            'HH24', 'HH12', 'HH', 'MI', 'SSSSS', 'SS', 'J')
+            OR (nxt = 'MM' AND substr(vu, i, 3) <> ALL (ARRAY['JAN', 'FEB', 'MAR',
+              'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'])) THEN
+          PERFORM sys.ora_date_raise(1861);
+        END IF;
+      ELSIF c !~ '[0-9]' THEN
+        i := i + 1;
+      END IF;
+    ELSIF left(t, 1) = '"' THEN
+      IF substr(vu, i, length(t) - 1) <> upper(substr(t, 2)) THEN
+        PERFORM sys.ora_date_raise(1861);
+      END IF;
+      i := i + length(t) - 1;
+    ELSIF t IN ('MON', 'MONTH') OR (t = 'MM' AND substr(vu, i, 3) = ANY (ARRAY['JAN', 'FEB', 'MAR',
+        'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'])) THEN
+      mo := NULL;
+      FOR j IN 1 .. 12 LOOP
+        IF substr(vu, i, length(months[j])) = months[j] THEN
+          mo := j;
+          i := i + length(months[j]);
+          EXIT;
+        END IF;
+      END LOOP;
+      IF mo IS NULL THEN
+        FOR j IN 1 .. 12 LOOP
+          IF substr(vu, i, 3) = left(months[j], 3) THEN
+            mo := j;
+            i := i + 3;
+            EXIT;
+          END IF;
+        END LOOP;
+      END IF;
+      IF mo IS NULL THEN
+        PERFORM sys.ora_date_raise(1843);
+      END IF;
+    ELSIF t IN ('AM', 'PM', 'A.M.', 'P.M.', 'AD', 'BC', 'A.D.', 'B.C.') THEN
+      IF NOT (substr(vu, i, length(t)) = ANY (CASE
+          WHEN t IN ('AM', 'PM') THEN ARRAY['AM', 'PM']
+          WHEN t IN ('A.M.', 'P.M.') THEN ARRAY['A.M.', 'P.M.']
+          WHEN t IN ('AD', 'BC') THEN ARRAY['AD', 'BC']
+          ELSE ARRAY['A.D.', 'B.C.'] END)) THEN
+        PERFORM sys.ora_date_raise(CASE WHEN t LIKE '%M%' THEN 1855 ELSE 1856 END);
+      END IF;
+      i := i + length(t);
+    ELSE
+      w := CASE t WHEN 'YYY' THEN 3 WHEN 'YY' THEN 2 WHEN 'Y' THEN 1
+        WHEN 'RR' THEN 2 WHEN 'DDD' THEN 3 WHEN 'SSSSS' THEN 5 WHEN 'J' THEN 7
+        ELSE CASE WHEN t IN ('SYYYY', 'RRRR', 'YYYY') THEN 4 ELSE 2 END END;
+      neg := false;
+      IF (NOT fx OR t IN ('SYYYY', 'YYYY')) AND c IN ('+', '-') THEN
+        neg := c = '-';
+        i := i + 1;
+      END IF;
+      dg := 0;
+      WHILE dg < w AND i + dg <= vl AND substr(v, i + dg, 1) ~ '[0-9]' LOOP
+        dg := dg + 1;
+      END LOOP;
+      IF dg = 0 THEN
+        IF i > vl AND t <> ALL (dates) THEN
+          CONTINUE;
+        END IF;
+        PERFORM sys.ora_date_raise(CASE WHEN i > vl THEN 1840
+          WHEN t = ANY (years) THEN 1841 ELSE 1858 END);
+      END IF;
+      IF fx AND NOT fm AND dg < w THEN
+        PERFORM sys.ora_date_raise(1862);
+      END IF;
+      n := substr(v, i, dg)::integer;
+      i := i + dg;
+      IF neg THEN
+        n := -n;
+      END IF;
+      IF t IN ('SYYYY', 'RRRR', 'YYYY') THEN
+        IF (n = 0 AND dg > 2) OR n < -4713 THEN
+          PERFORM sys.ora_date_raise(1841);
+        END IF;
+        yr := n;
+      ELSIF t = 'MM' AND n NOT BETWEEN 1 AND 12 THEN
+        PERFORM sys.ora_date_raise(1843);
+      ELSIF t = 'DD' AND n NOT BETWEEN 1 AND 31 THEN
+        PERFORM sys.ora_date_raise(1847);
+      ELSIF t = 'DDD' AND n NOT BETWEEN 1 AND 366 THEN
+        PERFORM sys.ora_date_raise(1848);
+      ELSIF t = 'HH24' AND n NOT BETWEEN 0 AND 23 THEN
+        PERFORM sys.ora_date_raise(1850);
+      ELSIF t IN ('HH', 'HH12') AND n NOT BETWEEN 1 AND 12 THEN
+        PERFORM sys.ora_date_raise(1849);
+      ELSIF t = 'MI' AND n NOT BETWEEN 0 AND 59 THEN
+        PERFORM sys.ora_date_raise(1851);
+      ELSIF t = 'SS' AND n NOT BETWEEN 0 AND 59 THEN
+        PERFORM sys.ora_date_raise(1852);
+      ELSIF t = 'SSSSS' AND n NOT BETWEEN 0 AND 86399 THEN
+        PERFORM sys.ora_date_raise(1853);
+      ELSIF t = 'J' AND n NOT BETWEEN 1 AND 5373484 THEN
+        PERFORM sys.ora_date_raise(1854);
+      END IF;
+      IF t = 'MM' THEN
+        mo := n;
+      ELSIF t = 'DD' THEN
+        dd := n;
+      ELSIF t = 'DDD' THEN
+        ddd := n;
+      END IF;
+    END IF;
+  END LOOP;
+  IF NOT fx THEN
+    WHILE i <= vl AND substr(v, i, 1) = ' ' LOOP
+      i := i + 1;
+    END LOOP;
+  END IF;
+  IF i <= vl THEN
+    PERFORM sys.ora_date_raise(1830);
+  END IF;
+  -- Oracle's leap years: Julian to 1582, Gregorian after.
+  leap := yr IS NULL OR CASE WHEN yr <= 1582 THEN yr % 4 = 0
+    ELSE yr % 4 = 0 AND (yr % 100 <> 0 OR yr % 400 = 0) END;
+  IF dd > (CASE WHEN mo = 2 THEN CASE WHEN leap THEN 29 ELSE 28 END
+      WHEN mo IN (4, 6, 9, 11) THEN 30 ELSE 31 END) THEN
+    PERFORM sys.ora_date_raise(1839);
+  END IF;
+  IF ddd = 366 AND NOT leap THEN
+    PERFORM sys.ora_date_raise(1848);
+  END IF;
+  RETURN v;
+END $$;
+"""
+
+
 # Helpers built on orafce's own functions, so they are installed apart from
 # _HELPER_FUNCTIONS_DDL: on a PostgreSQL without orafce they fail, and must not
 # take the rest down with them.
@@ -2715,17 +3008,18 @@ _HELPER_FUNCTIONS_DDL = (
 # call found no function at all. This one hands the number's text to orafce's
 # to_date, which is what Oracle does.
 _ORAFCE_HELPERS_DDL = (
+    _TO_DATE_CHECK_DDL
     # A DATE is ora_date, a column's and a bind's (#2596); this one returned
     # orafce's own DATE once, and a return type cannot be replaced, so it is
     # dropped first -- unless something of the user's depends on it.
-    'DO $$ BEGIN IF (SELECT prorettype FROM pg_proc WHERE oid = '
+    + 'DO $$ BEGIN IF (SELECT prorettype FROM pg_proc WHERE oid = '
     "to_regprocedure('to_date(numeric, text)')) = to_regtype('oracle.date') THEN "
     'DROP FUNCTION to_date(numeric, text); END IF; '
     'EXCEPTION WHEN dependent_objects_still_exist THEN NULL; END $$;'
     'DO $$ BEGIN '
     'CREATE OR REPLACE FUNCTION to_date(numeric, text) RETURNS ora_date '
     'LANGUAGE sql STABLE STRICT AS $f$ SELECT sys.ora_past_the_gap('
-    f'{_JULIAN_DAY_FORMAT.format(call="oracle.to_date($1::text, $2)")})::ora_date $f$; '
+    f'{_JULIAN_DAY_FORMAT.format(call="oracle.to_date(sys.ora_to_date_checked($1::text, $2), $2)")})::ora_date $f$; '
     'EXCEPTION WHEN invalid_function_definition THEN NULL; END $$;'
     # TO_DATE gives orafce's DATE, a domain of its own beside ora_date, the
     # Mirror's: NVL, COALESCE, CASE or DECODE of a DATE column and a TO_DATE
@@ -2744,7 +3038,8 @@ _ORAFCE_HELPERS_DDL = (
         + ')::ora_date $$;'
         for args, params in (
             ('text', '$1'),
-            ('text, text', '$1, $2'),
+            # Read against its format first, as Oracle reads it (#3064).
+            ('text, text', 'sys.ora_to_date_checked($1, $2), $2'),
             ('integer, text', '$1, $2'),
         )
     )
@@ -17142,6 +17437,27 @@ _ORA_MESSAGE = {
     _ORA_DATE_NON_NUMERIC: (
         'a non-numeric character was found where a numeric was expected'
     ),
+    # The rest of TO_DATE's, which sys.ora_to_date_checked raises (#3064).
+    1810: 'format code appears twice',
+    1812: 'year may only be specified once',
+    1813: 'hour may only be specified once',
+    1816: 'month may only be specified once',
+    1818: "'HH24' precludes use of meridian indicator",
+    1830: 'date format picture ends before converting entire input string',
+    1833: 'month conflicts with Julian date',
+    1834: 'day of month conflicts with Julian date',
+    1839: 'date not valid for month specified',
+    1847: 'day of month must be between 1 and last day of month',
+    1848: 'day of year must be between 1 and 365 (366 for leap year)',
+    1850: 'hour must be between 0 and 23',
+    1851: 'minutes must be between 0 and 59',
+    1852: 'seconds must be between 0 and 59',
+    1853: 'seconds in day must be between 0 and 86399',
+    1854: 'julian date must be between 1 and 5373484',
+    1855: 'AM/A.M. or PM/P.M. required',
+    1856: 'BC/B.C. or AD/A.D. required',
+    1861: 'literal does not match format string',
+    1862: 'the numeric value does not match the length of the format item',
 }
 
 
