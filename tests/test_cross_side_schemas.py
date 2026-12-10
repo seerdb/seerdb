@@ -1486,6 +1486,7 @@ ONE_SIDED = {
     '_LTXID',
     '_NOTIFICATION',
     '_OBJECT_IMAGE',
+    '_OCI111_APP_CONTEXT',
     '_OCI11_APP_CONTEXT',
     '_OS_PID_MTS',
     '_PIG_END_USER_SEC',
