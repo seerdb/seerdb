@@ -1992,9 +1992,22 @@ class _O111Codec(_OciCodec):
     read_n8 = staticmethod(_O8iCodec.read_n8)
 
 
+class _O111LobCodec(_O111Codec):
+    """11.1's primitives in a LOB's calls and their replies (#3027): a LOB's
+    offsets and amount are TTC's ub8, a length byte and the magnitude, as
+    thin writes them (_ThinCodec.n8), where the counts elsewhere are 4 bytes.
+    sqlplus 11.2 reads a CLOB from 11.1.0.6 with source offsets `01 01` and
+    `01 0d`, its destination offset `01 04` and an amount `01 14`; the reply
+    says it read `01 0c`."""
+
+    n8 = staticmethod(_ThinCodec.n8)
+    read_n8 = staticmethod(_ThinCodec.read_n8)
+
+
 _THIN = _ThinCodec()
 _OCI = _OciCodec()
 _O111 = _O111Codec()
+_O111_LOB = _O111LobCodec()
 _OCI_WIDE = _OciWideCodec()
 _O8I = _O8iCodec()
 _O9I = _O9iCodec()
@@ -2183,6 +2196,7 @@ _LOB_READ_REPLY_OCI = wire_schema.compile_encoder(_LOB_READ_REPLY, _OCI)
 # the native reader reads them; the thin walk decodes the latter (#2960).
 _LOB_READ_CONTENT_FROM_OCI = wire_schema.compile_decoder(_LOB_READ_REPLY[:2], _OCI)
 _LOB_READ_PARAMS_FROM_OCI = wire_schema.compile_decoder(_LOB_READ_REPLY[2:], _OCI)
+_LOB_READ_PARAMS_FROM_O111 = wire_schema.compile_decoder(_LOB_READ_REPLY[2:], _O111_LOB)
 _LOB_READ_PARAMS_FROM_THIN = wire_schema.compile_decoder(_LOB_READ_REPLY[2:], _THIN)
 _CLOSE_CURSORS_THIN = wire_schema.compile_encoder(_CLOSE_CURSORS, _THIN)
 _CLOSE_CURSORS_FROM_THIN = wire_schema.compile_decoder(_CLOSE_CURSORS, _THIN)
@@ -22747,6 +22761,12 @@ _OCI11_LOBOPS_WRITE_OCI_WIDE = wire_schema.compile_encoder(
 _LOBOPS_READ_OCI_NARROW = wire_schema.compile_encoder(_LOBOPS_READ, _OCI)
 _OCI11_LOBOPS_WRITE_OCI_NARROW = wire_schema.compile_encoder(_OCI11_LOBOPS_WRITE, _OCI)
 _OCI11_LOBOPS_REPLY_FROM_OCI = wire_schema.compile_decoder(_OCI11_LOBOPS_REPLY, _OCI)
+# To 11.1 (#3027) at its widths, the offsets and amounts TTC's ub8s.
+_LOBOPS_READ_O111 = wire_schema.compile_encoder(_LOBOPS_READ, _O111_LOB)
+_OCI11_LOBOPS_WRITE_O111 = wire_schema.compile_encoder(_OCI11_LOBOPS_WRITE, _O111_LOB)
+_OCI11_LOBOPS_REPLY_FROM_O111 = wire_schema.compile_decoder(
+    _OCI11_LOBOPS_REPLY, _O111_LOB
+)
 _OCI11_LOB_READ_DEST_OFFSET = 4
 # The LOB calls served, and the pointers each sets besides the source's.
 OCI11_LOB_CALLS = {
@@ -22810,11 +22830,15 @@ def encode_oci11_lobop(
         'amount': Amount,
     }
     Values.update(OCI11_LOB_CALLS[Operation])
-    Wide = FieldVersion >= FIELD_VERSION_11_2
+    if FieldVersion >= FIELD_VERSION_11_2:
+        (Read, Write) = (_LOBOPS_READ_OCI_WIDE, _OCI11_LOBOPS_WRITE_OCI_WIDE)
+    elif FieldVersion == FIELD_VERSION_11_1:
+        (Read, Write) = (_LOBOPS_READ_O111, _OCI11_LOBOPS_WRITE_O111)
+    else:
+        (Read, Write) = (_LOBOPS_READ_OCI_NARROW, _OCI11_LOBOPS_WRITE_OCI_NARROW)
     if Operation == TNS_LOB_OP_WRITE:
-        Write = _OCI11_LOBOPS_WRITE_OCI_WIDE if Wide else _OCI11_LOBOPS_WRITE_OCI_NARROW
         return Write({**Values, 'data': Data or b''})
-    return (_LOBOPS_READ_OCI_WIDE if Wide else _LOBOPS_READ_OCI_NARROW)(Values)
+    return Read(Values)
 
 
 def encode_oci11_lob_read(
@@ -22842,8 +22866,13 @@ def decode_oci11_lobop(
         return (None, None, Data)
     Given = {'amount_present': False, 'null_lob_present': False}
     Given.update(OCI11_LOB_CALLS[Operation])
+    Decode = (
+        _OCI11_LOBOPS_REPLY_FROM_O111
+        if _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1
+        else _OCI11_LOBOPS_REPLY_FROM_OCI
+    )
     try:
-        (Reply, Rest) = _OCI11_LOBOPS_REPLY_FROM_OCI(Data, Given)
+        (Reply, Rest) = Decode(Data, Given)
     except IndexError as Exc:
         raise Truncated(f'11g LOB call: {Exc}') from Exc
     Value = Reply.get('flag', Reply.get('amount'))
@@ -22867,6 +22896,10 @@ _LOBOPS_CREATE_TEMP_OCI = wire_schema.compile_encoder(_LOBOPS_CREATE_TEMP, _OCI)
 _OCI11_CREATE_TEMP_REPLY_FROM_OCI = wire_schema.compile_decoder(
     _OCI11_CREATE_TEMP_REPLY, _OCI
 )
+_LOBOPS_CREATE_TEMP_O111 = wire_schema.compile_encoder(_LOBOPS_CREATE_TEMP, _O111_LOB)
+_OCI11_CREATE_TEMP_REPLY_FROM_O111 = wire_schema.compile_decoder(
+    _OCI11_CREATE_TEMP_REPLY, _O111_LOB
+)
 
 
 def encode_oci11_create_temp(
@@ -22876,11 +22909,12 @@ def encode_oci11_create_temp(
     (113, 0) of the session's duration, in the native form; narrow below
     11.2's ``FieldVersion`` (10g's, #2518)."""
     Blob = LobType == TNS_TYPE_BLOB
-    Create = (
-        _LOBOPS_CREATE_TEMP_OCI_WIDE
-        if FieldVersion >= FIELD_VERSION_11_2
-        else _LOBOPS_CREATE_TEMP_OCI
-    )
+    if FieldVersion >= FIELD_VERSION_11_2:
+        Create = _LOBOPS_CREATE_TEMP_OCI_WIDE
+    elif FieldVersion == FIELD_VERSION_11_1:
+        Create = _LOBOPS_CREATE_TEMP_O111
+    else:
+        Create = _LOBOPS_CREATE_TEMP_OCI
     return Create(
         {
             'seq': Seq,
@@ -22921,10 +22955,13 @@ def decode_oci11_create_temp(Data: bytes) -> tuple[bytes | None, bytes]:
     Truncated."""
     if Data[:1] != bytes([TTI_RPA]):
         return (None, Data)
+    Decode = (
+        _OCI11_CREATE_TEMP_REPLY_FROM_O111
+        if _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1
+        else _OCI11_CREATE_TEMP_REPLY_FROM_OCI
+    )
     try:
-        (Reply, Rest) = _OCI11_CREATE_TEMP_REPLY_FROM_OCI(
-            Data, {'locator_space': _OCI11_TEMP_LOCATOR_LENGTH}
-        )
+        (Reply, Rest) = Decode(Data, {'locator_space': _OCI11_TEMP_LOCATOR_LENGTH})
     except IndexError as Exc:
         raise Truncated(f'11g CREATE_TEMP: {Exc}') from Exc
     Space = bytes(Reply['locator'])
@@ -22946,7 +22983,12 @@ def decode_oci11_lob_read(Data: bytes, LocatorLength: int) -> tuple[bytes, bytes
             (Reply, Rest) = _LOB_READ_CONTENT_FROM_OCI(Rest)
             Content = bytes(Reply['content'])
         if Rest[:1] == bytes([TTI_RPA]):
-            Rest = _lob_read_params(_LOB_READ_PARAMS_FROM_OCI, Rest, LocatorLength)
+            Params = (
+                _LOB_READ_PARAMS_FROM_O111
+                if _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1
+                else _LOB_READ_PARAMS_FROM_OCI
+            )
+            Rest = _lob_read_params(Params, Rest, LocatorLength)
     except IndexError as Exc:
         raise Truncated(f'11g LOB read: {Exc}') from Exc
     return (Content, Rest)
