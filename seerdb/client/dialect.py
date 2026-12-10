@@ -2453,7 +2453,9 @@ class Oci11Dialect(Oall8Dialect):
         frames = b''
         if self._take_app_context is not None:
             for namespace, entries in self._take_app_context().items():
-                frames += encode_oci11_app_context(self._next_seq(), namespace, entries)
+                frames += encode_oci11_app_context(
+                    self._next_seq(), namespace, entries, self._fv
+                )
         frames += super()._closing()
         if self._take_end_to_end is not None:
             attrs = self._take_end_to_end()

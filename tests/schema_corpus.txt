@@ -10,7 +10,7 @@
 # still changes on each regeneration is the time an OCI describe head
 # carries and the process id a login sends (AUTH_PID), with the auth
 # head that counts its length.
-# 5669 messages; left out:
+# 5670 messages; left out:
 #   209 random or cut-short bytes, not messages
 _ACCEPT_FLAGS2	_THIN	6	{}	0000000000	tests/test_server_handshake.py::test_every_accept_asks_for_the_native_encryption_negotiation
 _ACCEPT_FLAGS2	_THIN	6	{}	0000008000	tests/test_cross_side_schemas.py::CrossSideTest::test_every_two_way_schema_is_shared_or_listed
@@ -4123,6 +4123,7 @@ _OBJECT_IMAGE	_THIN	6	{}	00000000010c0204010c0000000868656c6c6f204151	tests/test
 _OBJECT_IMAGE	_THIN	6	{}	00000000010c0204010c0000000868656c6c6f2d6171	tests/test_aq.py::TestDecode::test_decode_deq
 _OBJECT_IMAGE	_THIN	6	{}	000000010101070007000000006f6e65	tests/test_aq.py::TestDecode::test_decode_array_deq
 _OCI111_CURSOR_CELL	_O111	5	{"has_flags":true,"has_query_key":true,"has_uds":false,"oci_12c":false}	303f00000002000000390200000016000000000000000000000000000000000000000000000000010101000000014e0000000000000000000001800000290000000000000000000000000000000000690301290000000101010000000153000000000000000001000700000007787e0c0a101d0e00000000e81f000000000000000000000000000005000000	tests/test_native11_calls.py::Native111RefCursorTest::test_the_opened_cursor_reads_in_11_1s_columns
+_OCI111_APP_CONTEXT	_O111	5	{}	119a05012700000001020000000900000d434c49454e54434f4e544558540f000000054154545231120000000656414c554531000000000f000000054154545232120000000656414c55453200000000	tests/test_native11_calls.py::Native111AppContextTest::test_ocis_piggyback_reads_at_11_1
 _OCI11_APP_CONTEXT	_OCI_WIDE	6	{}	119a0afeffffffffffffff0d00000000000000feffffffffffffff020000000900000000000000000000000d434c49454e54434f4e5445585405000000054154545231060000000656414c5545310000000005000000054154545232060000000656414c55453200000000	tests/test_native11_calls.py::Native11AppContextTest::test_a_set_and_a_clear_are_oci_11_2s
 _OCI11_APP_CONTEXT	_OCI_WIDE	6	{}	119a0ffeffffffffffffff0d000000000000000000000000000000000000000a00000000000000000000000d434c49454e54434f4e54455854	tests/test_native11_calls.py::Native11AppContextTest::test_a_set_and_a_clear_are_oci_11_2s
 _OCI11_CREATE_TEMP_REPLY	_OCI	6	{"locator_space":86}	080026000182088001000200009f082f00000000010369000a0000000100000000dcfd307686921aef0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000069030100000000000000	tests/test_native11_calls.py::Native11TempLobTest::test_the_dialect_returns_the_new_locator

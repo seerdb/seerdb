@@ -2208,6 +2208,51 @@ class Native111RefCursorTest(unittest.TestCase):
         self.assertEqual(decode_oci11_status(Rest)['error_code'], 0)
 
 
+class Native111AppContextTest(unittest.TestCase):
+    # An application context's change to Oracle 11.1 (#3027), as OCI 11.2's
+    # OCIAppCtxSet sends it to 11.1.0.6: 11.2's fields at 11.1's widths, each
+    # pointer a byte and the lengths ub4s, the flags a ub2, and one zero byte
+    # where 11.2 sends eight. Sent in 11.2's form, 11.1 refused the call it
+    # rode on (ORA-03146).
+
+    def _theirs(self):
+        Captured = _capture('oci111_app_context_request.hexdump')
+        Start = Captured.index(b'\x11\x9a')
+        return Captured[Start : Captured.index(b'\x03\x5e', Start)]
+
+    def test_ocis_piggyback_reads_at_11_1(self):
+        from seerdb.common.tns import _DECODE_FIELD_VERSION, decode_oci11_app_context
+
+        Token = _DECODE_FIELD_VERSION.set(FIELD_VERSION_11_1)
+        self.addCleanup(_DECODE_FIELD_VERSION.reset, Token)
+        (Fields, Rest) = decode_oci11_app_context(self._theirs())
+        self.assertEqual(bytes(Rest), b'')
+        self.assertEqual((Fields['namespace'], Fields['flags']), (b'CLIENTCONTEXT', 9))
+        self.assertEqual(
+            [(E['key'], E['value']) for E in Fields['entries']],
+            [(b'ATTR1', b'VALUE1'), (b'ATTR2', b'VALUE2')],
+        )
+
+    def test_seerdb_writes_ocis_piggyback(self):
+        # OCI gives each length as its buffer's, three bytes a character; 11.1
+        # takes the bytes' too, as 11.2 does, and seerdb sends those.
+        from seerdb.common.tns import encode_oci11_app_context
+
+        Theirs = (
+            self._theirs()
+            .replace(b'\x27\x00\x00\x00', b'\x0d\x00\x00\x00')
+            .replace(b'\x0f\x00\x00\x00\x05', b'\x05\x00\x00\x00\x05')
+            .replace(b'\x12\x00\x00\x00\x06', b'\x06\x00\x00\x00\x06')
+        )
+        Ours = encode_oci11_app_context(
+            5,
+            'CLIENTCONTEXT',
+            {'ATTR1': 'VALUE1', 'ATTR2': 'VALUE2'},
+            FIELD_VERSION_11_1,
+        )
+        self.assertEqual(Ours, Theirs)
+
+
 class Native111QueryTest(unittest.TestCase):
     # Oracle 11.1's native queries and DML (#3027), against sqlplus 11.2's
     # dedicated session with 11.1.0.6.

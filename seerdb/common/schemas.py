@@ -3449,6 +3449,14 @@ _OCI11_APP_CONTEXT: wire_schema.Schema = (
 )
 
 
+# 11.1's (#3027), as OCI 11.2's OCIAppCtxSet sends it to 11.1.0.6: the same
+# fields at 11.1's widths -- each pointer a byte, the namespace's length and the
+# count ub4s -- but the flags a ub2, and one zero byte where 11.2 sends eight.
+_OCI111_APP_CONTEXT: wire_schema.Schema = tuple(
+    ('n2', 'flags') if F == ('n4', 'flags') else ('pad', 1) if F == ('pad', 8) else F
+    for F in _OCI11_APP_CONTEXT
+)
+
 # A change to the end-to-end tracing attributes (func 135, #183), as OCI 11.2
 # sends one to 10g and 11g, piggybacked ahead of the next call and behind the
 # cursors' close: thin's fields at OCI's widths -- each attribute's pointer and

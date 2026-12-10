@@ -210,6 +210,7 @@ from seerdb.common.schemas import (
     _OCI11_RPA,
     _OCI11_SESS_RET,
     _OCI11_UNOPENED_CURSOR_CELL,
+    _OCI111_APP_CONTEXT,
     _OCI111_CURSOR_CELL,
     _OCI_DESC_BLOCK,
     _OCI_DESC_HEAD,
@@ -22483,6 +22484,8 @@ def decode_oci11_tpc_state(Data: bytes) -> tuple[int | None, bytes]:
 _OCI11_APP_CONTEXT_SET = 0x09
 _OCI11_APP_CONTEXT_CLEAR = 0x0A
 _OCI11_APP_CONTEXT_OCI_WIDE = wire_schema.compile_encoder(_OCI11_APP_CONTEXT, _OCI_WIDE)
+_OCI111_APP_CONTEXT_O111 = wire_schema.compile_encoder(_OCI111_APP_CONTEXT, _O111)
+_OCI111_APP_CONTEXT_FROM_O111 = wire_schema.compile_decoder(_OCI111_APP_CONTEXT, _O111)
 _OCI11_APP_CONTEXT_FROM_OCI_WIDE = wire_schema.compile_decoder(
     _OCI11_APP_CONTEXT, _OCI_WIDE
 )
@@ -22542,13 +22545,20 @@ def encode_9i_oall8_client_identifier(Seq: int, Value: str | None) -> bytes:
     )
 
 
-def encode_oci11_app_context(Seq: int, Namespace: str, Entries: dict) -> bytes:
+def encode_oci11_app_context(
+    Seq: int, Namespace: str, Entries: dict, FieldVersion: int = FIELD_VERSION_11_2
+) -> bytes:
     """An application context namespace's change, piggybacked ahead of a pooled
     11g session's next call: its ``Entries`` (key: value) set, or the
-    namespace cleared when there are none."""
+    namespace cleared when there are none. To 11.1 in 11.1's form (#3027)."""
     Name = Namespace.encode('utf-8')
     Pairs = [(K.encode('utf-8'), V.encode('utf-8')) for K, V in Entries.items()]
-    return _OCI11_APP_CONTEXT_OCI_WIDE(
+    Encode = (
+        _OCI111_APP_CONTEXT_O111
+        if FieldVersion == FIELD_VERSION_11_1
+        else _OCI11_APP_CONTEXT_OCI_WIDE
+    )
+    return Encode(
         {
             'seq': Seq,
             'token_number': None,
@@ -22575,6 +22585,8 @@ def encode_oci11_app_context(Seq: int, Namespace: str, Entries: dict) -> bytes:
 def decode_oci11_app_context(Data: bytes) -> tuple[dict, bytes]:
     """An application context piggyback (encode_oci11_app_context): its fields,
     and the bytes after it."""
+    if _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1:
+        return _OCI111_APP_CONTEXT_FROM_O111(Data)
     return _OCI11_APP_CONTEXT_FROM_OCI_WIDE(Data)
 
 
