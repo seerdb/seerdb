@@ -210,6 +210,7 @@ from seerdb.common.schemas import (
     _OCI11_RPA,
     _OCI11_SESS_RET,
     _OCI11_UNOPENED_CURSOR_CELL,
+    _OCI111_CURSOR_CELL,
     _OCI_DESC_BLOCK,
     _OCI_DESC_HEAD,
     _OCI_DESC_TRAILER_FRAME,
@@ -17509,6 +17510,16 @@ def _encode_oci11_array_value(Value: Any) -> bytes:
     return Out
 
 
+def _oci11_cursor_bind_value(Cursor: int) -> bytes:
+    # A REF CURSOR bind's value: the open cursor's id bound IN, 0 for the OUT
+    # form. A ub4 to 11.2 and 10g; to 11.1 TTC's ub4, a length byte and the
+    # magnitude (#3027) -- sqlplus 11.2's REFCURSOR variable to 11.1.0.6 is
+    # `07 01 00`.
+    if _ENCODE_FIELD_VERSION.get() == FIELD_VERSION_11_1:
+        return _OCI.value(_THIN.n4(Cursor))
+    return _OCI.value(Cursor.to_bytes(4, 'little'))
+
+
 def _encode_oci11_bind_value(Value: object) -> bytes:
     # A pooled 11g session's bind value: a REF CURSOR's, a LOB's locator, an
     # object's cell, or the native 9.2 form's value.
@@ -17523,9 +17534,9 @@ def _encode_oci11_bind_value(Value: object) -> bytes:
     if isinstance(Value, RefCursorBind):
         # An open cursor bound IN, as OCI 11.2's SQLT_RSET bind of a statement
         # handle goes through the pool: its id, where the OUT form sends 0.
-        return _OCI.value((getattr(Value, 'id', 0) or 0).to_bytes(4, 'little'))
+        return _oci11_cursor_bind_value(getattr(Value, 'id', 0) or 0)
     if _is_oci11_cursor_var(Value):
-        return _OCI.value(bytes(4))
+        return _oci11_cursor_bind_value(0)
     Lob = _oci11_lob_bind(Value)
     if Lob is not None:
         if not Lob[1]:
@@ -22609,6 +22620,8 @@ _OCI11_CURSOR_GIVEN = {**_OCI11_DESCRIBE_GIVEN, 'has_query_key': True}
 _OCI11_UNOPENED_CURSOR_CELL_FROM_OCI = wire_schema.compile_decoder(
     _OCI11_UNOPENED_CURSOR_CELL, _OCI
 )
+_OCI111_CURSOR_CELL_FROM_O111 = wire_schema.compile_decoder(_OCI111_CURSOR_CELL, _O111)
+_OCI111_CURSOR_GIVEN = {**_OCI111_DESCRIBE_GIVEN, 'has_query_key': True}
 _OCI10_CURSOR_GIVEN = {**_OCI10_DESCRIBE_GIVEN, 'has_query_key': False}
 _OCI10_UNOPENED_CURSOR_CELL_FROM_OCI = wire_schema.compile_decoder(
     tuple(F for F in _OCI11_UNOPENED_CURSOR_CELL if F != ('n4', 'query_key_length')),
@@ -22620,8 +22633,10 @@ def _oci11_cursor_cell(Data: bytes) -> tuple[tuple[int, list] | None, bytes]:
     # ((the cursor's id, its columns), the bytes after it), its rows for the
     # dialect to fetch by that id; None for one with no columns, which was
     # never opened or is closed. Read at the session's field version: 10g's
-    # has no query key and its columns no uds_flags (#2518).
-    Eleven = _DECODE_FIELD_VERSION.get() >= FIELD_VERSION_11_2
+    # has no query key and its columns no uds_flags (#2518); 11.1's has the
+    # query key, around its own columns (_OCI111_CURSOR_CELL, #3027).
+    Version = _DECODE_FIELD_VERSION.get()
+    Eleven = Version >= FIELD_VERSION_11_1
     if Data[5:9] == bytes(4):
         Unopened = (
             _OCI11_UNOPENED_CURSOR_CELL_FROM_OCI
@@ -22630,9 +22645,12 @@ def _oci11_cursor_cell(Data: bytes) -> tuple[tuple[int, list] | None, bytes]:
         )
         (_, Rest) = Unopened(Data)
         return (None, bytes(Rest))
-    (Cell, Rest) = _OCI11_CURSOR_CELL_FROM_OCI(
-        Data, _OCI11_CURSOR_GIVEN if Eleven else _OCI10_CURSOR_GIVEN
-    )
+    if Version == FIELD_VERSION_11_1:
+        (Cell, Rest) = _OCI111_CURSOR_CELL_FROM_O111(Data, _OCI111_CURSOR_GIVEN)
+    else:
+        (Cell, Rest) = _OCI11_CURSOR_CELL_FROM_OCI(
+            Data, _OCI11_CURSOR_GIVEN if Eleven else _OCI10_CURSOR_GIVEN
+        )
     return ((Cell['cursor'], _o9i_oall8_columns(Cell['columns'])), bytes(Rest))
 
 

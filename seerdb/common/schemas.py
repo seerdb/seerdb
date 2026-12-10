@@ -3532,6 +3532,18 @@ _OCI11_CURSOR_CELL: wire_schema.Schema = (
 )
 
 
+# 11.1's (#3027): the same around 11.1's columns (_DESCRIBE_COLUMNS_111),
+# behind a lead byte of 0x30. sqlplus 11.2's REFCURSOR variable opened by a
+# block on 11.1.0.6 comes back `30 3f000000 02000000`, two columns, the
+# trailer and the cursor's id.
+_OCI111_CURSOR_CELL: wire_schema.Schema = (
+    ('u8', 'lead'),
+    *_DESCRIBE_COLUMNS_111,
+    *_DESCRIBE_TRAILER,
+    ('n4', 'cursor'),
+)
+
+
 # A REF CURSOR the block left unopened, or closed, has no columns, and then the
 # byte the trailer opens with in OCI's form (date_lead) is not sent either: it
 # is the column array's own lead, as 9.2's describe has it (columns_lead).

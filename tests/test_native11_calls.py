@@ -2173,6 +2173,41 @@ class Native111ObjectBindTest(unittest.TestCase):
         self.assertEqual(_encode_oci11_bind_oac(Ref), Theirs[1:])
 
 
+class Native111RefCursorTest(unittest.TestCase):
+    # A REF CURSOR bind to Oracle 11.1 (#3027). Its value is TTC's ub4, where
+    # 11.2 and 10g take four bytes: sqlplus 11.2's REFCURSOR variable is
+    # `07 01 00`, and four zeros there are refused (ORA-01460). The cursor comes
+    # back in 11.1's describe columns, behind a lead byte of 0x30.
+
+    def setUp(self):
+        from seerdb.common.tns import _DECODE_FIELD_VERSION, _ENCODE_FIELD_VERSION
+
+        Encode = _ENCODE_FIELD_VERSION.set(FIELD_VERSION_11_1)
+        self.addCleanup(_ENCODE_FIELD_VERSION.reset, Encode)
+        Decode = _DECODE_FIELD_VERSION.set(FIELD_VERSION_11_1)
+        self.addCleanup(_DECODE_FIELD_VERSION.reset, Decode)
+
+    def test_a_cursor_var_binds_as_sqlplus_binds_it(self):
+        from seerdb import DB_TYPE_CURSOR
+        from seerdb.common.datatypes import Var
+        from seerdb.common.tns import _encode_oci11_bind_value
+
+        Captured = _capture('oci111_refcursor_out_request.hexdump')
+        Value = _encode_oci11_bind_value(Var(DB_TYPE_CURSOR))
+        self.assertEqual(Value, b'\x01\x00')
+        self.assertTrue(Captured.endswith(b'\x07' + Value))
+
+    def test_the_opened_cursor_reads_in_11_1s_columns(self):
+        (Directions, Values, Rest, _) = decode_oci11_block(
+            _capture('oci111_refcursor_out_reply.hexdump'), 1, Cursors=frozenset({0})
+        )
+        self.assertEqual(Directions, [0x30])
+        (Cursor, Columns) = Values[0]
+        self.assertGreater(Cursor, 0)
+        self.assertEqual([C['column_name'] for C in Columns], ['N', 'S'])
+        self.assertEqual(decode_oci11_status(Rest)['error_code'], 0)
+
+
 class Native111QueryTest(unittest.TestCase):
     # Oracle 11.1's native queries and DML (#3027), against sqlplus 11.2's
     # dedicated session with 11.1.0.6.

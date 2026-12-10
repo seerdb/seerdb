@@ -1402,6 +1402,11 @@ message's own differences from 11.2:
 - **The describe** has no lead byte after a column's marker, and so none of a
   plain column's padding or its column id (`_DCB_COLUMN_111`); its trailer
   carries the query key, as 11.2's does.
+- **A REF CURSOR** bind's value is TTC's variable-length `ub4`: sqlplus's
+  REFCURSOR variable sends `07 01 00`, and an open cursor bound IN its id so.
+  11.2's four bytes are refused with ORA-01460. The cursor comes back as a
+  lead byte of `0x30`, the describe's columns as above, its trailer and the
+  cursor's id (`_OCI111_CURSOR_CELL`); a CURSOR(...) column's cell is the same.
 - **The row header and the bind prompt** are python-oracledb's, at fixed widths:
   a flags byte, a `ub2` count, two `ub4`s and a `ub2`, then the bit vector's and
   the rowid's `ub4` lengths (`_O111_RXH`, `_IOV`), 22 bytes without a vector,
