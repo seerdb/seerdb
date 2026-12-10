@@ -1277,12 +1277,28 @@ _HELPER_FUNCTIONS_DDL = (
     'CREATE OR REPLACE FUNCTION sys.ora_ltz_text(timestamptz, integer) '
     'RETURNS text LANGUAGE sql STABLE AS $$ '
     'SELECT sys.ora_datetime_text($1::timestamp, $2) $$;'
+    # Hex text as Oracle reads it, in HEXTORAW and wherever a character value
+    # becomes a RAW (#3068): an odd number of digits has a leading 0 added,
+    # anything but a hex digit -- a space, a 0x -- is ORA-01465, and an empty
+    # value is NULL. PostgreSQL's decode refused an odd count. orafce's
+    # HEXTORAW is decode's, so this one comes before it on the search path,
+    # with one for a number, whose text Oracle reads: HEXTORAW(123) is 0123.
+    'CREATE OR REPLACE FUNCTION sys.ora_hextoraw(text) RETURNS bytea '
+    'LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN '
+    "IF $1 !~ '^[0-9A-Fa-f]*$' THEN RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    "MESSAGE = 'ORA-01465: invalid hex number'; END IF; "
+    "RETURN nullif(decode(CASE WHEN length($1) % 2 = 1 THEN '0' || $1 ELSE $1 END, "
+    "'hex'), ''::bytea); END $$;"
+    'CREATE OR REPLACE FUNCTION sys.hextoraw(text) RETURNS bytea '
+    'LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT sys.ora_hextoraw($1) $$;'
+    'CREATE OR REPLACE FUNCTION sys.hextoraw(numeric) RETURNS bytea '
+    'LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT sys.ora_hextoraw($1::text) $$;'
     # A value headed for a RAW column or attribute, as Oracle converts it: a
     # character value is hex, as HEXTORAW reads it; a RAW one is itself (#1496).
     # PostgreSQL picks the overload by the value's type -- a string literal or a
     # str bind the text one, a bytes bind the bytea one.
     'CREATE OR REPLACE FUNCTION sys.ora_to_raw(text) RETURNS bytea '
-    "LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT decode($1, 'hex') $$;"
+    'LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT sys.ora_hextoraw($1) $$;'
     'CREATE OR REPLACE FUNCTION sys.ora_to_raw(bytea) RETURNS bytea '
     'LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT $1 $$;'
     # A RAW(n) column's value must fit n bytes, which a bytea does not enforce
@@ -1817,13 +1833,57 @@ _HELPER_FUNCTIONS_DDL = (
     'IF r <> 0 AND length(fx) <= 40 AND kept >= least(actual, k + 1) THEN '
     'RETURN fx; END IF; END IF; '
     "RETURN CASE WHEN sign = 1 THEN '-' ELSE '' END || m::text || ex; END $f$;"
-    # A value as its Oracle text, a NUMBER as above and anything else as
-    # PostgreSQL's (#2146): what || and CONCAT write out.
+    # A BINARY_DOUBLE or BINARY_FLOAT as Oracle writes it without a format
+    # (#3068), measured on 23ai and 11.2: the value to `digits` significant
+    # digits (17 for a double, 9 for a float), as C's %.16E rounds it, trailing
+    # zeros dropped but one, and a signed exponent of three digits or more:
+    # 1.5E+000, 1.0000000000000001E-001. Zero is 0, the others Inf, -Inf and
+    # Nan. PostgreSQL's shortest form gave 1.5 and 0.1. The digits come from
+    # the value's exact decimal expansion, which numeric holds: m * 2^e, or
+    # m * 5^-e * 10^e for a negative e.
+    'CREATE OR REPLACE FUNCTION sys.ora_float_text(x double precision, digits integer) '
+    'RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT AS $$ DECLARE '
+    'bits bigint; e integer; m numeric; n numeric; ex integer; p numeric; '
+    'q numeric; r numeric; ds text; BEGIN '
+    "IF x = 'NaN'::double precision THEN RETURN 'Nan'; END IF; "
+    "IF x = 'Infinity'::double precision THEN RETURN 'Inf'; END IF; "
+    "IF x = '-Infinity'::double precision THEN RETURN '-Inf'; END IF; "
+    "IF x = 0 THEN RETURN '0'; END IF; "
+    "bits := ('x' || encode(float8send(abs(x)), 'hex'))::bit(64)::bigint; "
+    'e := (bits >> 52)::integer; m := bits & 4503599627370495; '
+    'IF e = 0 THEN e := -1074; ELSE m := m + 4503599627370496; e := e - 1075; END IF; '
+    'IF e >= 0 THEN n := trunc(m * power(2::numeric, e)); ex := 0; '
+    'ELSE n := trunc(m * power(5::numeric, -e)); ex := e; END IF; '
+    'ex := ex + length(n::text) - 1; '
+    'IF length(n::text) > digits THEN '
+    'p := power(10::numeric, length(n::text) - digits); q := div(n, p); r := n - q * p; '
+    'IF 2 * r > p OR (2 * r = p AND q % 2 = 1) THEN q := q + 1; END IF; '
+    'IF length(q::text) > digits THEN q := div(q, 10); ex := ex + 1; END IF; '
+    'n := q; END IF; '
+    "ds := rtrim(n::text, '0'); IF length(ds) = 1 THEN ds := ds || '0'; END IF; "
+    "RETURN CASE WHEN x < 0 THEN '-' ELSE '' END || left(ds, 1) || '.' "
+    "|| substr(ds, 2) || 'E' || CASE WHEN ex < 0 THEN '-' ELSE '+' END "
+    "|| lpad(abs(ex)::text, 3, '0'); END $$;"
+    # A BINARY_DOUBLE or BINARY_FLOAT of either type, so. Its casts are here,
+    # in PL/pgSQL, STABLE, and not in ora_text's CASE: ora_text inlines, and
+    # PostgreSQL folds every branch of an inlined CASE with a constant
+    # argument, so a NUMBER constant past REAL's range overflowed its cast in
+    # a branch never taken.
+    'CREATE OR REPLACE FUNCTION sys.ora_float_any_text(anynonarray) RETURNS text '
+    'LANGUAGE plpgsql STABLE STRICT AS $$ BEGIN '
+    "IF pg_typeof($1) = 'real'::regtype THEN "
+    'RETURN sys.ora_float_text($1::text::real, 9); END IF; '
+    'RETURN sys.ora_float_text($1::text::double precision, 17); END $$;'
+    # A value as its Oracle text, a NUMBER as above, a BINARY_DOUBLE or
+    # BINARY_FLOAT as above, and anything else as PostgreSQL's (#2146): what
+    # || and CONCAT write out.
     # One polymorphic function: a numeric overload beside it made a bigint
     # ambiguous between the two.
     'CREATE OR REPLACE FUNCTION sys.ora_text(anynonarray) RETURNS text '
     "LANGUAGE sql STABLE AS $$ SELECT CASE WHEN pg_typeof($1) = 'numeric'::regtype "
-    'THEN sys.ora_number_text($1::text::numeric) ELSE $1::text END $$;'
+    'THEN sys.ora_number_text($1::text::numeric) '
+    "WHEN pg_typeof($1) IN ('double precision'::regtype, 'real'::regtype) "
+    'THEN sys.ora_float_any_text($1) ELSE $1::text END $$;'
     # An INTERVAL DAY TO SECOND as Oracle writes it without a format (#2621):
     # a sign, the days to the leading precision, the time, and the fraction
     # to its digits where the value has SECOND. $2 is the code: the leading
@@ -1883,6 +1943,12 @@ _HELPER_FUNCTIONS_DDL = (
     'ELSE sys.ora_text($1) END $$;'
     'CREATE OR REPLACE FUNCTION to_char(numeric) RETURNS text '
     'LANGUAGE sql IMMUTABLE AS $$ SELECT sys.ora_number_text($1) $$;'
+    # TO_CHAR of a BINARY_DOUBLE / BINARY_FLOAT without a format (#3068),
+    # before orafce's, which wrote PostgreSQL's shortest form.
+    'CREATE OR REPLACE FUNCTION to_char(double precision) RETURNS text '
+    'LANGUAGE sql IMMUTABLE AS $$ SELECT sys.ora_float_text($1, 17) $$;'
+    'CREATE OR REPLACE FUNCTION to_char(real) RETURNS text '
+    'LANGUAGE sql IMMUTABLE AS $$ SELECT sys.ora_float_text($1, 9) $$;'
     # A NUMBER as PL/SQL converts it to text (#2181), which is not SQL's
     # TO_CHAR: no 40-character limit -- 1/3 is forty 3s, 1e40 its 41 digits --
     # the plain form up to 100 characters, as 23ai prints it; past that,
@@ -3153,21 +3219,21 @@ _ORAFCE_HELPERS_DDL = (
 # granted the Mirror's role, so the part is best effort (_PRIVILEGED_PARTS).
 _UTL_RAW_DDL = """
 CREATE OR REPLACE FUNCTION utl_raw.cast_to_varchar2(text) RETURNS text
-  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.cast_to_varchar2(decode($1, 'hex')) $$;
+  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.cast_to_varchar2(sys.ora_hextoraw($1)) $$;
 CREATE OR REPLACE FUNCTION utl_raw.length(text) RETURNS integer
-  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.length(decode($1, 'hex')) $$;
+  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.length(sys.ora_hextoraw($1)) $$;
 CREATE OR REPLACE FUNCTION utl_raw.substr(text, integer, integer DEFAULT NULL)
   RETURNS bytea LANGUAGE sql IMMUTABLE AS $$
-    SELECT utl_raw.substr(decode($1, 'hex'), $2, $3) $$;
+    SELECT utl_raw.substr(sys.ora_hextoraw($1), $2, $3) $$;
 CREATE OR REPLACE FUNCTION utl_raw.concat(VARIADIC text[]) RETURNS bytea
   LANGUAGE sql IMMUTABLE AS $$
-    SELECT utl_raw.concat(VARIADIC (SELECT array_agg(decode(x, 'hex')) FROM unnest($1) AS x)) $$;
+    SELECT utl_raw.concat(VARIADIC (SELECT array_agg(sys.ora_hextoraw(x)) FROM unnest($1) AS x)) $$;
 CREATE OR REPLACE FUNCTION utl_raw.bit_and(text, text) RETURNS bytea
-  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.bit_and(decode($1, 'hex'), decode($2, 'hex')) $$;
+  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.bit_and(sys.ora_hextoraw($1), sys.ora_hextoraw($2)) $$;
 CREATE OR REPLACE FUNCTION utl_raw.bit_or(text, text) RETURNS bytea
-  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.bit_or(decode($1, 'hex'), decode($2, 'hex')) $$;
+  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.bit_or(sys.ora_hextoraw($1), sys.ora_hextoraw($2)) $$;
 CREATE OR REPLACE FUNCTION utl_raw.bit_xor(text, text) RETURNS bytea
-  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.bit_xor(decode($1, 'hex'), decode($2, 'hex')) $$;
+  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.bit_xor(sys.ora_hextoraw($1), sys.ora_hextoraw($2)) $$;
 """
 
 # The rest of UTL_RAW, which orafce lacks (#2882), as 23ai and 11.2 answer it
@@ -3455,54 +3521,54 @@ END $$;
     f'CREATE OR REPLACE FUNCTION utl_raw.{name}({params}) RETURNS {ret} '
     f'LANGUAGE sql IMMUTABLE AS $$ SELECT utl_raw.{name}({args}) $$;'
     for name, params, ret, args in (
-        ('copies', 'text, numeric', 'bytea', "decode($1, 'hex'), $2"),
+        ('copies', 'text, numeric', 'bytea', 'sys.ora_hextoraw($1), $2'),
         (
             'compare',
             'text, text, text DEFAULT NULL',
             'integer',
-            "decode($1, 'hex'), decode($2, 'hex'), decode($3, 'hex')",
+            'sys.ora_hextoraw($1), sys.ora_hextoraw($2), sys.ora_hextoraw($3)',
         ),
         (
             'overlay',
             'text, text, numeric DEFAULT 1, numeric DEFAULT NULL, text DEFAULT NULL',
             'bytea',
-            "decode($1, 'hex'), decode($2, 'hex'), $3, $4, decode($5, 'hex')",
+            'sys.ora_hextoraw($1), sys.ora_hextoraw($2), $3, $4, sys.ora_hextoraw($5)',
         ),
-        ('reverse', 'text', 'bytea', "decode($1, 'hex')"),
-        ('bit_complement', 'text', 'bytea', "decode($1, 'hex')"),
+        ('reverse', 'text', 'bytea', 'sys.ora_hextoraw($1)'),
+        ('bit_complement', 'text', 'bytea', 'sys.ora_hextoraw($1)'),
         (
             'translate',
             'text, text, text',
             'bytea',
-            "decode($1, 'hex'), decode($2, 'hex'), decode($3, 'hex')",
+            'sys.ora_hextoraw($1), sys.ora_hextoraw($2), sys.ora_hextoraw($3)',
         ),
         (
             'transliterate',
             'text, text DEFAULT NULL, text DEFAULT NULL, text DEFAULT NULL',
             'bytea',
-            "decode($1, 'hex'), decode($2, 'hex'), decode($3, 'hex'), decode($4, 'hex')",
+            'sys.ora_hextoraw($1), sys.ora_hextoraw($2), sys.ora_hextoraw($3), sys.ora_hextoraw($4)',
         ),
-        ('xrange', 'text', 'bytea', "decode($1, 'hex')"),
-        ('xrange', 'text, text', 'bytea', "decode($1, 'hex'), decode($2, 'hex')"),
+        ('xrange', 'text', 'bytea', 'sys.ora_hextoraw($1)'),
+        ('xrange', 'text, text', 'bytea', 'sys.ora_hextoraw($1), sys.ora_hextoraw($2)'),
         (
             'cast_to_binary_integer',
             'text, numeric DEFAULT 1',
             'integer',
-            "decode($1, 'hex'), $2",
+            'sys.ora_hextoraw($1), $2',
         ),
         (
             'cast_to_binary_double',
             'text, numeric DEFAULT 1',
             'double precision',
-            "decode($1, 'hex'), $2",
+            'sys.ora_hextoraw($1), $2',
         ),
         (
             'cast_to_binary_float',
             'text, numeric DEFAULT 1',
             'real',
-            "decode($1, 'hex'), $2",
+            'sys.ora_hextoraw($1), $2',
         ),
-        ('cast_to_number', 'text', 'numeric', "decode($1, 'hex')"),
+        ('cast_to_number', 'text', 'numeric', 'sys.ora_hextoraw($1)'),
     )
 )
 
@@ -10404,10 +10470,22 @@ _IDIOM_REWRITES: list[
     # the qualifier was left in front of the function, `t.sys.ora_rowid(...)`,
     # which PostgreSQL refused as a cross-database reference (#2082).
     ('rowid', _ROWID_ITEM, _rowid_sub),
-    # A BINARY_DOUBLE / BINARY_FLOAT numeric literal suffix (1234.5678d, 1.5f) —
-    # PostgreSQL has no such suffix, so drop it. A decimal point is required so
-    # this never touches an identifier or a plain integer.
-    ('float-literal-suffix', re.compile(r'\b(\d+\.\d+)[dfDF]\b'), r'\1'),
+    # A BINARY_DOUBLE / BINARY_FLOAT literal (1234.5678d, 1.5f, 1d, .5d, 1e3d):
+    # PostgreSQL has no such suffix, so the number is cast to the type instead
+    # (#3068). Without a decimal point it was left alone, and `-0d` failed as
+    # junk after a number; with one, the suffix was dropped and the value was
+    # a NUMBER. Nothing before it may be a letter, digit, `_` or `.`, so an
+    # identifier is never read as one.
+    (
+        'float-literal-double',
+        re.compile(r'(?<![\w.])((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[dD]\b'),
+        r'(\1)::float8',
+    ),
+    (
+        'float-literal-float',
+        re.compile(r'(?<![\w.])((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[fF]\b'),
+        r'(\1)::float4',
+    ),
     # Oracle's MINUS set operator is PostgreSQL's EXCEPT (#759, reflection uses it).
     ('minus', re.compile(r'\bMINUS\b', re.IGNORECASE), 'EXCEPT'),
     # Sequence pseudo-columns: Oracle's `seq.nextval` / `seq.currval` are
@@ -17773,6 +17851,8 @@ _ORA_MESSAGE = {
     _ORA_DATE_NON_NUMERIC: (
         'a non-numeric character was found where a numeric was expected'
     ),
+    # HEXTORAW's, which sys.ora_hextoraw raises (#3068).
+    1465: 'invalid hex number',
     # The rest of TO_DATE's, which sys.ora_to_date_checked raises (#3064).
     1810: 'format code appears twice',
     1812: 'year may only be specified once',

@@ -6499,8 +6499,11 @@ def test_helper_functions_ddl_defines_the_scalar_helpers() -> None:
     # sys.ora_json_scalar, with a constructor's RETURNING JSON taken by
     # sys.ora_json, sys.ora_json_or_null and sys.ora_json_query_out, and
     # JSON_SERIALIZE's four sys.ora_json_out (#2754), and a BYTE-semantics
-    # character column's length in bytes, sys.ora_text_fits (#2909).
-    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 409
+    # character column's length in bytes, sys.ora_text_fits (#2909), and
+    # Oracle's hex reading, sys.ora_hextoraw and two sys.hextoraw, and a
+    # BINARY_DOUBLE / FLOAT's text, sys.ora_float_text, sys.ora_float_any_text
+    # and two to_char (#3068).
+    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 416
     # HEXTORAW / RAWTOHEX are orafce's (#800).
     assert 'FUNCTION hextoraw(' not in _HELPER_FUNCTIONS_DDL
     assert 'FUNCTION rawtohex(' not in _HELPER_FUNCTIONS_DDL
@@ -10723,17 +10726,42 @@ def test_translate_idioms_rewrites_rowid_pseudocolumn() -> None:
 
 
 def test_translate_idioms_binary_float_double_literals() -> None:
-    # The BINARY_DOUBLE / BINARY_FLOAT literal suffix is dropped; the special
-    # values become IEEE-754 float literals.
-    assert _translate_idioms('VALUES (1234.5678d)') == 'VALUES (1234.5678)'
-    assert _translate_idioms('VALUES (-2.25f)') == 'VALUES (-2.25)'
+    # A BINARY_DOUBLE / BINARY_FLOAT literal is the number cast to its type
+    # (#3068), in every form Oracle takes; the special values become IEEE-754
+    # float literals.
+    assert _translate_idioms('VALUES (1234.5678d)') == 'VALUES ((1234.5678)::float8)'
+    assert _translate_idioms('VALUES (-2.25f)') == 'VALUES (-(2.25)::float4)'
+    for literal, number, pg_type in (
+        ('1d', '1', 'float8'),
+        ('-0d', '0', 'float8'),
+        ('5F', '5', 'float4'),
+        ('.5d', '.5', 'float8'),
+        ('1.d', '1.', 'float8'),
+        ('1e3d', '1e3', 'float8'),
+        ('1.5e-3f', '1.5e-3', 'float4'),
+        ('2.5E+2D', '2.5E+2', 'float8'),
+    ):
+        sign = '-' if literal.startswith('-') else ''
+        assert _translate_idioms(f'SELECT {literal}, 1 FROM dual') == (
+            f'SELECT {sign}({number})::{pg_type}, 1 FROM dual'
+        ), literal
+    assert _translate_idioms('SELECT 10/4d+1d FROM dual') == (
+        'SELECT 10/(4)::float8+(1)::float8 FROM dual'
+    )
     assert _translate_idioms('VALUES (binary_double_infinity)') == (
         "VALUES ('Infinity'::float8)"
     )
     assert _translate_idioms('VALUES (binary_double_nan)') == "VALUES ('NaN'::float8)"
-    # A decimal point is required, so a plain integer or identifier is untouched.
-    assert _translate_idioms('SELECT id2 FROM t') == 'SELECT id2 FROM t'
-    assert _translate_idioms('VALUES (100)') == 'VALUES (100)'
+    # A name is never read as one, nor is a plain number or a string.
+    for untouched in (
+        'SELECT id2 FROM t',
+        'SELECT c1d, t.1d FROM t',
+        'SELECT x_1d FROM t',
+        'VALUES (100)',
+        'SELECT 1 desc FROM t',
+    ):
+        assert _translate_idioms(untouched) == untouched, untouched
+    assert "'1.5d'" in _translate_idioms("SELECT '1.5d' FROM dual")
 
 
 # --- Oracle-only type rejection (#504) — a pure check, no live PG needed --------
@@ -17416,6 +17444,65 @@ def test_utl_raw_takes_a_character_argument_as_hex() -> None:
         assert scalar("SELECT utl_raw.bit_xor('FF', '0F') FROM dual") == b'\xf0'
         assert scalar("SELECT rawtohex('4142') FROM dual") == '34313432'
     finally:
+        backend.close()
+
+
+def test_hextoraw_and_binary_double_text_are_oracles() -> None:
+    # #3068, each value as 23ai and 11.2 give it. HEXTORAW, and a character
+    # value read as a RAW, take an odd number of digits with a leading 0 and
+    # refuse anything but hex digits with ORA-01465. A d / f literal is a
+    # BINARY_DOUBLE / BINARY_FLOAT (DUMP's type 101 / 100), and TO_CHAR or ||
+    # writes one in Oracle's scientific form.
+    from seerdb.server.backend import BackendError
+
+    values = (
+        ("RAWTOHEX(HEXTORAW('800'))", '0800'),
+        ("RAWTOHEX(HEXTORAW('abc'))", '0ABC'),
+        ('RAWTOHEX(HEXTORAW(123))', '0123'),
+        ("HEXTORAW('')", None),
+        ("UTL_RAW.LENGTH('800')", 2),
+        ('SUBSTR(DUMP(-0d), 1, 8)', 'Typ=101 '),
+        ('SUBSTR(DUMP(1e3d), 1, 8)', 'Typ=101 '),
+        ('SUBSTR(DUMP(.5d), 1, 8)', 'Typ=101 '),
+        ('SUBSTR(DUMP(5f), 1, 8)', 'Typ=100 '),
+        ('10/4d', 2.5),
+        ('TO_CHAR(1.5d)', '1.5E+000'),
+        ('TO_CHAR(1d)', '1.0E+000'),
+        ('TO_CHAR(0.1d)', '1.0000000000000001E-001'),
+        ('TO_CHAR(-2.5d)', '-2.5E+000'),
+        ('TO_CHAR(1e300d)', '1.0000000000000001E+300'),
+        ('TO_CHAR(1e-300d)', '1.0E-300'),
+        ('TO_CHAR(123456789012345678d)', '1.2345678901234568E+017'),
+        ('TO_CHAR(9.99e-5d)', '9.9900000000000002E-005'),
+        ('TO_CHAR(1/3d)', '3.3333333333333331E-001'),
+        ('TO_CHAR(0d)', '0'),
+        ('TO_CHAR(-0d)', '0'),
+        ('TO_CHAR(BINARY_DOUBLE_INFINITY)', 'Inf'),
+        ('TO_CHAR(-BINARY_DOUBLE_INFINITY)', '-Inf'),
+        ('TO_CHAR(BINARY_DOUBLE_NAN)', 'Nan'),
+        ('TO_CHAR(0.1f)', '1.00000001E-001'),
+        ('TO_CHAR(1/3f)', '3.33333343E-001'),
+        ('TO_CHAR(1e30f)', '1.00000002E+030'),
+        ('TO_NCHAR(1.5d)', '1.5E+000'),
+        ("'x' || 1.5d", 'x1.5E+000'),
+        ("'x' || 0.1f", 'x1.00000001E-001'),
+        ("TO_CHAR(1.5d, '9.99')", ' 1.50'),
+    )
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        for expr, value in values:
+            rows = backend.execute(f'SELECT {expr} FROM dual').rows
+            assert rows == [(value,)], expr
+        for bad in ('G0', '8G0', ' 80', '80 ', '0x80'):
+            with pytest.raises(BackendError) as raised:
+                backend.execute(f"SELECT HEXTORAW('{bad}') FROM dual")
+            backend.rollback()
+            assert raised.value.ora_code == 1465, bad
+            assert 'invalid hex number' in str(raised.value), bad
+    finally:
+        backend.rollback()
         backend.close()
 
 
