@@ -2365,6 +2365,69 @@ class Native111QueryTest(unittest.TestCase):
         self.assertEqual(decode_oci11_status(Rest)['error_code'], 0)
 
 
+class Native111TpcTest(unittest.TestCase):
+    # Two-phase commit to Oracle 11.1 (#3027), as OCI 11.2 sends it to
+    # 11.1.0.6: 11.2's switch and change of state at 11.1's widths, each pointer
+    # a byte and the operation a ub4, with no four bytes behind the switch's
+    # timeout. Sent in 11.2's form, 11.1 closed the connection.
+    XID = (1234, b'GTID', b'BQ')
+    NAMES = {'InternalName': b'inamecap', 'ExternalName': b'enamecap1'}
+
+    def setUp(self):
+        from seerdb.common.tns import _DECODE_FIELD_VERSION
+
+        Token = _DECODE_FIELD_VERSION.set(FIELD_VERSION_11_1)
+        self.addCleanup(_DECODE_FIELD_VERSION.reset, Token)
+
+    def _call(self, Name, Function):
+        Captured = _capture(Name)
+        return Captured[Captured.index(Function) :]
+
+    def _context(self):
+        from seerdb.common.tns import decode_oci11_tpc_context
+
+        return decode_oci11_tpc_context(_capture('oci111_tpc_start_reply.hexdump'))[0]
+
+    def test_a_start_is_ocis(self):
+        from seerdb.common.tns import encode_oci11_tpc_switch
+
+        Theirs = self._call('oci111_tpc_start.hexdump', b'\x03\x67')
+        Ours = encode_oci11_tpc_switch(
+            Theirs[2], 1, self.XID, 0x20001, 60, None, FIELD_VERSION_11_1, **self.NAMES
+        )
+        self.assertEqual(Ours, Theirs)
+
+    def test_a_detach_carries_the_context(self):
+        from seerdb.common.tns import encode_oci11_tpc_switch
+
+        Theirs = self._call('oci111_tpc_detach.hexdump', b'\x03\x67')
+        Context = self._context()
+        self.assertEqual(len(Context), 152)
+        Ours = encode_oci11_tpc_switch(
+            Theirs[2], 2, self.XID, 0, 0, Context, FIELD_VERSION_11_1, **self.NAMES
+        )
+        self.assertEqual(Ours, Theirs)
+
+    def test_a_prepare_and_a_commit_are_ocis(self):
+        from seerdb.common.tns import encode_oci11_tpc_change_state
+
+        for Name, Operation, State in (
+            ('oci111_tpc_prepare.hexdump', 3, 0),
+            ('oci111_tpc_commit.hexdump', 1, 2),
+        ):
+            with self.subTest(Name):
+                Theirs = _capture(Name)
+                Ours = encode_oci11_tpc_change_state(
+                    Theirs[2],
+                    Operation,
+                    State,
+                    self.XID,
+                    self._context(),
+                    FIELD_VERSION_11_1,
+                )
+                self.assertEqual(Ours, Theirs)
+
+
 class Native111ReturningTest(unittest.TestCase):
     # A DML RETURNING's reply and a ROWID column at 11.1 (#3027), against
     # sqlplus 11.2's dedicated session with 11.1.0.6.
