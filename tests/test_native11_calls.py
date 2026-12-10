@@ -2667,5 +2667,52 @@ class Native111LobTest(unittest.TestCase):
         self.assertEqual(decode_oci11_status(Rest)['error_code'], 0)
 
 
+class Native111PooledTest(unittest.TestCase):
+    # A DRCP-pooled native session to Oracle 11.1 (#3027). 11.1's pool hands
+    # the session over between the first query's describe and its rows, where
+    # 11.2's leads the reply; read as the end of the rows, the query failed
+    # with "token 6 where the OER is" and left its pooled session unreleased.
+
+    def setUp(self):
+        set_decode_field_versions(FIELD_VERSION_11_1, FIELD_VERSION_11_1)
+        self.addCleanup(set_decode_field_versions, 6, 6)
+
+    def test_the_first_query_reads_its_row_and_tells_the_session(self):
+        Sessions = []
+        Dialect = Oci11Dialect(
+            lambda: 4,
+            lambda *S: Sessions.append(S),
+            field_version=FIELD_VERSION_11_1,
+        )
+        (Sends, Result) = _drive(
+            Dialect.execute_query('select 1 from dual', None, 100),
+            [_capture('oci111_pooled_query_reply.hexdump')],
+        )
+        self.assertEqual(Result[4], [[1]])
+        self.assertEqual(len(Sends), 1)  # ORA-01403 came with the rows
+        self.assertIn((139, 32), Sessions)
+
+    def test_the_session_ends_with_sqlplus_11_2s_release_to_11_1(self):
+        # The tag pointer a byte, at 11.1's widths. 11.1 left 11.2's (the
+        # pointer 8 bytes) unanswered and kept the pooled server busy, until a
+        # run's sessions filled the pool and the instance stopped answering.
+        import types
+
+        from seerdb.client._conn_logic import _ConnectionLogic
+        from seerdb.common.tns import encode_session_release_oci
+
+        Captured = _capture('oci111_session_release.hexdump')
+        self.assertEqual(
+            encode_session_release_oci(Captured[2], FieldVersion=FIELD_VERSION_11_1),
+            Captured,
+        )
+        Conn = types.SimpleNamespace(
+            server_type='pooled',
+            field_version=FIELD_VERSION_11_1,
+            _next_seq=lambda: Captured[2],
+        )
+        self.assertEqual(_ConnectionLogic._native11_close_call(Conn), Captured)
+
+
 if __name__ == '__main__':
     unittest.main()
