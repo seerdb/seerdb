@@ -2254,6 +2254,8 @@ _O9I_IOV_FROM_O9I = wire_schema.compile_decoder(_O9I_IOV, _O9I)
 _IOV_FROM_O111 = wire_schema.compile_decoder(_IOV, _O111)
 _O9I_RXH_FROM_O9I = wire_schema.compile_decoder(_O9I_RXH, _O9I)
 _O9I_ROWID_CELL_FROM_O9I = wire_schema.compile_decoder(_O9I_ROWID_CELL, _O9I)
+# 11.1's, unaligned as 8i's (#3027).
+_O9I_ROWID_CELL_FROM_O8I = wire_schema.compile_decoder(_O9I_ROWID_CELL, _O8I)
 _O9I_LOB_CELL_FROM_O9I = wire_schema.compile_decoder(_O9I_LOB_CELL, _O9I)
 _OBJECT_IMAGE_FROM_O9I = wire_schema.compile_decoder(_OBJECT_IMAGE, _O9I)
 _O8I_OBJECT_CELL_FROM_O8I = wire_schema.compile_decoder(_O8I_OBJECT_CELL, _O8I)
@@ -18166,10 +18168,17 @@ def _o9i_oall8_rowid_cell(Data: bytes) -> tuple[str, bytes]:
     # file, block, slot) -- 16 bytes, read live on 9.2 against ROWIDTOCHAR and
     # DBMS_ROWID's object / file / block / row -- rendered as the extended rowid
     # text. A NULL one is the 0xFF every NULL cell is, which the caller reads
-    # first.
+    # first. 11.1 writes the rowid unaligned, as 8i does (#3027): 13 bytes,
+    # `0e 4f7a0100 0400 00 90010000 0000` for AAAXpPAAEAAAAGQAAA, read from
+    # sqlplus 11.2's session with 11.1.0.6.
     from seerdb.common.types import rowid_to_string
 
-    (Cell, Rest) = _O9I_ROWID_CELL_FROM_O9I(Data)
+    Decode = (
+        _O9I_ROWID_CELL_FROM_O8I
+        if _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1
+        else _O9I_ROWID_CELL_FROM_O9I
+    )
+    (Cell, Rest) = Decode(Data)
     return (
         rowid_to_string(
             Cell['rowid_object'],
@@ -23113,7 +23122,8 @@ def decode_oci11_returning(
     Directions = decode_9i_oall8_bind_directions(Data, NumBinds)
     if Directions is None:
         return (Records, Data, None)
-    (Session, Rest) = decode_oci11_piggybacks(Data[50 + NumBinds :])
+    (_, Rest) = _o9i_oall8_iov(Data)  # 11.1's is 22 bytes, 11.2's 50 (#3027)
+    (Session, Rest) = decode_oci11_piggybacks(Rest)
     try:
         for _ in range(Iterations):
             if Rest[:1] != bytes([TTI_RXD]):
