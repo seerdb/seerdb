@@ -8666,6 +8666,89 @@ def test_to_dates_format_errors_are_oracles() -> None:
         backend.close()
 
 
+def test_to_date_reads_its_input_as_oracle_does() -> None:
+    # TO_DATE's input against its format, each case as 23ai and 11.2 answer it
+    # (#3064): PostgreSQL's to_timestamp took a zero field, input shorter than
+    # the format and text after it, and gave a date for each, and refused an
+    # out-of-range field with ORA-00900.
+    from seerdb.server.backend import BackendError
+
+    refused = (
+        ('0000-01-01', 'YYYY-MM-DD', 1841),
+        ('2020-00-01', 'YYYY-MM-DD', 1843),
+        ('2020-01-00', 'YYYY-MM-DD', 1847),
+        ('2020', 'YYYY-MM-DD', 1840),
+        ('2020-01-', 'YYYY-MM-DD', 1840),
+        ('2020-01', 'YYYY-MM-DD HH24', 1840),
+        ('2020-01-01', 'YYYY-MM-DD AD', 1840),
+        ('2020-01-01x', 'YYYY-MM-DD', 1830),
+        ('2020-01-01 10:00', 'YYYY-MM-DD', 1830),
+        ('2020-12-31 23:59:59.5', 'YYYY-MM-DD HH24:MI:SS', 1830),
+        ('2020-01-01y', 'YYYY-MM-DD"x"', 1861),
+        ('2020x01x01', 'YYYY-MM-DD', 1861),
+        ('2020-01-01', 'YYYYMMDD', 1843),
+        ('2020-001-01', 'YYYY-MM-DD', 1843),
+        ('2020-13-01', 'YYYY-MM-DD', 1843),
+        ('2020-01-32', 'YYYY-MM-DD', 1847),
+        ('2020-02-30', 'YYYY-MM-DD', 1839),
+        ('2019-02-29', 'YYYY-MM-DD', 1839),
+        ('2020 367', 'YYYY DDD', 1848),
+        ('2020-01-01 24:00:00', 'YYYY-MM-DD HH24:MI:SS', 1850),
+        ('2020-01-01 10:61:00', 'YYYY-MM-DD HH24:MI:SS', 1851),
+        ('2020-01-01 10:00:61', 'YYYY-MM-DD HH24:MI:SS', 1852),
+        ('2020-01-01 86400', 'YYYY-MM-DD SSSSS', 1853),
+        ('0', 'J', 1854),
+        ('2020-01-01 10:00 XM', 'YYYY-MM-DD HH:MI AM', 1855),
+        ('2020-01-01 XD', 'YYYY-MM-DD AD', 1856),
+        ('2020-01-01', 'FXYYYY/MM/DD', 1861),
+        ('2020-1-01', 'FXYYYY-MM-DD', 1862),
+        ('2020-01-01 ', 'FXYYYY-MM-DD', 1830),
+        ('Septemb 1 2020', 'Mon DD YYYY', 1861),
+        ('01 02', 'DD DD', 1810),
+        ('10 11', 'HH24 HH', 1813),
+        ('2020-01-JAN', 'YYYY-MM-MON', 1816),
+        ('2020-01-01 13:00 AM', 'YYYY-MM-DD HH24:MI AM', 1818),
+        ('2020-01-01 2459000', 'YYYY-MM-DD J', 1833),
+        ('2459000 01', 'J DD', 1834),
+    )
+    taken = (
+        ('2020-01-01 10', 'YYYY-MM-DD HH24:MI', '2020-01-01 10:00:00'),
+        ('2020-01-01', 'YYYY-MM-DD HH24:MI:SS', '2020-01-01 00:00:00'),
+        (' 2020-1-1 ', 'YYYY-MM-DD', '2020-01-01 00:00:00'),
+        ('2020/01/01', 'YYYY-MM-DD', '2020-01-01 00:00:00'),
+        ('2020 - 01 - 01', 'YYYY-MM-DD', '2020-01-01 00:00:00'),
+        ('2020-02-29', 'YYYY-MM-DD', '2020-02-29 00:00:00'),
+        ('2020-01-01 10:', 'YYYY-MM-DD HH24:MI', '2020-01-01 10:00:00'),
+        ('2020-01-01x', 'YYYY-MM-DD"x"', '2020-01-01 00:00:00'),
+        ('2020-01-01x', 'YYYY-MM-DD "x"', '2020-01-01 00:00:00'),
+        ('2020-01-1', 'FXYYYY-MM-FMDD', '2020-01-01 00:00:00'),
+        ('2020-01-01 10:00 PM', 'YYYY-MM-DD HH:MI AM', '2020-01-01 22:00:00'),
+        ('2020-01-01 36000', 'YYYY-MM-DD SSSSS', '2020-01-01 10:00:00'),
+        ('01-JAN-00', 'DD-MON-RR', '2000-01-01 00:00:00'),
+    )
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        for value, fmt, code in refused:
+            with pytest.raises(BackendError) as raised:
+                backend.execute('SELECT TO_DATE(:1, :2) FROM dual', [value, fmt])
+            backend.rollback()
+            assert raised.value.ora_code == code, (value, fmt)
+        for value, fmt, text in taken:
+            # A literal format, so RR is Oracle's window, as the Mirror reads one.
+            quoted = value.replace("'", "''")
+            result = backend.execute(
+                f"SELECT TO_CHAR(TO_DATE('{quoted}', '{fmt}'), "
+                "'YYYY-MM-DD HH24:MI:SS') FROM dual",
+                [],
+            )
+            assert result.rows == [(text,)], (value, fmt)
+    finally:
+        backend.rollback()
+        backend.close()
+
+
 def test_a_ref_cursor_describes_not_null_columns_as_not_nullable() -> None:
     # A REF CURSOR a routine opens over a table (#1618) describes a column
     # straight from a NOT NULL one as not nullable, as a query's result does,
