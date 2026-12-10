@@ -1500,9 +1500,12 @@ The PostgreSQL backend does not reproduce all of Oracle. The main limits:
   `NLS_DATE_FORMAT` and `NLS_TIMESTAMP_FORMAT`. A format from a bind or a
   column takes PostgreSQL's reading, where `FM` affects only the next element
   ([#2607](https://github.com/seerdb/seerdb/issues/2607)).
-- **`TO_DATE` of a blank value**, such as `TO_DATE(' ', 'YYYY-MM-DD')`, is
-  refused with ORA-00900, where Oracle gives ORA-01841
-  ([#2903](https://github.com/seerdb/seerdb/issues/2903)).
+- **`TO_DATE` of a value out of its field's range**, such as month 13, day
+  32 or hour 25, is refused with ORA-00900, where Oracle names the field
+  (ORA-01843, ORA-01847, ORA-01850, ...). Its other format errors have
+  Oracle's codes: a blank value ORA-01840 (23ai's; 11.2 gives ORA-01841), a
+  year that isn't one ORA-01841, a month name ORA-01843, a non-number
+  ORA-01858, and a 12-hour clock's hour of 13 ORA-01849.
 - **XMLTYPE's methods**, such as `getClobVal()` and `getStringVal()`, are
   refused with ORA-00900; an XMLTYPE column stores and reads back
   ([#2904](https://github.com/seerdb/seerdb/issues/2904)).

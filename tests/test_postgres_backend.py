@@ -8607,6 +8607,12 @@ def test_sqlcode_is_the_code_the_client_is_told() -> None:
         ('42601', 'INSERT has more expressions than target columns'),
         ('22003', 'numeric field overflow'),
         ('22003', 'integer out of range'),
+        ('22007', 'invalid value "" for "YYYY"'),
+        ('22007', 'invalid value "abcd" for "YYYY"'),
+        ('22007', 'invalid value "Foo" for "Mon"'),
+        ('22007', 'invalid value "xx" for "MM"'),
+        ('22008', 'hour "13" is invalid for the 12-hour clock'),
+        ('22008', 'date/time field value out of range: "2020-13-01"'),
         ('P0001', 'ORA-20123: mine'),
         ('P0003', 'query returned more than one row'),
         ('XX000', 'something else'),
@@ -8622,6 +8628,39 @@ def test_sqlcode_is_the_code_the_client_is_told() -> None:
                 'FROM dual'
             ).rows
             assert row[0] == -_ora_code_for(exc), (state, message)
+    finally:
+        backend.rollback()
+        backend.close()
+
+
+def test_to_dates_format_errors_are_oracles() -> None:
+    # TO_DATE's format errors by Oracle's codes and wording, as 23ai gives
+    # them (#2903): PostgreSQL's were all ORA-00900. A blank value, as
+    # SQL*Loader binds a blank date field, is ORA-01840 (11.2's ORA-01841).
+    from seerdb.server.backend import BackendError
+
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        for value, fmt, code, text in (
+            (' ', 'YYYY-MM-DD', 1840, 'input value not long enough for date format'),
+            ('abcd-01-01', 'YYYY-MM-DD', 1841, '(full) year must be between'),
+            ('2020-xx-01', 'YYYY-MM-DD', 1858, 'a non-numeric character was found'),
+            ('2020-01-ab', 'YYYY-MM-DD', 1858, 'a non-numeric character was found'),
+            ('Foo 01 2020', 'Mon DD YYYY', 1843, 'not a valid month'),
+            (
+                '2020-01-01 13:00',
+                'YYYY-MM-DD HH:MI',
+                1849,
+                'hour must be between 1 and 12',
+            ),
+        ):
+            with pytest.raises(BackendError) as raised:
+                backend.execute('SELECT TO_DATE(:1, :2) FROM dual', [value, fmt])
+            backend.rollback()
+            assert raised.value.ora_code == code, value
+            assert text in str(raised.value), value
     finally:
         backend.rollback()
         backend.close()
