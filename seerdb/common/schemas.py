@@ -3488,6 +3488,34 @@ _OCI11_END_TO_END: wire_schema.Schema = (
 )
 
 
+# 11.1's (#3027), as OCI 11.2 sends it to 11.1.0.6: the same fields at 11.1's
+# widths, each pointer a byte and each length and the flags a ub4. The pads
+# are the same fields so: two pointers ahead of the flags, the execution
+# context id's two ub4s, and the Kerberos key's and target's pointers and
+# lengths.
+_OCI111_END_TO_END: wire_schema.Schema = (
+    ('const', bytes([TTI_MSG_TYPE_PIGGYBACK, TNS_FUNC_SET_END_TO_END_ATTR])),
+    ('u8', 'seq'),
+    ('token', 'token_number'),
+    ('pad', 2),
+    ('n4', 'flags'),
+    ('ptr', 'client_identifier_present'),
+    ('n4', 'client_identifier_length'),
+    ('ptr', 'module_present'),
+    ('n4', 'module_length'),
+    ('ptr', 'action_present'),
+    ('n4', 'action_length'),
+    ('pad', 8),
+    ('ptr', 'client_info_present'),
+    ('n4', 'client_info_length'),
+    ('pad', 10),
+    ('when', 'client_identifier_present', (('value', 'client_identifier'),)),
+    ('when', 'module_present', (('value', 'module'),)),
+    ('when', 'action_present', (('value', 'action'),)),
+    ('when', 'client_info_present', (('value', 'client_info'),)),
+)
+
+
 # The client identifier on a native 9.2 session (#2810), as OCI 9.2 sends
 # OCI_ATTR_CLIENT_IDENTIFIER to 9.2.0.4: piggybacked behind the cursors' close,
 # ahead of the next call. 9.2 has no other attribute of the set. A pointer, the

@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Peter Lemenkov <lemenkov@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# OCI 11.2's end-to-end tracing attributes (func 135) to Oracle 11.1.0.6
+# (#3027): OCIAttrSet of the client identifier CID1, the module MOD1, the
+# action ACT1 and the client info INFO1, then a query: the piggyback and
+# the execute, in one message.
+# Captured 2026-12-10 through tools/capture_proxy.py: a C program on OCI 11.2
+# (instant client 11.2.0.4, x86-64 Linux) with Oracle 11.1.0.6 (Windows,
+# 32-bit). The TTC payload, without the packet's header, as `hexdump -C`
+# output; the offset column and the |ascii| gutter are ignored by
+# tests.replay.parse_hexdump.
+00000000  11 6b 04 8b 00 00 00 dc  b2 00 00 01 00 00 00 11  |.k..............|
+00000010  87 05 00 00 19 01 00 00  01 0c 00 00 00 01 0c 00  |................|
+00000020  00 00 01 0c 00 00 00 00  00 00 00 00 00 00 00 01  |................|
+00000030  0f 00 00 00 00 00 00 00  00 00 00 00 00 00 04 43  |...............C|
+00000040  49 44 31 04 4d 4f 44 31  04 41 43 54 31 05 49 4e  |ID1.MOD1.ACT1.IN|
+00000050  46 4f 31 03 5e 06 71 80  00 00 00 00 00 00 01 3a  |FO1.^.q........:|
+00000060  02 00 00 01 0d 00 00 00  01 01 00 00 00 00 01 00  |................|
+00000070  00 00 c8 00 00 00 00 00  00 00 00 00 01 00 01 01  |................|
+00000080  01 01 00 00 00 00 00 00  00 01 01 00 00 00 00 00  |................|
+00000090  00 00 00 00 00 00 00 00  00 fe 40 73 65 6c 65 63  |..........@selec|
+000000a0  74 20 73 79 73 5f 63 6f  6e 74 65 78 74 28 27 55  |t sys_context('U|
+000000b0  53 45 52 45 4e 56 27 2c  27 43 4c 49 45 4e 54 5f  |SERENV','CLIENT_|
+000000c0  49 44 45 4e 54 49 46 49  45 52 27 29 20 7c 7c 20  |IDENTIFIER') || |
+000000d0  27 7c 27 20 7c 7c 20 73  79 73 5f 40 63 6f 6e 74  |'|' || sys_@cont|
+000000e0  65 78 74 28 27 55 53 45  52 45 4e 56 27 2c 27 4d  |ext('USERENV','M|
+000000f0  4f 44 55 4c 45 27 29 20  7c 7c 20 27 7c 27 20 7c  |ODULE') || '|' ||
+00000100  7c 20 73 79 73 5f 63 6f  6e 74 65 78 74 28 27 55  || sys_context('U|
+00000110  53 45 52 45 4e 56 27 2c  27 41 43 54 3e 49 4f 4e  |SERENV','ACT>ION|
+00000120  27 29 20 7c 7c 20 27 7c  27 20 7c 7c 20 73 79 73  |') || '|' || sys|
+00000130  5f 63 6f 6e 74 65 78 74  28 27 55 53 45 52 45 4e  |_context('USEREN|
+00000140  56 27 2c 27 43 4c 49 45  4e 54 5f 49 4e 46 4f 27  |V','CLIENT_INFO'|
+00000150  29 20 66 72 6f 6d 20 64  75 61 6c 00 01 00 00 00  |) from dual.....|
+00000160  01 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00000170  00 00 00 00 00 00 00 00  01 00 00 00 00 00 00 00  |................|
+00000180  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00000190  01 01 00 00 55 02 00 00  00 00 00 00 00 00 00 00  |....U...........|
+000001a0  00 00 00 00 00 00 69 03  01 00 00 00 00           |......i......|
+000001ad
