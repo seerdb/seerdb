@@ -2270,6 +2270,14 @@ _O9I_CURSOR_CELL_FROM_OCI = wire_schema.compile_decoder(_O9I_CURSOR_CELL, _OCI)
 _OAC_OCI = wire_schema.compile_encoder(_OAC, _OCI)
 _OAC_THIN = wire_schema.compile_encoder(_OAC, _THIN)
 _OAC_O111 = wire_schema.compile_encoder(_OAC_111, _O111)
+# A native bind descriptor's fixed head, through its declared size: the fields
+# ahead of any whose width depends on the type (_native_oac_max_length).
+_OAC_HEAD_FROM_OCI = wire_schema.compile_decoder(
+    _OAC[: _OAC.index(('n4', 'max_length')) + 1], _OCI
+)
+_OAC_HEAD_FROM_O111 = wire_schema.compile_decoder(
+    _OAC_111[: _OAC_111.index(('n4', 'max_length')) + 1], _O111
+)
 _REFCURSOR_BIND_THIN = wire_schema.compile_encoder(_REFCURSOR_BIND, _THIN)
 _REFCURSOR_BIND_FROM_THIN = wire_schema.compile_decoder(_REFCURSOR_BIND, _THIN)
 _LOB_BIND_THIN = wire_schema.compile_encoder(_LOB_BIND, _THIN)
@@ -17218,6 +17226,18 @@ def _native_oac() -> Any:
     return _OAC_O111 if _ENCODE_FIELD_VERSION.get() == FIELD_VERSION_11_1 else _OAC_OCI
 
 
+def _native_oac_max_length(Oac: bytes) -> int:
+    # A native bind descriptor's declared size, read in the form it was written
+    # (_native_bind_oac): 11.1's has no lead byte, so the size is a byte earlier
+    # than in OCI's (#3027).
+    Head = (
+        _OAC_HEAD_FROM_O111
+        if _ENCODE_FIELD_VERSION.get() == FIELD_VERSION_11_1
+        else _OAC_HEAD_FROM_OCI
+    )
+    return Head(Oac)[0]['max_length']
+
+
 def _native_bind_oac(
     DType: int, Flag: int, Size: int, Charset: int, Csfrm: int, MaxArray: int = 0
 ) -> bytes:
@@ -22043,9 +22063,7 @@ def encode_oci11_execute(
                 for (I, V) in enumerate(_oac_rep_row(BindRows))
             ]
             Message += b''.join(Oacs)
-            Long = [
-                not Block and int.from_bytes(Oac[5:9], 'little') > 4000 for Oac in Oacs
-            ]
+            Long = [not Block and _native_oac_max_length(Oac) > 4000 for Oac in Oacs]
             for Row in BindRows:
                 Message += bytes([TTI_RXD])
                 Values = [

@@ -2603,7 +2603,9 @@ blocks are exempt: their values always ride in place. So are associative-array
 binds. python-oracledb applies exactly this rule; the Mirror reads rows by it.
 8i and 9i apply the same 4000-byte rule through their own request forms
 (§19.11, §19.3), so their builders write rows the same way (#714, #723). A 9i
-PL/SQL block keeps every value in place.
+PL/SQL block keeps every value in place. The native form applies it at 11.1
+too, reading the declared size from 11.1's own descriptor (§4.1.6), which has no
+lead byte and so carries it a byte earlier than OCI's (#3027).
 
 ## 6. Response Processing
 
