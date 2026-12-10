@@ -1413,6 +1413,12 @@ message's own differences from 11.2:
   is 136. A DML's oerrdd is the touched row's universal rowid, which 11.2 sends
   behind its OER instead.
 - **The cursor close** is 11.2's at 11.1's widths.
+- **A LOB's calls** are 10g's narrow ones at 11.1's widths, but a LOB offset or
+  amount is TTC's ub8, a length byte and the magnitude, as thin writes it
+  (`_O111LobCodec`), where 11.1's counts elsewhere are 4 bytes. sqlplus reads a
+  CLOB with source offsets `01 01` and `01 0d`, a destination offset of
+  `01 04` and an amount of `01 14`; the reply's amount read is `01 0c`.
+  seerdb's READ is sqlplus's byte for byte.
 
 Queries, fetches, binds, DML and PL/SQL blocks run so. What else a session
 does is measured the same way; until all of it is, a native session to 11.1 is

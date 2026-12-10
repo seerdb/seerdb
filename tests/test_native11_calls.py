@@ -24,12 +24,14 @@ from seerdb.common.tns import (
     OCI11_STMT_ROLLBACK,
     decode_oci11_block,
     decode_oci11_describe,
+    decode_oci11_lob_read,
     decode_oci11_piggybacks,
     decode_oci11_rows,
     decode_oci11_status,
     encode_oci11_close_cursors,
     encode_oci11_execute,
     encode_oci11_fetch,
+    encode_oci11_lob_read,
     oci11_stmt_type,
     set_decode_field_versions,
 )
@@ -2290,6 +2292,39 @@ class Native111RowImageTest(unittest.TestCase):
         Cut = bytes(Rest[: At + 2]) + b'\x20' + bytes(Rest[At + 3 :])
         with self.assertRaisesRegex(DataError, 'not a whole row'):
             decode_oci11_rows(Cut, Columns)
+
+
+class Native111LobTest(unittest.TestCase):
+    # A LOB's calls to Oracle 11.1 (#3027), against sqlplus 11.2's dedicated
+    # session with 11.1.0.6: the offsets and amounts are TTC's ub8s.
+
+    def setUp(self):
+        set_decode_field_versions(FIELD_VERSION_11_1, FIELD_VERSION_11_1)
+        self.addCleanup(set_decode_field_versions, 6, 6)
+
+    def test_a_lob_read_is_sqlplus_11_2s_to_11_1(self):
+        # Its two reads of 20 characters, from offsets 1 and 13: the locator
+        # (126 bytes) sits ahead of the amount, `01 14`.
+        for Name, Offset in (
+            ('oci111_lob_read_request.hexdump', 1),
+            ('oci111_lob_read_next_request.hexdump', 13),
+        ):
+            Captured = _capture(Name)
+            Locator = Captured[-128:-2]
+            self.assertEqual(
+                encode_oci11_lob_read(
+                    Captured[2], Locator, Offset, 20, FIELD_VERSION_11_1
+                ),
+                Captured,
+            )
+
+    def test_a_lob_read_reply_reads_its_content_and_status(self):
+        # The content, then the locator and the amount read, `01 0c`.
+        Content, Rest = decode_oci11_lob_read(
+            _capture('oci111_lob_read_reply.hexdump'), 126
+        )
+        self.assertEqual(Content, 'a clob value'.encode('utf-16-be'))
+        self.assertEqual(decode_oci11_status(Rest)['error_code'], 0)
 
 
 if __name__ == '__main__':
