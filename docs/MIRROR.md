@@ -671,9 +671,13 @@ Both modes translate the same SQL and PL/SQL; only who may do what differs.
   fails, and an older one is refused. The Mirror runs
   `CREATE EXTENSION IF NOT EXISTS orafce` when it connects; if its role may not
   create extensions, have an administrator create it in the database first.
-  `UTL_RAW` then takes a character argument as hex, as Oracle does, only if
-  the Mirror's role may create in orafce's schema:
-  `GRANT CREATE ON SCHEMA utl_raw TO` the role.
+  Two things need the Mirror's role to be allowed to create in orafce's
+  schema (`GRANT CREATE ON SCHEMA utl_raw TO` the role): `UTL_RAW` taking a
+  character argument as hex, as Oracle does, and the `UTL_RAW` functions
+  orafce lacks, which the Mirror adds (`COPIES`, `COMPARE`, `OVERLAY`,
+  `REVERSE`, `TRANSLATE`, `TRANSLITERATE`, `XRANGE`, `BIT_COMPLEMENT` and the
+  `CAST_FROM_*` / `CAST_TO_*` casts for BINARY_INTEGER, BINARY_FLOAT,
+  BINARY_DOUBLE and NUMBER).
 - **[pgvector](https://github.com/pgvector/pgvector)**, optional, for Oracle's
   `VECTOR` type. Without it a `VECTOR` column is refused.
 - **[plpgsql_check](https://github.com/okbob/plpgsql_check)**, optional, so that
@@ -1513,6 +1517,11 @@ The PostgreSQL backend does not reproduce all of Oracle. The main limits:
 - **XMLTYPE's methods**, such as `getClobVal()` and `getStringVal()`, are
   refused with ORA-00900; an XMLTYPE column stores and reads back
   ([#2904](https://github.com/seerdb/seerdb/issues/2904)).
+- **`UTL_RAW.COPIES` and `UTL_RAW.OVERLAY`** refuse a result past 2000 bytes
+  with ORA-06502, as Oracle does in SQL, even inside a PL/SQL block, where
+  Oracle takes up to 32767 bytes. `UTL_RAW.CAST_TO_NUMBER` refuses the images
+  of Oracle's NUMBER infinities (0x00 and 0xFF65), which Oracle reads as `-~`
+  and `~`.
 
 The full list, with the reasons, is in the backend module's docstring
 (`seerdb/server/backends/postgres.py`). Where the backend accepts more than

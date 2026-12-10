@@ -17419,6 +17419,116 @@ def test_utl_raw_takes_a_character_argument_as_hex() -> None:
         backend.close()
 
 
+def test_utl_raw_has_the_rest_of_oracles_package() -> None:
+    # UTL_RAW's functions orafce lacks (#2882), each value as 23ai and 11.2
+    # give it: a RAW as RAWTOHEX's hex, a number as it is. COPIES was the one a
+    # client was seen to need, filling a BLOB.
+    from seerdb.server.backend import BackendError
+
+    raws = (
+        ("UTL_RAW.COPIES(HEXTORAW('0A0B'), 3)", '0A0B0A0B0A0B'),
+        ("UTL_RAW.COPIES(HEXTORAW('0A0B'), 2.5)", '0A0B0A0B0A0B'),
+        ("UTL_RAW.COPIES(HEXTORAW('0A0B'), 2.2)", '0A0B0A0B'),
+        ("UTL_RAW.COPIES('0A0B', 2)", '0A0B0A0B'),
+        ("UTL_RAW.OVERLAY(HEXTORAW('AABB'), HEXTORAW('010203040506'))", 'AABB03040506'),
+        (
+            "UTL_RAW.OVERLAY(HEXTORAW('AABB'), HEXTORAW('010203040506'), 3, 4)",
+            '0102AABB0000',
+        ),
+        (
+            "UTL_RAW.OVERLAY(HEXTORAW('AABB'), HEXTORAW('0102'), 5, 3, HEXTORAW('EE'))",
+            '0102EEEEAABBEE',
+        ),
+        ("UTL_RAW.OVERLAY(HEXTORAW('AABB'), HEXTORAW('010203'), 1, 1.5)", 'AA0203'),
+        ("UTL_RAW.OVERLAY(HEXTORAW('AABB'), HEXTORAW('0102'), 4, 0)", '010200'),
+        ("UTL_RAW.REVERSE(HEXTORAW('010203'))", '030201'),
+        ("UTL_RAW.BIT_COMPLEMENT(HEXTORAW('00FF0F'))", 'FF00F0'),
+        ('UTL_RAW.BIT_COMPLEMENT(NULL)', None),
+        (
+            "UTL_RAW.TRANSLATE(HEXTORAW('0102030401'), HEXTORAW('0103'), HEXTORAW('AA'))",
+            'AA0204AA',
+        ),
+        (
+            "UTL_RAW.TRANSLATE(HEXTORAW('0102030401'), HEXTORAW('0101'), HEXTORAW('AABB'))",
+            'AA020304AA',
+        ),
+        (
+            "UTL_RAW.TRANSLITERATE(HEXTORAW('0102030401'), HEXTORAW('AA'), "
+            "HEXTORAW('0103'), HEXTORAW('EE'))",
+            'AA02EE04AA',
+        ),
+        (
+            "UTL_RAW.TRANSLITERATE(HEXTORAW('0102030401'), HEXTORAW('AABB'))",
+            'BB000000BB',
+        ),
+        ("UTL_RAW.TRANSLITERATE('01')", '00'),
+        ("UTL_RAW.XRANGE(HEXTORAW('FD'), HEXTORAW('02'))", 'FDFEFF000102'),
+        ("UTL_RAW.XRANGE(HEXTORAW('0102'), HEXTORAW('0304'))", '010203'),
+        ("UTL_RAW.XRANGE('FE')", 'FEFF'),
+        ('UTL_RAW.CAST_FROM_BINARY_INTEGER(258)', '00000102'),
+        ('UTL_RAW.CAST_FROM_BINARY_INTEGER(258, 2)', '02010000'),
+        ('UTL_RAW.CAST_FROM_BINARY_INTEGER(-2.6)', 'FFFFFFFE'),
+        ('UTL_RAW.CAST_FROM_BINARY_INTEGER(1e10)', '7FFFFFFF'),
+        ('UTL_RAW.CAST_FROM_BINARY_DOUBLE(1.5)', '3FF8000000000000'),
+        ('UTL_RAW.CAST_FROM_BINARY_DOUBLE(-1.5, 2)', '000000000000F8BF'),
+        ('UTL_RAW.CAST_FROM_BINARY_FLOAT(0.1)', '3DCCCCCD'),
+        ('UTL_RAW.CAST_FROM_BINARY_FLOAT(1e39)', '7F800000'),
+        ('UTL_RAW.CAST_FROM_NUMBER(-123.45)', '3D644E3866'),
+        ('UTL_RAW.CAST_FROM_NUMBER(1e-130)', '8002'),
+    )
+    numbers = (
+        ("UTL_RAW.COMPARE(HEXTORAW('0102'), HEXTORAW('010200'))", 0),
+        ("UTL_RAW.COMPARE(HEXTORAW('0102'), HEXTORAW('010201'))", 3),
+        ("UTL_RAW.COMPARE(HEXTORAW('01FFFF'), HEXTORAW('01'), HEXTORAW('FF'))", 0),
+        ("UTL_RAW.COMPARE(NULL, HEXTORAW('01'))", 1),
+        ('UTL_RAW.LENGTH(UTL_RAW.XRANGE())', 256),
+        ("UTL_RAW.CAST_TO_BINARY_INTEGER(HEXTORAW('FFFFFFFF'))", -1),
+        ("UTL_RAW.CAST_TO_BINARY_INTEGER(HEXTORAW('0102'))", 258),
+        ("UTL_RAW.CAST_TO_BINARY_INTEGER(HEXTORAW('010203'), 2)", 197121),
+        ('UTL_RAW.CAST_TO_BINARY_INTEGER(NULL)', None),
+        ("UTL_RAW.CAST_TO_BINARY_DOUBLE(HEXTORAW('000000000000F8BF'), 2)", -1.5),
+        ("UTL_RAW.CAST_TO_BINARY_DOUBLE(HEXTORAW('3FB999999999999A'))", 0.1),
+        ("UTL_RAW.CAST_TO_BINARY_FLOAT(HEXTORAW('3FC0000000'))", 1.5),
+        ("UTL_RAW.CAST_TO_NUMBER(HEXTORAW('3D64384366'))", Decimal('-145.34')),
+        ("UTL_RAW.CAST_TO_NUMBER(HEXTORAW('C2020102'))", Decimal('100.01')),
+        ("UTL_RAW.CAST_TO_NUMBER('80')", 0),
+    )
+    refused = (
+        "UTL_RAW.COPIES(HEXTORAW('0A0B'), 0.4)",
+        'UTL_RAW.COPIES(NULL, 3)',
+        "UTL_RAW.COPIES(HEXTORAW('0A0B'), 1001)",
+        "UTL_RAW.OVERLAY(HEXTORAW('AABB'), HEXTORAW('0102'), 0)",
+        "UTL_RAW.OVERLAY(NULL, HEXTORAW('0102'))",
+        'UTL_RAW.REVERSE(NULL)',
+        "UTL_RAW.TRANSLATE(HEXTORAW('0101'), HEXTORAW('01'), NULL)",
+        "UTL_RAW.TRANSLITERATE(NULL, HEXTORAW('AA'), HEXTORAW('01'))",
+        'UTL_RAW.CAST_FROM_BINARY_INTEGER(258, 4)',
+        "UTL_RAW.CAST_TO_BINARY_INTEGER(HEXTORAW('0000000102'))",
+        "UTL_RAW.CAST_TO_BINARY_DOUBLE(HEXTORAW('3FF8'))",
+        "UTL_RAW.CAST_TO_NUMBER(HEXTORAW('C10201'))",
+        "UTL_RAW.CAST_TO_NUMBER(HEXTORAW('3E64'))",
+        "UTL_RAW.CAST_TO_NUMBER(HEXTORAW('3E646666'))",
+    )
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        for expr, hexed in raws:
+            rows = backend.execute(f'SELECT RAWTOHEX({expr}) FROM dual').rows
+            assert rows == [(hexed,)], expr
+        for expr, value in numbers:
+            rows = backend.execute(f'SELECT {expr} FROM dual').rows
+            assert rows == [(value,)], expr
+        for expr in refused:
+            with pytest.raises(BackendError) as raised:
+                backend.execute(f'SELECT {expr} FROM dual')
+            backend.rollback()
+            assert raised.value.ora_code == 6502, expr
+    finally:
+        backend.rollback()
+        backend.close()
+
+
 def test_utl_raw_length_does_not_recurse_with_schema_on_path() -> None:
     # utl_raw.length()'s body must call pg_catalog.length, not a bare length():
     # with utl_raw on the search path (and pg_catalog explicitly after it) a bare
