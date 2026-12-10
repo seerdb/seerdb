@@ -3170,6 +3170,342 @@ CREATE OR REPLACE FUNCTION utl_raw.bit_xor(text, text) RETURNS bytea
   LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT utl_raw.bit_xor(decode($1, 'hex'), decode($2, 'hex')) $$;
 """
 
+# The rest of UTL_RAW, which orafce lacks (#2882), as 23ai and 11.2 answer it
+# (they agree throughout, but for the wording of ORA-06502, where 23ai's is
+# taken, and a BINARY_INTEGER of more than four bytes, which 11.2 reads as 0).
+# Plain SQL and PL/pgSQL over orafce's bytea, so it could move into orafce.
+# - A count (COPIES) rounds; a position, a length or an endianness truncates,
+#   and a BINARY_INTEGER also saturates at its range's ends.
+# - COPIES, OVERLAY, REVERSE, TRANSLATE and TRANSLITERATE refuse a NULL RAW
+#   with ORA-06502, as do COPIES' count below one, OVERLAY's position below
+#   one or negative length, and an endianness other than 1 (big), 2 (little) or
+#   3 (the machine's, little here). COPIES and OVERLAY refuse a result past
+#   SQL's 2000 bytes ("raw variable length too long"), the RAW(2000) the
+#   Mirror describes; Oracle's PL/SQL takes 32767, which the Mirror can't tell
+#   apart.
+# - COMPARE reads a NULL as empty. The pad of COMPARE, OVERLAY and
+#   TRANSLITERATE is its first byte, 0x00 if NULL; XRANGE's ends are their
+#   first bytes, 0x00 and 0xFF if NULL, and it wraps past 0xFF.
+# - TRANSLATE drops a byte its to_set has no counterpart for; TRANSLITERATE
+#   pads it, and a NULL from_set is every byte. The first occurrence of a byte
+#   in from_set counts.
+# - The casts give NULL for NULL. CAST_TO_BINARY_INTEGER refuses more than four
+#   bytes, CAST_TO_BINARY_DOUBLE fewer than eight and CAST_TO_BINARY_FLOAT
+#   fewer than four, each reading the first ones of a longer value.
+#   CAST_FROM_BINARY_DOUBLE / FLOAT give -0 as 0, and CAST_FROM_BINARY_FLOAT
+#   a value past its range as an infinity.
+# - CAST_TO_NUMBER refuses what isn't a NUMBER's image: a digit out of range,
+#   a trailing zero digit, a negative's missing or stray 102. Oracle's
+#   infinities (0x00, 0xFF65) are refused too, where Oracle gives ~ and -~.
+_UTL_RAW_MORE_DDL = """
+CREATE OR REPLACE FUNCTION utl_raw.copies(r bytea, n numeric) RETURNS bytea
+LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN
+  IF r IS NULL OR length(r) = 0 OR n IS NULL OR round(n) < 1 THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+  END IF;
+  IF length(r) * round(n) > 2000 THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error: raw variable length too long';
+  END IF;
+  RETURN decode(repeat(encode(r, 'hex'), round(n)::integer), 'hex');
+END $$;
+CREATE OR REPLACE FUNCTION utl_raw.compare(r1 bytea, r2 bytea, pad bytea DEFAULT NULL)
+RETURNS integer LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+  a bytea := coalesce(r1, ''::bytea);
+  b bytea := coalesce(r2, ''::bytea);
+  p integer := CASE WHEN length(pad) > 0 THEN get_byte(pad, 0) ELSE 0 END;
+  x integer;
+  y integer;
+BEGIN
+  FOR i IN 0 .. greatest(length(a), length(b)) - 1 LOOP
+    x := CASE WHEN i < length(a) THEN get_byte(a, i) ELSE p END;
+    y := CASE WHEN i < length(b) THEN get_byte(b, i) ELSE p END;
+    IF x <> y THEN
+      RETURN i + 1;
+    END IF;
+  END LOOP;
+  RETURN 0;
+END $$;
+CREATE OR REPLACE FUNCTION utl_raw.overlay(overlay_str bytea, target bytea,
+  pos numeric DEFAULT 1, len numeric DEFAULT NULL, pad bytea DEFAULT NULL)
+RETURNS bytea LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+  p numeric := coalesce(trunc(pos), 1);
+  l numeric := coalesce(trunc(len), length(overlay_str));
+  f text := CASE WHEN length(pad) > 0 THEN encode(substr(pad, 1, 1), 'hex') ELSE '00' END;
+BEGIN
+  IF length(overlay_str) = 0 IS NOT FALSE OR length(target) = 0 IS NOT FALSE
+      OR p < 1 OR l < 0 THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+  END IF;
+  IF greatest(p - 1 + l, length(target)) > 2000 THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error: raw variable length too long';
+  END IF;
+  RETURN substr(target, 1, (p - 1)::integer)
+    || decode(repeat(f, greatest(p - 1 - length(target), 0)::integer), 'hex')
+    || substr(overlay_str, 1, l::integer)
+    || decode(repeat(f, greatest(l - length(overlay_str), 0)::integer), 'hex')
+    || substr(target, (p + l)::integer);
+END $$;
+CREATE OR REPLACE FUNCTION utl_raw.reverse(r bytea) RETURNS bytea
+LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN
+  IF length(r) = 0 IS NOT FALSE THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+  END IF;
+  RETURN (SELECT string_agg(substr(r, i, 1), ''::bytea ORDER BY i DESC)
+    FROM generate_series(1, length(r)) AS i);
+END $$;
+CREATE OR REPLACE FUNCTION utl_raw.bit_complement(r bytea) RETURNS bytea
+LANGUAGE sql IMMUTABLE STRICT AS $$
+  SELECT string_agg(set_byte('\\x00'::bytea, 0, 255 - get_byte(r, i)), ''::bytea ORDER BY i)
+  FROM generate_series(0, length(r) - 1) AS i $$;
+CREATE OR REPLACE FUNCTION utl_raw.ora_raw_map(r bytea, map integer[]) RETURNS bytea
+LANGUAGE sql IMMUTABLE STRICT AS $$
+  -- Each byte of r through map, 1-based by byte: -1 keeps it, -2 drops it.
+  SELECT decode(coalesce(string_agg(CASE m WHEN -1 THEN lpad(to_hex(b), 2, '0')
+    ELSE lpad(to_hex(m), 2, '0') END, '' ORDER BY i), ''), 'hex')
+  FROM (SELECT i, get_byte(r, i) AS b, map[get_byte(r, i) + 1] AS m
+        FROM generate_series(0, length(r) - 1) AS i) AS s
+  WHERE m <> -2 $$;
+CREATE OR REPLACE FUNCTION utl_raw.translate(r bytea, from_set bytea, to_set bytea)
+RETURNS bytea LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+  map integer[] := array_fill(-1, ARRAY[256]);
+  b integer;
+BEGIN
+  IF length(r) = 0 IS NOT FALSE OR length(from_set) = 0 IS NOT FALSE
+      OR length(to_set) = 0 IS NOT FALSE THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+  END IF;
+  FOR i IN REVERSE length(from_set) - 1 .. 0 LOOP
+    b := get_byte(from_set, i);
+    map[b + 1] := CASE WHEN i < length(to_set) THEN get_byte(to_set, i) ELSE -2 END;
+  END LOOP;
+  RETURN nullif(utl_raw.ora_raw_map(r, map), ''::bytea);
+END $$;
+CREATE OR REPLACE FUNCTION utl_raw.transliterate(r bytea, to_set bytea DEFAULT NULL,
+  from_set bytea DEFAULT NULL, pad bytea DEFAULT NULL)
+RETURNS bytea LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+  map integer[] := array_fill(-1, ARRAY[256]);
+  f bytea := CASE WHEN length(from_set) > 0 THEN from_set ELSE utl_raw.xrange() END;
+  t bytea := coalesce(to_set, ''::bytea);
+  p integer := CASE WHEN length(pad) > 0 THEN get_byte(pad, 0) ELSE 0 END;
+BEGIN
+  IF length(r) = 0 IS NOT FALSE THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+  END IF;
+  FOR i IN REVERSE length(f) - 1 .. 0 LOOP
+    map[get_byte(f, i) + 1] := CASE WHEN i < length(t) THEN get_byte(t, i) ELSE p END;
+  END LOOP;
+  RETURN utl_raw.ora_raw_map(r, map);
+END $$;
+CREATE OR REPLACE FUNCTION utl_raw.xrange(start_byte bytea DEFAULT NULL,
+  end_byte bytea DEFAULT NULL)
+RETURNS bytea LANGUAGE sql IMMUTABLE AS $$
+  SELECT string_agg(set_byte('\\x00'::bytea, 0, b % 256), ''::bytea ORDER BY b)
+  FROM (SELECT CASE WHEN length(start_byte) > 0 THEN get_byte(start_byte, 0) ELSE 0 END AS s,
+               CASE WHEN length(end_byte) > 0 THEN get_byte(end_byte, 0) ELSE 255 END AS e) AS ends,
+       generate_series(s, CASE WHEN e >= s THEN e ELSE e + 256 END) AS b $$;
+CREATE OR REPLACE FUNCTION utl_raw.ora_raw_endian(r bytea, endianess numeric)
+RETURNS bytea LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN
+  -- r, big-endian, in the byte order an endianness names.
+  IF trunc(endianess) NOT IN (1, 2, 3) THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+  END IF;
+  IF trunc(endianess) = 1 THEN
+    RETURN r;
+  END IF;
+  RETURN utl_raw.reverse(r);
+END $$;
+CREATE OR REPLACE FUNCTION utl_raw.cast_from_binary_integer(n numeric,
+  endianess numeric DEFAULT 1)
+RETURNS bytea LANGUAGE sql IMMUTABLE STRICT AS $$
+  SELECT utl_raw.ora_raw_endian(
+    int4send(least(greatest(trunc(n), -2147483648), 2147483647)::integer), endianess) $$;
+CREATE OR REPLACE FUNCTION utl_raw.cast_to_binary_integer(r bytea,
+  endianess numeric DEFAULT 1)
+RETURNS integer LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+DECLARE
+  b bytea;
+BEGIN
+  IF length(r) > 4 THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+  END IF;
+  b := utl_raw.ora_raw_endian(r, endianess);
+  RETURN ('x' || lpad(encode(b, 'hex'), 8, '0'))::bit(32)::integer;
+END $$;
+CREATE OR REPLACE FUNCTION utl_raw.cast_from_binary_double(d double precision,
+  endianess numeric DEFAULT 1)
+RETURNS bytea LANGUAGE sql IMMUTABLE STRICT AS $$
+  SELECT utl_raw.ora_raw_endian(float8send(CASE WHEN d = 0 THEN 0 ELSE d END), endianess) $$;
+CREATE OR REPLACE FUNCTION utl_raw.cast_from_binary_float(f double precision,
+  endianess numeric DEFAULT 1)
+RETURNS bytea LANGUAGE sql IMMUTABLE STRICT AS $$
+  SELECT utl_raw.ora_raw_endian(float4send(CASE WHEN f = 0 THEN 0::real
+    WHEN f > 3.4028234663852886e38 THEN 'Infinity'::real
+    WHEN f < -3.4028234663852886e38 THEN '-Infinity'::real ELSE f::real END), endianess) $$;
+CREATE OR REPLACE FUNCTION utl_raw.cast_to_binary_double(r bytea,
+  endianess numeric DEFAULT 1)
+RETURNS double precision LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+DECLARE
+  bits bigint;
+  e integer;
+  m bigint;
+  v double precision;
+BEGIN
+  IF length(r) < 8 THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+  END IF;
+  bits := ('x' || encode(utl_raw.ora_raw_endian(substr(r, 1, 8), endianess), 'hex'))::bit(64)::bigint;
+  e := ((bits >> 52) & 2047)::integer;
+  m := bits & 4503599627370495;
+  IF e = 2047 THEN
+    v := CASE WHEN m <> 0 THEN 'NaN'::double precision ELSE 'Infinity'::double precision END;
+  ELSIF e = 0 THEN
+    v := m * power(2::double precision, -1074);
+  ELSE
+    v := (m + 4503599627370496) * power(2::double precision, e - 1075);
+  END IF;
+  RETURN CASE WHEN bits < 0 THEN -v ELSE v END;
+END $$;
+CREATE OR REPLACE FUNCTION utl_raw.cast_to_binary_float(r bytea,
+  endianess numeric DEFAULT 1)
+RETURNS real LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+DECLARE
+  bits integer;
+  e integer;
+  m integer;
+  v double precision;
+BEGIN
+  IF length(r) < 4 THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+  END IF;
+  bits := ('x' || encode(utl_raw.ora_raw_endian(substr(r, 1, 4), endianess), 'hex'))::bit(32)::integer;
+  e := (bits >> 23) & 255;
+  m := bits & 8388607;
+  IF e = 255 THEN
+    v := CASE WHEN m <> 0 THEN 'NaN'::double precision ELSE 'Infinity'::double precision END;
+  ELSIF e = 0 THEN
+    v := m * power(2::double precision, -149);
+  ELSE
+    v := (m + 8388608) * power(2::double precision, e - 150);
+  END IF;
+  RETURN (CASE WHEN bits < 0 THEN -v ELSE v END)::real;
+END $$;
+CREATE OR REPLACE FUNCTION utl_raw.cast_from_number(n numeric) RETURNS bytea
+LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT sys.ora_number_bytes(n) $$;
+CREATE OR REPLACE FUNCTION utl_raw.cast_to_number(r bytea) RETURNS numeric
+LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+DECLARE
+  len integer := length(r);
+  head integer;
+  neg boolean;
+  last integer;
+  e integer;
+  d integer;
+  v numeric := 0;
+BEGIN
+  IF len = 0 THEN
+    RETURN NULL;
+  END IF;
+  head := get_byte(r, 0);
+  IF head = 128 AND len = 1 THEN
+    RETURN 0;
+  END IF;
+  neg := head < 128;
+  last := len - 1;
+  IF neg AND len < 21 THEN
+    -- A negative of fewer than twenty digits ends in 102.
+    IF get_byte(r, last) <> 102 THEN
+      last := -1;
+    ELSE
+      last := last - 1;
+    END IF;
+  END IF;
+  IF last < 1 OR last > 20 THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001',
+      MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+  END IF;
+  e := CASE WHEN neg THEN 62 - head ELSE head - 193 END;
+  FOR i IN 1 .. last LOOP
+    d := CASE WHEN neg THEN 101 - get_byte(r, i) ELSE get_byte(r, i) - 1 END;
+    IF d NOT BETWEEN 0 AND 99 OR (d = 0 AND i IN (1, last)) THEN
+      RAISE EXCEPTION USING ERRCODE = 'P0001',
+        MESSAGE = 'ORA-06502: PL/SQL: value or conversion error';
+    END IF;
+    v := v + d * power(100::numeric, e - i + 1);
+  END LOOP;
+  RETURN CASE WHEN neg THEN -v ELSE v END;
+END $$;
+""" + ''.join(
+    # Each beside a hex-text overload, as the ones above (#1496). XRANGE's take
+    # no defaults: with them, XRANGE() would match both.
+    f'CREATE OR REPLACE FUNCTION utl_raw.{name}({params}) RETURNS {ret} '
+    f'LANGUAGE sql IMMUTABLE AS $$ SELECT utl_raw.{name}({args}) $$;'
+    for name, params, ret, args in (
+        ('copies', 'text, numeric', 'bytea', "decode($1, 'hex'), $2"),
+        (
+            'compare',
+            'text, text, text DEFAULT NULL',
+            'integer',
+            "decode($1, 'hex'), decode($2, 'hex'), decode($3, 'hex')",
+        ),
+        (
+            'overlay',
+            'text, text, numeric DEFAULT 1, numeric DEFAULT NULL, text DEFAULT NULL',
+            'bytea',
+            "decode($1, 'hex'), decode($2, 'hex'), $3, $4, decode($5, 'hex')",
+        ),
+        ('reverse', 'text', 'bytea', "decode($1, 'hex')"),
+        ('bit_complement', 'text', 'bytea', "decode($1, 'hex')"),
+        (
+            'translate',
+            'text, text, text',
+            'bytea',
+            "decode($1, 'hex'), decode($2, 'hex'), decode($3, 'hex')",
+        ),
+        (
+            'transliterate',
+            'text, text DEFAULT NULL, text DEFAULT NULL, text DEFAULT NULL',
+            'bytea',
+            "decode($1, 'hex'), decode($2, 'hex'), decode($3, 'hex'), decode($4, 'hex')",
+        ),
+        ('xrange', 'text', 'bytea', "decode($1, 'hex')"),
+        ('xrange', 'text, text', 'bytea', "decode($1, 'hex'), decode($2, 'hex')"),
+        (
+            'cast_to_binary_integer',
+            'text, numeric DEFAULT 1',
+            'integer',
+            "decode($1, 'hex'), $2",
+        ),
+        (
+            'cast_to_binary_double',
+            'text, numeric DEFAULT 1',
+            'double precision',
+            "decode($1, 'hex'), $2",
+        ),
+        (
+            'cast_to_binary_float',
+            'text, numeric DEFAULT 1',
+            'real',
+            "decode($1, 'hex'), $2",
+        ),
+        ('cast_to_number', 'text', 'numeric', "decode($1, 'hex')"),
+    )
+)
+
 
 # DBMS_UTILITY — the commonly-called entry points orafce does not already ship
 # (it has GET_TIME and FORMAT_CALL_STACK) (#764). Installed into the same
@@ -19523,6 +19859,7 @@ _INSTALLATION_DIGEST: Final = hashlib.sha256(
             _HELPER_FUNCTIONS_DDL,
             _ORAFCE_HELPERS_DDL,
             _UTL_RAW_DDL,
+            _UTL_RAW_MORE_DDL,
             _DBMS_UTILITY_DDL,
             _DBMS_SLEEP_DDL,
             _DBMS_APPLICATION_INFO_DDL,
@@ -20020,7 +20357,7 @@ class PostgresBackend:
             for part, ddl in (
                 ('helpers', _HELPER_FUNCTIONS_DDL),
                 ('orafce helpers', _ORAFCE_HELPERS_DDL),
-                ('utl_raw', _UTL_RAW_DDL),
+                ('utl_raw', _UTL_RAW_DDL + _UTL_RAW_MORE_DDL),
                 ('dbms_utility', _DBMS_UTILITY_DDL),
                 ('dbms_sleep', _DBMS_SLEEP_DDL),
                 ('dbms_application_info', _DBMS_APPLICATION_INFO_DDL),
