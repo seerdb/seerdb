@@ -339,9 +339,6 @@ class _Target(NamedTuple):
     # Whether a scrollable cursor scrolls on the server, as the connection
     # decides (#2809).
     server_scroll: bool = False
-    # Whether seerdb serves a pooled (DRCP) session there: a pooled session
-    # takes the native form, which 11.1 doesn't have yet (#3027).
-    pooled_sessions: bool = True
 
 
 def _sql_fv(conn) -> int:
@@ -442,7 +439,6 @@ def _target_of(conn) -> _Target:
         temp_lobs_available(conn) or _dialect_binds_lob_outs(conn),
         conn.field_version,
         conn._scrolls_server_side(),
-        _sql_fv(conn) != FIELD_VERSION_11_1,
     )
 
 
@@ -500,8 +496,6 @@ class _Need(NamedTuple):
     # native RETURNING) rather than what SQL its server runs (#2768).
     protocol: bool = False
     server_scroll: bool = False
-    # Whether it opens a pooled (DRCP) session.
-    pooled_sessions: bool = False
 
     def missing(self, target: _Target) -> bool:
         fv = (
@@ -528,8 +522,6 @@ class _Need(NamedTuple):
         if self.lob_out and not target.lob_out:
             return True
         if self.server_scroll and not target.server_scroll:
-            return True
-        if self.pooled_sessions and not target.pooled_sessions:
             return True
         if self.min_fv and fv < self.min_fv:
             return True
@@ -664,10 +656,6 @@ _FV = FIELD_VERSION_11_2
 _EDITIONS = _Need('editions need 11.2 or later', min_fv=_FV)
 _FV = FIELD_VERSION_12_1
 _INVISIBLE_COLUMNS = _Need('INVISIBLE columns are 12.1+', min_fv=_FV)
-_POOLED = _Need(
-    "a pooled session takes the native form, which 11.1 doesn't have yet (#3027)",
-    pooled_sessions=True,
-)
 _REF_BIND = _Need(
     'a REF bind needs a thin 10.2+ session, a native form, or a pre-10g dialect',
     ref_binds=True,
@@ -4282,7 +4270,6 @@ class CursorIntegration(_IntegrationBase):
                 cur.execute('SELECT 1 FROM dual')
                 self.assertEqual(cur.fetchone(), (1,))
 
-    @_requires(_POOLED)
     def test_a_server_type_connects(self):
         # server_type (#1977): dedicated anywhere; pooled asks for DRCP, which a
         # server only serves once its pool is started (ORA-12520 otherwise).
@@ -4307,7 +4294,6 @@ class CursorIntegration(_IntegrationBase):
                     cur.execute('SELECT 1 FROM dual')
                     self.assertEqual(cur.fetchone(), (1,))
 
-    @_requires(_POOLED)
     def test_a_pool_boundary_connects(self):
         # pool_boundary (#2542) asks a 23ai DRCP pool for implicit pooling; an
         # older server and a dedicated one ignore it. Under it the server
@@ -4405,7 +4391,6 @@ class CursorIntegration(_IntegrationBase):
             cur.execute('SELECT 1 FROM dual')
             self.assertEqual(cur.fetchone(), (1,))
 
-    @_requires(_POOLED)
     def test_a_drcp_pool_connects_with_its_own_class(self):
         # A pool asking for a pooled server gives its sessions a generated class
         # and purity SELF, as python-oracledb's pools do (#2006). A server whose
@@ -4454,7 +4439,6 @@ class CursorIntegration(_IntegrationBase):
             cur.execute('SELECT 42 FROM dual')
             self.assertEqual(cur.fetchone(), (42,))
 
-    @_requires(_POOLED)
     def test_a_drcp_pool_hands_its_server_back_and_is_served_again(self):
         # A pool releases its pooled server whenever it takes a connection
         # back, as python-oracledb's does (#2544), and the next acquire is
@@ -14792,7 +14776,6 @@ class AsyncConnectionIntegration(_ThrottleRetry, unittest.IsolatedAsyncioTestCas
                     await Cur.execute('SELECT 1 FROM dual')
                     self.assertEqual(await Cur.fetchone(), (1,))
 
-    @_requires(_POOLED)
     async def test_a_server_type_connects(self):
         # Async twin of CursorIntegration's (#1977).
         for Kind in ('dedicated', 'pooled'):
@@ -14867,7 +14850,6 @@ class AsyncConnectionIntegration(_ThrottleRetry, unittest.IsolatedAsyncioTestCas
                 await Cur.execute('SELECT 1 FROM dual')
                 self.assertEqual(await Cur.fetchone(), (1,))
 
-    @_requires(_POOLED)
     async def test_a_drcp_pool_connects_with_its_own_class(self):
         # Async twin of CursorIntegration's (#2006).
         try:
@@ -14887,7 +14869,6 @@ class AsyncConnectionIntegration(_ThrottleRetry, unittest.IsolatedAsyncioTestCas
         finally:
             await Pool.close()
 
-    @_requires(_POOLED)
     async def test_a_drcp_pool_hands_its_server_back_and_is_served_again(self):
         # Async twin of CursorIntegration's (#2544).
         try:

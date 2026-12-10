@@ -325,13 +325,14 @@ to every supported server — from Oracle **8i (8.1.7) through 26ai**:
 | 21c | ✅ supported | |
 | 19c · 18c · 12c | ✅ supported | same 12c+ wire protocol as 21c |
 | 11g (11.2) | ✅ supported | primary reference tier; OCI 11.2's native form is an experimental opt-in (`oall8=True`) — see the matrix note |
+| 11g (11.1) | ✅ supported | the same surface as 11.2 but editions, in the thin form by default and in OCI 11.2's native form with `oall8=True` or on a pooled session, at 11.1's own widths (#3027). Validated on 11.1.0.6 |
 | 10g (10.2) | ✅ supported | OCI 11.2's native form is an experimental opt-in (`oall8=True`) — see the matrix note |
 | 9i (9.2) | ✅ common surface | the thin `OALL8` that JDBC thin 11.2 speaks to 9.2, by default — see the matrix note; the legacy field-version-2 (`TTI_ALL7`) dialect with `thin_oall8=False`, and the native `OALL8` dialect an experimental opt-in (`oall8=True`) |
 | 8i (8.1.7) | ✅ common surface | the 9.2-era `OALL8` dialect; the oldest and most limited tier — see the matrix note. 8.1.7 is the floor (Oracle 8.0 is unsupported) |
 
 CI runs the offline suite on Python 3.10–3.14 and the integration suite against
-live 11g, 18c, 21c and 23ai, and 23ai at 12.1 compatibility; 10g, 9i and 8i are
-validated locally, and 12c–19c share the 12c+ protocol the 18c and 21c tiers
+live 11g, 18c, 21c and 23ai, and 23ai at 12.1 compatibility; 11.1, 10g, 9i and 8i
+are validated locally, and 12c–19c share the 12c+ protocol the 18c and 21c tiers
 exercise.
 
 ## Feature matrix
@@ -436,7 +437,7 @@ compact form, the default before. Its differences from the compact form:
 
 **Experimental: 11g's native form on a dedicated session** (the same
 `oall8=True`). A pooled 11g session always speaks OCI 11.2's native form, the
-only one 11g's pool serves (#2466); with the flag a dedicated 11g session does
+only one 11g's pool serves (#2466), to 11.1 at 11.1's widths (#3027); with the flag a dedicated 11g session does
 too, in place of the converted form, which stays the default. The converted
 form makes temporary LOBs on 10g and 11g (`createlob()`, a large value bound
 into PL/SQL) and binds LOBs IN and OUT, LOB Vars included, in JDBC thin 11.2's
