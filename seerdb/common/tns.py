@@ -22699,16 +22699,20 @@ def decode_oci11_rows(
     Truncated for the reader to read on."""
     if Data[:1] != bytes([TTI_RXH]) or len(Data) < 3:
         return decode_9i_oall8_exec_response(Data, Columns, PrevRow, Oci11=True)
-    if _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1:
-        # 11.1's header has no byte the row-image bit is in (_O111_RXH), and
-        # no row image to 11.1 is measured yet (#3027).
-        return decode_9i_oall8_exec_response(Data, Columns, PrevRow, Oci11=True)
-    if not Data[2] & _OCI11_RXH_ROW_IMAGE:
+    # 11.1's header (_O111_RXH) carries the bit in its flags byte, the second
+    # (#3027): `06 1a`, a whole-row SELECT of a table, read live from sqlplus
+    # 11.2's session with 11.1.0.6, against `06 02` for plain rows.
+    Eleven1 = _DECODE_FIELD_VERSION.get() == FIELD_VERSION_11_1
+    if not Data[1 if Eleven1 else 2] & _OCI11_RXH_ROW_IMAGE:
         return decode_9i_oall8_exec_response(Data, Columns, PrevRow, Oci11=True)
     Rows: list = []
     Last = PrevRow
     try:
-        (_, Rest) = _O9I_RXH_FROM_O9I(Data)
+        if Eleven1:
+            (_, Rest) = _O111_RXH_FROM_O111(Data)
+            (_, Rest) = _O7_VECTORS_FROM_O111(Rest)
+        else:
+            (_, Rest) = _O9I_RXH_FROM_O9I(Data)
         while Rest[:1] == bytes([TTI_RXD]):
             (Image, Rest) = _OCI.read_value(Rest[1:])
             Last = _oci11_row_image(bytes(Image), Columns)

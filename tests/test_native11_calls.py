@@ -17,7 +17,7 @@ import unittest
 import seerdb
 from seerdb.client.dialect import RECV, Oci11Dialect, Send
 from seerdb.common import oci
-from seerdb.common.exceptions import DatabaseError, NotSupportedError
+from seerdb.common.exceptions import DatabaseError, DataError, NotSupportedError
 from seerdb.common.tns import (
     O8I_STMT_SELECT,
     OCI11_STMT_COMMIT,
@@ -2221,6 +2221,75 @@ class Native111QueryTest(unittest.TestCase):
         self.assertEqual(Directions, [0x10, 0x10])
         self.assertEqual(Values, [b'\xc1+', b'bound'])
         self.assertEqual(decode_oci11_status(Rest)['error_code'], 0)
+
+
+class Native111RowImageTest(unittest.TestCase):
+    # A SELECT of a table's whole row comes as row images at 11.1
+    # (#3027), against sqlplus 11.2's dedicated session with 11.1.0.6.
+
+    def setUp(self):
+        set_decode_field_versions(FIELD_VERSION_11_1, FIELD_VERSION_11_1)
+        self.addCleanup(set_decode_field_versions, 6, 6)
+
+    def _query(self, Reply, *Fetches):
+        Columns, Rest = decode_oci11_describe(_capture(Reply))
+        (All, Terminal, Last) = decode_oci11_rows(Rest, Columns)
+        for Name in Fetches:
+            (Rows, Terminal, Last) = decode_oci11_rows(_capture(Name), Columns, Last)
+            All += Rows
+        return All, decode_oci11_status(Terminal)
+
+    def test_an_image_leaves_its_trailing_nulls_out(self):
+        # ('hello world', 7, NULL) holds two columns; (NULL, NULL, 'x') writes
+        # its NULLs as 0xFF.
+        Rows, Status = self._query(
+            'oci111_image_query_reply.hexdump', 'oci111_image_fetch_reply.hexdump'
+        )
+        self.assertEqual(Rows, [['hello world', 7, None], [None, None, 'x']])
+        self.assertEqual(Status['error_code'], 1403)
+
+    def test_an_image_holds_each_type_at_its_block_length(self):
+        # A 300-character VARCHAR2's length is 0xFE and two bytes.
+        Rows, Status = self._query('oci111_image_wide_query_reply.hexdump')
+        self.assertEqual(
+            Rows,
+            [
+                [
+                    'a' + 'b' * 299,
+                    1,
+                    datetime.datetime(2026, 12, 10),
+                    b'\x01\x02',
+                    'x  ',
+                    1.5,
+                    datetime.datetime(2026, 12, 10, 1, 2, 3, 500000),
+                    'ny',
+                ]
+            ],
+        )
+        self.assertEqual(Status['error_code'], 0)
+
+    def test_a_fetch_reads_a_chunked_image_and_the_rows_behind_it(self):
+        # A 3000-character image comes in chunks, then 14 rows of two columns.
+        Rows, _ = self._query(
+            'oci111_image_wide_query_reply.hexdump',
+            'oci111_image_wide_fetch_reply.hexdump',
+        )
+        self.assertEqual(len(Rows), 16)
+        self.assertEqual(Rows[1], ['a' + 'c' * 2999] + [None] * 7)
+        self.assertEqual(
+            [R[:2] for R in Rows[2:]], [['r'.ljust(N), N] for N in range(1, 15)]
+        )
+        self.assertEqual(Rows[15][2:], [None] * 6)
+
+    def test_an_image_that_is_not_the_whole_row_is_refused(self):
+        # A chained row's pieces (no first or last flag) are not measured.
+        Columns, Rest = decode_oci11_describe(
+            _capture('oci111_image_query_reply.hexdump')
+        )
+        At = bytes(Rest).index(b'\x07\x12\x2c')
+        Cut = bytes(Rest[: At + 2]) + b'\x20' + bytes(Rest[At + 3 :])
+        with self.assertRaisesRegex(DataError, 'not a whole row'):
+            decode_oci11_rows(Cut, Columns)
 
 
 if __name__ == '__main__':

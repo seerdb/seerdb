@@ -1403,6 +1403,11 @@ message's own differences from 11.2:
   a flags byte, a `ub2` count, two `ub4`s and a `ub2`, then the bit vector's and
   the rowid's `ub4` lengths (`_O111_RXH`, `_IOV`), 22 bytes without a vector,
   where 11.2's are 9.2's 50.
+- **Row images** are 11.2's, with the same `0x08` bit in the header's flags
+  byte (`06 1a`, against `06 02` for plain rows). 11.1 sends them for a SELECT
+  of a table's whole row whose columns are all plain scalars, read with no sort.
+  A table with a LOB, LONG, ROWID or object column, an index-organized table, a
+  column list short of the whole row or an `ORDER BY` get plain rows.
 - **The status** is 8i's (`_O8I_STATUS`) behind a `ub4` call status and the
   `ub2` sequence, at fixed widths (`_O111_STATUS`): 66 bytes, where 11.2's OER
   is 136. A DML's oerrdd is the touched row's universal rowid, which 11.2 sends
