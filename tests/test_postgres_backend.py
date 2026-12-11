@@ -2766,14 +2766,15 @@ def test_translate_idioms_rewrites_sequence_pseudocolumns() -> None:
 def test_translate_idioms_rewrites_cast_string_type() -> None:
     # A CAST to an Oracle string type in DML is translated like a column type: the
     # VARCHAR2/NVARCHAR2 keyword becomes varchar and the CHAR/BYTE length qualifier
-    # is dropped (the column-type rewrites only fire on CREATE TABLE).
+    # is dropped (the column-type rewrites only fire on CREATE TABLE). The value
+    # goes through sys.ora_cast_text, which writes a number as Oracle does (#3069).
     assert (
         _translate_idioms('INSERT INTO t (x) VALUES (CAST(:v AS VARCHAR2(50 CHAR)))')
-        == 'INSERT INTO t (x) VALUES (CAST(:v AS varchar(50)))'
+        == 'INSERT INTO t (x) VALUES (CAST(sys.ora_cast_text(:v, 50) AS varchar(50)))'
     )
     assert (
         _translate_idioms('SELECT CAST(x AS NVARCHAR2(10)) FROM t')
-        == 'SELECT CAST(x AS varchar(10)) FROM t'
+        == 'SELECT CAST(sys.ora_cast_text(x, 10) AS varchar(10)) FROM t'
     )
 
 
@@ -6502,8 +6503,10 @@ def test_helper_functions_ddl_defines_the_scalar_helpers() -> None:
     # character column's length in bytes, sys.ora_text_fits (#2909), and
     # Oracle's hex reading, sys.ora_hextoraw and two sys.hextoraw, and a
     # BINARY_DOUBLE / FLOAT's text, sys.ora_float_text, sys.ora_float_any_text
-    # and two to_char (#3068).
-    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 416
+    # and two to_char (#3068), and TO_CHAR's TM formats: sys.ora_tm_text,
+    # sys.ora_tm_float_text, sys.ora_tm_kind and five to_char, and a CAST to a
+    # character type: sys.ora_cast_fits and eight sys.ora_cast_text (#3069).
+    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 433
     # HEXTORAW / RAWTOHEX are orafce's (#800).
     assert 'FUNCTION hextoraw(' not in _HELPER_FUNCTIONS_DDL
     assert 'FUNCTION rawtohex(' not in _HELPER_FUNCTIONS_DDL
@@ -10762,6 +10765,42 @@ def test_translate_idioms_binary_float_double_literals() -> None:
     ):
         assert _translate_idioms(untouched) == untouched, untouched
     assert "'1.5d'" in _translate_idioms("SELECT '1.5d' FROM dual")
+
+
+def test_translate_idioms_character_casts() -> None:
+    # A CAST to a character type passes its value through sys.ora_cast_text
+    # with the type's length (#3069), which writes a number as Oracle does; a
+    # CHAR without one is one character, a VARCHAR2 without one is NULL.
+    for sql, translated in (
+        (
+            'SELECT CAST(0.5 AS VARCHAR2(30)) FROM dual',
+            'SELECT CAST(sys.ora_cast_text(0.5, 30) AS varchar(30)) FROM dual',
+        ),
+        (
+            'SELECT CAST(c AS VARCHAR2(30 CHAR)) FROM t',
+            'SELECT CAST(sys.ora_cast_text(c, 30) AS varchar(30)) FROM t',
+        ),
+        (
+            'SELECT CAST(f(a, b) AS NVARCHAR2(10)), CAST(x AS CHAR) FROM t',
+            'SELECT CAST(sys.ora_cast_text(f(a, b), 10) AS varchar(10)), '
+            'CAST(sys.ora_cast_text(x, 1) AS CHAR) FROM t',
+        ),
+        (
+            'SELECT CAST(CAST(1.5 AS VARCHAR2(5)) AS VARCHAR2(20)) FROM dual',
+            'SELECT CAST(sys.ora_cast_text(CAST(sys.ora_cast_text(1.5, 5) '
+            'AS varchar(5)), 20) AS varchar(20)) FROM dual',
+        ),
+        (
+            'SELECT CAST(z AS VARCHAR2), CAST(:1 AS VARCHAR(5)) FROM t',
+            'SELECT CAST(sys.ora_cast_text(z, NULL) AS varchar), '
+            'CAST(sys.ora_cast_text(:1, 5) AS VARCHAR(5)) FROM t',
+        ),
+    ):
+        assert _translate_idioms(sql) == translated, sql
+    # A cast to anything else, and a function of another name, are left.
+    assert _translate_idioms(
+        'SELECT CAST(x AS NUMBER), pkg.cast(y AS VARCHAR2(3)) FROM t'
+    ) == ('SELECT CAST(x AS numeric), pkg.cast(y AS varchar(3)) FROM t')
 
 
 # --- Oracle-only type rejection (#504) — a pure check, no live PG needed --------
@@ -17506,6 +17545,113 @@ def test_hextoraw_and_binary_double_text_are_oracles() -> None:
         backend.close()
 
 
+def test_tm_format_and_character_casts_are_oracles() -> None:
+    # #3069, each value as 23ai and 11.2 give it. TO_CHAR's TM formats write
+    # a number in as few characters as it needs, in scientific notation past
+    # 64 of them and always with TME; a CAST to a character type writes a
+    # number as TO_CHAR(x) does, and refuses one too long for the type.
+    from seerdb.server.backend import BackendError
+
+    values = (
+        ("TO_CHAR(1.5, 'TM')", '1.5'),
+        ("TO_CHAR(0.5, 'TM9')", '.5'),
+        ("TO_CHAR(-0.5, 'tm')", '-.5'),
+        ("TO_CHAR(0, 'FMTM9')", '0'),
+        ("TO_CHAR(123, 'FMTM')", '123'),
+        ("TO_CHAR(1.5, 'TME')", '1.5E+00'),
+        ("TO_CHAR(0.5, 'tme')", '5E-01'),
+        ("TO_CHAR(-123, 'FMTME')", '-1.23E+02'),
+        ("TO_CHAR(0, 'TME')", '0E+00'),
+        ("TO_CHAR(1e50, 'TME')", '1E+50'),
+        ("TO_CHAR(1e125, 'TM')", '1E+125'),
+        ("TO_CHAR(9.99e125, 'TM')", '9.99E+125'),
+        ("TO_CHAR(1e-130, 'TM')", '1E-130'),
+        ("TO_CHAR(1e63, 'TM')", '1' + '0' * 63),
+        ("TO_CHAR(1e64, 'TM')", '1E+64'),
+        ("TO_CHAR(-1e62, 'TM')", '-1' + '0' * 62),
+        ("TO_CHAR(-1e63, 'TM')", '-1E+63'),
+        ("TO_CHAR(1e-63, 'TM')", '.' + '0' * 62 + '1'),
+        ("TO_CHAR(1.234e-63, 'TM')", '1.234E-63'),
+        ("TO_CHAR(CAST(5 AS INTEGER), 'TM')", '5'),
+        ("TO_CHAR(CAST(NULL AS NUMBER), 'TM')", None),
+        ("TO_CHAR(1.5d, 'TM')", '1.5'),
+        ("TO_CHAR(0.1d, 'TM')", '.10000000000000001'),
+        ("TO_CHAR(-0.1d, 'TME')", '-1.0000000000000001E-01'),
+        ("TO_CHAR(1e20d, 'TM')", '100000000000000000000'),
+        ("TO_CHAR(1e300d, 'TM')", '1.0000000000000001E+300'),
+        ("TO_CHAR(1e-300d, 'TM')", '1E-300'),
+        ("TO_CHAR(-0d, 'TME')", '0E+00'),
+        ("TO_CHAR(0.1f, 'TM')", '.100000001'),
+        ("TO_CHAR(1.5f, 'TME')", '1.5E+00'),
+        ("TO_CHAR(BINARY_DOUBLE_NAN, 'TM')", '#' * 64),
+        ("TO_CHAR(-BINARY_DOUBLE_INFINITY, 'TME')", '#' * 64),
+        ("TO_NCHAR(0.5, 'TM')", '.5'),
+        ("TO_CHAR(1.5, '9.99')", ' 1.50'),
+        ('CAST(0.5 AS VARCHAR2(30))', '.5'),
+        ('CAST(-0.5 AS VARCHAR(30))', '-.5'),
+        ('CAST(1.5 AS NVARCHAR2(30 CHAR))', '1.5'),
+        ('CAST(1.5 AS CHAR(12))', '1.5         '),
+        ('CAST(1.5 AS VARCHAR2(3))', '1.5'),
+        ('CAST(0 AS CHAR(2))', '0 '),
+        ('CAST(5 AS CHAR)', '5'),
+        ('CAST(1/3 AS VARCHAR2(200))', '.' + '3' * 39),
+        ('CAST(1e50 AS VARCHAR2(200))', '1.' + '0' * 34 + 'E+50'),
+        ('CAST(CAST(1.50 AS NUMBER(5,2)) AS VARCHAR2(20))', '1.5'),
+        ('CAST(1.5d AS VARCHAR2(30))', '1.5E+000'),
+        ('CAST(0.1f AS VARCHAR2(30))', '1.00000001E-001'),
+        ('CAST(1e20d AS CHAR(12))', '1.0E+020    '),
+        ('CAST(BINARY_DOUBLE_NAN AS VARCHAR2(3))', 'Nan'),
+        ('CAST(-0d AS VARCHAR2(10))', '0'),
+        ("CAST('abcdef' AS VARCHAR2(3))", 'abc'),
+        ('CAST(NULL AS VARCHAR2(3))', None),
+    )
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        for expr, value in values:
+            rows = backend.execute(f'SELECT {expr} FROM dual').rows
+            assert rows == [(value,)], expr
+        # A bind: a NUMBER, and a string, which the type cuts.
+        for bind, value in ((Decimal('0.5'), '.5'), ('abcdef', 'abc')):
+            rows = backend.execute(
+                'SELECT CAST(:1 AS VARCHAR2(3)) FROM dual', [bind]
+            ).rows
+            assert rows == [(value,)], bind
+        for bad, code in (
+            ("TO_CHAR(1.5, 'TM99')", 1481),
+            ("TO_CHAR(1.5, 'TMEE')", 1481),
+            ("TO_CHAR(1.5, ' TM')", 1481),
+            ("TO_CHAR(1.5, 'TM9 ')", 1481),
+            ("TO_CHAR(1.5d, 'TMB')", 1481),
+            ('CAST(1.5 AS CHAR(2))', 25137),
+            ('CAST(1.5 AS CHAR)', 25137),
+            ('CAST(-123 AS VARCHAR2(3))', 25137),
+            ('CAST(1e50 AS CHAR(12))', 25137),
+            ('CAST(0.1d AS VARCHAR2(3))', 25137),
+            ('CAST(-BINARY_DOUBLE_INFINITY AS VARCHAR2(3))', 25137),
+        ):
+            with pytest.raises(BackendError) as raised:
+                backend.execute(f'SELECT {bad} FROM dual')
+            backend.rollback()
+            assert raised.value.ora_code == code, bad
+        # A number's CAST is still deterministic: a virtual column and an
+        # index expression take it.
+        backend.execute(
+            'CREATE TABLE t3069 (n NUMBER, v VARCHAR2(10) AS (CAST(n AS VARCHAR2(10))))'
+        )
+        try:
+            backend.execute('CREATE INDEX t3069_i ON t3069 (CAST(n AS VARCHAR2(10)))')
+            backend.execute('INSERT INTO t3069 (n) VALUES (0.5)')
+            assert backend.execute('SELECT v FROM t3069').rows == [('.5',)]
+        finally:
+            backend.rollback()
+            backend.execute('DROP TABLE t3069')
+    finally:
+        backend.rollback()
+        backend.close()
+
+
 def test_utl_raw_has_the_rest_of_oracles_package() -> None:
     # UTL_RAW's functions orafce lacks (#2882), each value as 23ai and 11.2
     # give it: a RAW as RAWTOHEX's hex, a number as it is. COPIES was the one a
@@ -17778,7 +17924,7 @@ def test_idiom_rewrites_leave_quoted_text_alone() -> None:
     )
     assert out == (
         "SELECT 'VARCHAR2', 'it''s NVARCHAR2', \"MINUS\" FROM t -- don't\n"
-        "WHERE c = CAST(x AS varchar(5)) EXCEPT SELECT 'sysdate', "
+        "WHERE c = CAST(sys.ora_cast_text(x, 5) AS varchar(5)) EXCEPT SELECT 'sysdate', "
         "date_trunc('second', (statement_timestamp())::timestamp)::ora_date FROM dual"
     )
     # A rule that reads into a literal still sees it: a negative INTERVAL.
