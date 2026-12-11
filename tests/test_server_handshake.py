@@ -254,6 +254,31 @@ def test_opens_with_oci_ano_detects_the_deadbeef_round() -> None:
     assert opens_with_oci_ano(thin_body) is False
 
 
+def test_the_ano_stamp_tells_oci_from_a_thin_client() -> None:
+    # The container's stamp, read from its header (#3003): OCI's is zero from
+    # 10.2 on, sqlplus 9.2's 9.2.0.4 and sqlplus 8.1.7's 8.1.6 (#2770); a thin
+    # client's is its own release, JDBC thin 11.2's 10.2 (#2854) and JDBC thin
+    # 9.2's 8.1.5 (#2977).
+    from seerdb.common import ano
+    from seerdb.server.handshake import is_ano_negotiation
+
+    for stamp, oci in (
+        (0, True),
+        (0x09200400, True),
+        (0x08106000, True),
+        (0x08105000, False),
+        (0x0A200000, False),
+        (0x0B200200, False),
+    ):
+        body = ano.encode_ano([ano.supervisor_service()], ContainerVersion=stamp)
+        assert opens_with_oci_ano(body) is oci, hex(stamp)
+        assert is_ano_negotiation(body) is not oci, hex(stamp)
+    # No container, or no whole header of one: neither.
+    for body in (bytes([TTI_PRO, 6, 5, 4, 3, 2, 1, 0]), ano.ANO_MAGIC_BYTES + bytes(8)):
+        assert opens_with_oci_ano(body) is False
+        assert is_ano_negotiation(body) is False
+
+
 def test_sqlplus_ano_reply_reproduces_the_captured_packet() -> None:
     # Re-wrapping the stored deadbeef payload reproduces the real server's reply
     # to sqlplus's ANO round (127B) exactly.

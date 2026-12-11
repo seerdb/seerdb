@@ -216,6 +216,29 @@ class TestContainer(unittest.TestCase):
             ],
         )
 
+    def test_container_version_is_the_headers_stamp(self):
+        # The stamp the Mirror tells clients apart by (#3003): the header's
+        # version, read through its schema, from a built container and a
+        # captured one. Data that opens with no whole header has none.
+        self.assertEqual(
+            ano.container_version(self._client_request()), VERSION_11_2_0_2
+        )
+        self.assertEqual(
+            ano.container_version(ano.encode_ano([], ContainerVersion=0x09200400)),
+            0x09200400,
+        )
+        Captured = TestGoOraReference.GOORA_REQUEST
+        self.assertEqual(
+            ano.container_version(Captured), struct.unpack_from('>I', Captured, 6)[0]
+        )
+        for Data in (
+            b'',
+            b'\x01\x06\x05',
+            Captured[: ano.ANO_HEADER_LEN - 1],
+            b'\x00' + Captured,
+        ):
+            self.assertIsNone(ano.container_version(Data), Data[:16])
+
     def test_roundtrip_decode(self):
         Decoded = ano.decode_ano(self._client_request())
         self.assertEqual(Decoded['version'], VERSION_11_2_0_2)
