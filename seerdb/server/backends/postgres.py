@@ -1178,6 +1178,47 @@ _TSTZ_OPERATORS = (
     ('gt', '>', '<', '<=', 'scalargtsel', 'scalargtjoinsel', ''),
     ('ge', '>=', '<=', '<', 'scalargesel', 'scalargejoinsel', ''),
 )
+# Each territory's ISO currency, as TO_CHAR's C writes it under
+# NLS_ISO_CURRENCY (#3072): TERRITORY=CODE, for each territory 23ai's
+# V$NLS_VALID_VALUES lists, the code as 23ai's TO_CHAR gives it. 11.2 gives
+# a few older currencies (CROATIA's HRK).
+_ISO_CURRENCIES = (
+    'AFGHANISTAN=AFN;ALBANIA=ALL;ALGERIA=DZD;AMERICA=USD;ANGOLA=AOA;'
+    'ANTIGUA AND BARBUDA=XCD;ARGENTINA=ARS;ARMENIA=AMD;ARUBA=AWG;'
+    'AUSTRALIA=AUD;AUSTRIA=EUR;AZERBAIJAN=AZN;BAHAMAS=BSD;BAHRAIN=BHD;'
+    'BANGLADESH=BDT;BARBADOS=BBD;BELARUS=BYN;BELGIUM=EUR;BELIZE=BZD;'
+    'BERMUDA=BMD;BOLIVIA=BOB;BOSNIA AND HERZEGOVINA=BAM;BOTSWANA=BWP;'
+    'BRAZIL=BRL;BULGARIA=BGN;CAMBODIA=KHR;CAMEROON=XAF;CANADA=CAD;'
+    'CATALONIA=EUR;CAYMAN ISLANDS=KYD;CHILE=CLP;CHINA=CNY;COLOMBIA=COP;'
+    'CONGO BRAZZAVILLE=XAF;CONGO KINSHASA=CDF;COSTA RICA=CRC;CROATIA=EUR;'
+    'CURACAO=ANG;CYPRUS=EUR;CZECH REPUBLIC=CZK;DENMARK=DKK;DJIBOUTI=DJF;'
+    'DOMINICA=XCD;DOMINICAN REPUBLIC=DOP;ECUADOR=USD;EGYPT=EGP;'
+    'EL SALVADOR=SVC;ESTONIA=EUR;ETHIOPIA=ETB;FINLAND=EUR;FRANCE=EUR;'
+    'FYR MACEDONIA=MKD;GABON=XAF;GEORGIA=GEL;GERMANY=EUR;GHANA=GHS;'
+    'GREECE=EUR;GRENADA=XCD;GUATEMALA=GTQ;GUYANA=GYD;HAITI=HTG;'
+    'HONDURAS=HNL;HONG KONG=HKD;HUNGARY=HUF;ICELAND=ISK;INDIA=INR;'
+    'INDONESIA=IDR;IRAN=IRR;IRAQ=IQD;IRELAND=EUR;ISRAEL=ILS;ITALY=EUR;'
+    'IVORY COAST=XOF;JAMAICA=JMD;JAPAN=JPY;JORDAN=JOD;KAZAKHSTAN=KZT;'
+    'KENYA=KES;KOREA=KRW;KUWAIT=KWD;KYRGYZSTAN=KGS;LAOS=LAK;LATVIA=EUR;'
+    'LEBANON=LBP;LIBYA=LYD;LIECHTENSTEIN=CHF;LITHUANIA=EUR;LUXEMBOURG=EUR;'
+    'MACAO=MOP;MALAWI=MWK;MALAYSIA=MYR;MALDIVES=MVR;MALTA=EUR;'
+    'MAURITANIA=MRU;MAURITIUS=MUR;MEXICO=MXN;MOLDOVA=MDL;MONTENEGRO=EUR;'
+    'MOROCCO=MAD;MOZAMBIQUE=MZN;MYANMAR=MMK;NAMIBIA=NAD;NEPAL=NPR;'
+    'NEW ZEALAND=NZD;NICARAGUA=NIO;NIGERIA=NGN;NORWAY=NOK;OMAN=OMR;'
+    'PAKISTAN=PKR;PANAMA=PAB;PARAGUAY=PYG;PERU=PEN;PHILIPPINES=PHP;'
+    'POLAND=PLN;PORTUGAL=EUR;PUERTO RICO=USD;QATAR=QAR;ROMANIA=RON;'
+    'RUSSIA=RUB;SAINT KITTS AND NEVIS=XCD;SAINT LUCIA=XCD;SAUDI ARABIA=SAR;'
+    'SENEGAL=XOF;SERBIA=RSD;SIERRA LEONE=SLE;SINGAPORE=SGD;SLOVAKIA=EUR;'
+    'SLOVENIA=EUR;SOMALIA=SOS;SOUTH AFRICA=ZAR;SOUTH SUDAN=SSP;SPAIN=EUR;'
+    'SRI LANKA=IRR;SUDAN=SDG;SURINAME=SRD;SWAZILAND=SZL;SWEDEN=SEK;'
+    'SWITZERLAND=CHF;SYRIA=SYP;TAIWAN=TWD;TANZANIA=TZS;THAILAND=THB;'
+    'THE NETHERLANDS=EUR;TRINIDAD AND TOBAGO=TTD;TUNISIA=TND;TURKEY=TRY;'
+    'TURKMENISTAN=TMT;UGANDA=UGX;UKRAINE=UAH;UNITED ARAB EMIRATES=AED;'
+    'UNITED KINGDOM=GBP;URUGUAY=UYU;UZBEKISTAN=UZS;VENEZUELA=VES;'
+    'VIETNAM=VNd;YEMEN=YER;ZAMBIA=ZMW;ZIMBABWE=ZWL'
+)
+
+
 _HELPER_FUNCTIONS_DDL = (
     # A constant checked against its column per row, as Oracle checks it
     # (#2138): PostgreSQL coerces a bare literal to varchar(n) / numeric(p)
@@ -1202,6 +1243,15 @@ _HELPER_FUNCTIONS_DDL = (
     'LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT to_char($1, regexp_replace($2, '
     "'(fm)?syyyy', CASE WHEN $1 < '0001-01-01'::timestamp THEN '\"-\"\\1YYYY' "
     "ELSE '\" \"\\1YYYY' END, 'gi')) $$;"
+    # A date's or an interval's TO_CHAR with TM in its format, outside quoted
+    # text: ORA-01821 (#3072), where PostgreSQL's to_char read what it could.
+    # false otherwise, for a CASE to go on.
+    'CREATE OR REPLACE FUNCTION sys.ora_date_tm(f text) RETURNS boolean '
+    'LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog AS $$ BEGIN '
+    "IF regexp_replace(f, '\"[^\"]*\"', '', 'g') ~* 'tm' THEN "
+    "RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    "MESSAGE = 'ORA-01821: date format not recognized'; END IF; "
+    'RETURN false; END $$;'
     # TO_CHAR(ts, fmt) with Oracle's fractional-second elements (#2167), which
     # PostgreSQL prints as written: FFn is n digits, truncated -- PostgreSQL's
     # own up to 6, and zeros past its microseconds -- FF alone the value's
@@ -1214,6 +1264,7 @@ _HELPER_FUNCTIONS_DDL = (
     'CREATE OR REPLACE FUNCTION sys.ora_to_char(timestamp, text, integer) '
     'RETURNS text LANGUAGE plpgsql STABLE AS $$ DECLARE f text := $2; '
     "o text := ''; i integer := 1; j integer; d integer; m text; BEGIN "
+    'PERFORM sys.ora_date_tm(f); '
     'WHILE i <= length(f) LOOP '
     "IF substr(f, i, 1) = '\"' THEN j := strpos(substr(f, i + 1), '\"'); "
     'IF j = 0 THEN o := o || substr(f, i); EXIT; END IF; '
@@ -1237,11 +1288,13 @@ _HELPER_FUNCTIONS_DDL = (
     'RETURN pg_catalog.to_char($1, o); END $$;'
     # PostgreSQL's to_char(timestamp, text) but for those elements, ahead of
     # it on the search path: a TIMESTAMP's FF at its default precision, 6.
+    # TM is ORA-01821, as sys.ora_date_tm raises it (#3072).
     # Before 1582-10-15 the elements that count days are Oracle's (#2600),
     # and through the rest of 1582, whose days of the year, weeks and ISO
     # weeks were counted from a Julian January.
     'CREATE OR REPLACE FUNCTION to_char(timestamp, text) RETURNS text '
-    f'LANGUAGE sql STABLE AS $$ SELECT CASE WHEN $1 < {_JULIAN_YEAR_END} '
+    'LANGUAGE sql STABLE AS $$ SELECT CASE WHEN sys.ora_date_tm($2) THEN NULL '
+    f'WHEN $1 < {_JULIAN_YEAR_END} '
     "AND $2 ~* '[dijw]' THEN sys.ora_to_char_julian($1, $2) WHEN $2 ~* 'ff|x' "
     'THEN sys.ora_to_char($1, $2, 6) ELSE pg_catalog.to_char($1, $2) END $$;'
     # A DATE's or a TIMESTAMP(p)'s text where Oracle converts it without a
@@ -1990,22 +2043,131 @@ _HELPER_FUNCTIONS_DDL = (
     "IF upper(f) ~ '^(FM)?TME$' THEN RETURN 2; END IF; "
     "RAISE EXCEPTION USING ERRCODE = 'P0001', "
     "MESSAGE = 'ORA-01481: invalid number format model'; END $$;"
+    # TO_CHAR's third argument (#3072): `NAME=value` pairs apart by
+    # whitespace, a value quoted or not. What a number's TO_CHAR uses comes
+    # back as {decimal, group, currency, ISO currency, dual currency}, the
+    # session's where the string leaves one out; NULL for a NULL or ''.
+    # ORA-12702 for a name TO_CHAR doesn't take, one given twice, anything
+    # between the pairs but whitespace, NLS_NUMERIC_CHARACTERS that isn't two
+    # different characters, an empty currency, an ISO territory Oracle
+    # doesn't know. A currency is cut to 10 characters. Measured on 23ai and
+    # 11.2.
+     + 'CREATE OR REPLACE FUNCTION sys.ora_nls_numeric(s text) RETURNS text[] '
+    'LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$ DECLARE '
+    "r text[] := ARRAY['.', ',', '$', 'USD', '$']; seen text[] := '{}'; "
+    'i integer := 1; n integer := length(s); j integer; name text; val text; '
+    'BEGIN '
+    "IF s IS NULL OR s = '' THEN RETURN NULL; END IF; "
+    'LOOP '
+    "WHILE i <= n AND substr(s, i, 1) ~ '\\s' LOOP i := i + 1; END LOOP; "
+    'EXIT WHEN i > n; '
+    "name := upper(substring(substr(s, i) FROM '^[A-Za-z_]+')); "
+    'EXIT WHEN name IS NULL; i := i + length(name); '
+    "WHILE i <= n AND substr(s, i, 1) ~ '\\s' LOOP i := i + 1; END LOOP; "
+    "IF substr(s, i, 1) <> '=' THEN name := NULL; EXIT; END IF; i := i + 1; "
+    "WHILE i <= n AND substr(s, i, 1) ~ '\\s' LOOP i := i + 1; END LOOP; "
+    'IF substr(s, i, 1) = chr(39) THEN j := strpos(substr(s, i + 1), chr(39)); '
+    'IF j = 0 THEN name := NULL; EXIT; END IF; '
+    'val := substr(s, i + 1, j - 1); i := i + j + 1; '
+    "ELSE val := substring(substr(s, i) FROM '^\\S*'); i := i + length(val); "
+    'END IF; '
+    "IF i <= n AND substr(s, i, 1) !~ '\\s' OR name = ANY (seen) THEN "
+    'name := NULL; EXIT; END IF; '
+    'seen := seen || name; '
+    "IF name = 'NLS_NUMERIC_CHARACTERS' THEN "
+    'IF length(val) <> 2 OR left(val, 1) = right(val, 1) THEN '
+    'name := NULL; EXIT; END IF; '
+    'r[1] := left(val, 1); r[2] := right(val, 1); '
+    "ELSIF name IN ('NLS_CURRENCY', 'NLS_DUAL_CURRENCY') THEN "
+    "IF val = '' THEN name := NULL; EXIT; END IF; "
+    "r[CASE name WHEN 'NLS_CURRENCY' THEN 3 ELSE 5 END] := left(val, 10); "
+    "ELSIF name = 'NLS_ISO_CURRENCY' THEN "
+    "SELECT split_part(e, '=', 2) INTO val FROM unnest(string_to_array("
+    + "'"
+    + _ISO_CURRENCIES
+    + "', ';')) e WHERE split_part(e, '=', 1) = upper(val); "
+    'IF val IS NULL THEN name := NULL; EXIT; END IF; r[4] := val; '
+    "ELSIF name NOT IN ('NLS_DATE_LANGUAGE', 'NLS_LANGUAGE', 'NLS_SORT', "
+    "'NLS_CALENDAR') THEN name := NULL; EXIT; END IF; "
+    'END LOOP; '
+    'IF name IS NULL THEN '
+    "RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    "MESSAGE = 'ORA-12702: invalid NLS parameter string used in SQL function'; "
+    'END IF; RETURN r; END $$;'
+    # A number with a format as Oracle writes it, $3 as sys.ora_nls_numeric
+    # gives it (#3072). TM as above, its radix point $3's. D and G are $3's
+    # decimal and group characters, refused beside a . or a , (ORA-01481).
+    # One currency element, L (NLS_CURRENCY), C (the ISO code), U (the dual
+    # currency) or $, at the front, after FM, S or B, or, but $, at the end:
+    # it follows the sign, and outside FM it is right-aligned in a field of
+    # 10 bytes, 7 for C, 1 for $. PostgreSQL's to_char writes the rest, the
+    # element left out: it knows no currency but the locale's, and writes a
+    # $ as text after the sign.
+    'CREATE OR REPLACE FUNCTION sys.ora_to_char_number('
+    'v anynonarray, f text, p text[]) RETURNS text '
+    'LANGUAGE plpgsql STABLE STRICT SET search_path = pg_catalog AS $$ DECLARE u text := upper(f); '
+    'k integer := sys.ora_tm_kind(f); t text; c text; w integer; '
+    'at integer; lead boolean; s text; i integer; BEGIN '
+    'IF k > 0 THEN '
+    "IF pg_typeof(v) = 'double precision'::regtype THEN "
+    't := sys.ora_tm_float_text(v::text::double precision, 17, k = 2); '
+    "ELSIF pg_typeof(v) = 'real'::regtype THEN "
+    't := sys.ora_tm_float_text(v::text::real, 9, k = 2); '
+    'ELSE t := sys.ora_tm_text(v::text::numeric, k = 2); END IF; '
+    "RETURN replace(t, '.', p[1]); END IF; "
+    "IF u ~ '[DG]' AND u ~ '[.,]' "
+    "OR length(regexp_replace(u, '[^LCU$]', '', 'g')) > 1 "
+    "OR u ~ '[LCU$]' AND u ~ 'X' THEN "
+    "RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    "MESSAGE = 'ORA-01481: invalid number format model'; END IF; "
+    "at := length(substring(u FROM '^[^LCU$]*')) + 1; "
+    'IF at > length(u) THEN at := 0; '
+    "ELSE c := substr(u, at, 1); lead := left(u, at - 1) ~ '^(FM|S|B)*$'; "
+    "IF NOT lead AND (at < length(u) OR c = '$') THEN "
+    "IF c <> '$' THEN RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    "MESSAGE = 'ORA-01481: invalid number format model'; END IF; "
+    'at := 0; END IF; END IF; '
+    "s := translate(f, 'DdGg', '..,,'); "
+    'IF at > 0 THEN s := left(s, at - 1) || substr(s, at + 1); END IF; '
+    's := pg_catalog.to_char(v, s); '
+    "IF u ~ '[DG]' THEN s := translate(s, '.,', p[1] || p[2]); END IF; "
+    'IF at = 0 THEN RETURN s; END IF; '
+    "w := CASE c WHEN 'C' THEN 7 WHEN '$' THEN 1 ELSE 10 END; "
+    "c := CASE c WHEN 'L' THEN p[3] WHEN 'C' THEN p[4] WHEN 'U' THEN p[5] "
+    "ELSE '$' END; "
+    "IF strpos(s, '#') > 0 THEN RETURN repeat('#', length(s) + w); END IF; "
+    "IF btrim(s) = '' THEN RETURN repeat(' ', length(s) + w); END IF; "
+    'IF lead THEN i := length(s) - length(ltrim(s)) + 1; '
+    "IF substr(s, i, 1) IN ('-', '+', '<') THEN i := i + 1; END IF; "
+    's := left(s, i - 1) || c || substr(s, i); ELSE s := s || c; END IF; '
+    "IF strpos(u, 'FM') > 0 THEN RETURN s; END IF; "
+    "RETURN repeat(' ', greatest(w - octet_length(c), 0)) || s; END $$;"
     # Beside PostgreSQL's, which they hand every other format: an integer
-    # finds its own exact match there before a numeric one here.
+    # finds its own exact match there before a numeric one here. A format
+    # with a currency element or TM is Oracle's, as above, at the session's
+    # settings; the three-argument form at its third argument's.
     + ''.join(
         f'CREATE OR REPLACE FUNCTION to_char({pg_type}, text) RETURNS text '
-        'LANGUAGE sql STABLE AS $$ SELECT CASE sys.ora_tm_kind($2) '
-        f'WHEN 0 THEN pg_catalog.to_char($1, $2) ELSE {tm_text} END $$;'
-        for pg_type, tm_text in (
-            ('numeric', 'sys.ora_tm_text($1, sys.ora_tm_kind($2) = 2)'),
-            ('integer', 'sys.ora_tm_text($1, sys.ora_tm_kind($2) = 2)'),
-            ('bigint', 'sys.ora_tm_text($1, sys.ora_tm_kind($2) = 2)'),
-            (
-                'double precision',
-                'sys.ora_tm_float_text($1, 17, sys.ora_tm_kind($2) = 2)',
-            ),
-            ('real', 'sys.ora_tm_float_text($1, 9, sys.ora_tm_kind($2) = 2)'),
-        )
+        "LANGUAGE sql STABLE AS $$ SELECT CASE WHEN $2 !~* '[lcu$]' "
+        'AND sys.ora_tm_kind($2) = 0 THEN pg_catalog.to_char($1, $2) '
+        "ELSE sys.ora_to_char_number($1, $2, ARRAY['.', ',', '$', 'USD', '$']) "
+        'END $$;'
+        f'CREATE OR REPLACE FUNCTION to_char({pg_type}, text, text) RETURNS text '
+        'LANGUAGE sql STABLE AS $$ SELECT '
+        'sys.ora_to_char_number($1, $2, sys.ora_nls_numeric($3)) $$;'
+        for pg_type in ('numeric', 'integer', 'bigint', 'double precision', 'real')
+    )
+    + 'CREATE OR REPLACE FUNCTION to_char(interval, text) RETURNS text '
+    'LANGUAGE sql STABLE AS $$ SELECT CASE WHEN sys.ora_date_tm($2) THEN NULL '
+    'ELSE pg_catalog.to_char($1, $2) END $$;'
+    # A date's TO_CHAR with a third argument (#3072), which is checked as
+    # above. Its names of months and days are English whatever
+    # NLS_DATE_LANGUAGE says (docs/MIRROR.md).
+    + ''.join(
+        f'CREATE OR REPLACE FUNCTION to_char({pg_type}, text, text) '
+        'RETURNS text LANGUAGE sql STABLE AS $$ SELECT CASE WHEN '
+        'sys.ora_nls_numeric($3) IS NOT NULL THEN to_char($1, $2) END $$;'
+        for pg_type in ('timestamp', _TSTZ_TYPE, 'timestamptz', 'interval')
     )
     # CAST(x AS VARCHAR2(n)) and the other character types (#3069): a
     # number as TO_CHAR(x) writes it, `.5` and `1.5E+000`, not PostgreSQL's
@@ -18000,6 +18162,9 @@ _ORA_MESSAGE = {
     # TO_CHAR's with a TM format, and CAST's to a character type (#3069).
     1481: 'invalid number format model',
     25137: 'Data value out of range',
+    # TO_CHAR's: TM in a date's format, and a bad third argument (#3072).
+    1821: 'date format not recognized',
+    12702: 'invalid NLS parameter string used in SQL function',
     # The rest of TO_DATE's, which sys.ora_to_date_checked raises (#3064).
     1810: 'format code appears twice',
     1812: 'year may only be specified once',

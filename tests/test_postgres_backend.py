@@ -6505,8 +6505,12 @@ def test_helper_functions_ddl_defines_the_scalar_helpers() -> None:
     # BINARY_DOUBLE / FLOAT's text, sys.ora_float_text, sys.ora_float_any_text
     # and two to_char (#3068), and TO_CHAR's TM formats: sys.ora_tm_text,
     # sys.ora_tm_float_text, sys.ora_tm_kind and five to_char, and a CAST to a
-    # character type: sys.ora_cast_fits and eight sys.ora_cast_text (#3069).
-    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 433
+    # character type: sys.ora_cast_fits and eight sys.ora_cast_text (#3069),
+    # and TO_CHAR's third argument and currency elements: sys.ora_nls_numeric,
+    # sys.ora_to_char_number, five three-argument to_char of a number and four
+    # of a date or interval, with TM refused in a date's format by
+    # sys.ora_date_tm and to_char(interval, text) (#3072).
+    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 446
     # HEXTORAW / RAWTOHEX are orafce's (#800).
     assert 'FUNCTION hextoraw(' not in _HELPER_FUNCTIONS_DDL
     assert 'FUNCTION rawtohex(' not in _HELPER_FUNCTIONS_DDL
@@ -17540,6 +17544,117 @@ def test_hextoraw_and_binary_double_text_are_oracles() -> None:
             backend.rollback()
             assert raised.value.ora_code == 1465, bad
             assert 'invalid hex number' in str(raised.value), bad
+    finally:
+        backend.rollback()
+        backend.close()
+
+
+def test_to_char_nls_argument_and_currency_are_oracles() -> None:
+    # #3072, each value as 23ai and 11.2 give it. TO_CHAR's third argument
+    # sets the decimal and group characters and the currencies; L, C, U and $
+    # follow the sign, right-aligned in their field outside FM. TM in a
+    # date's or an interval's format is ORA-01821.
+    from seerdb.server.backend import BackendError
+
+    n = "'NLS_NUMERIC_CHARACTERS='',.'''"
+    values = (
+        (f"TO_CHAR(0.5, 'TM', {n})", ',5'),
+        (f"TO_CHAR(-1234.5, 'TM', {n})", '-1234,5'),
+        (f"TO_CHAR(1.5, 'TME', {n})", '1,5E+00'),
+        (f"TO_CHAR(1.5d, 'TM', {n})", '1,5'),
+        (f"TO_CHAR(1234.5, '9G999D99', {n})", ' 1.234,50'),
+        (f"TO_CHAR(1234567.891, '9G999G999D999', {n})", ' 1.234.567,891'),
+        (f"TO_CHAR(1234.5, 'FM9G999D99', {n})", '1.234,5'),
+        (f"TO_CHAR(1234.5, '9,999.99', {n})", ' 1,234.50'),
+        (f"TO_CHAR(-0.5, '9D9MI', {n})", ' ,5-'),
+        (f"TO_CHAR(5, '9D9', {n})", ' 5,0'),
+        (f"TO_CHAR(1.5d, '9D9', {n})", ' 1,5'),
+        (f"TO_NCHAR(1234.5, '9G999D99', {n})", ' 1.234,50'),
+        ("TO_CHAR(1234.5, '9G999D99', 'NLS_NUMERIC_CHARACTERS='' _''')", ' 1_234 50'),
+        (
+            "TO_CHAR(1234.5, '9G999D99', '  nls_numeric_characters = '',.''  ')",
+            ' 1.234,50',
+        ),
+        ("TO_CHAR(1234.5, '9G999D99', 'NLS_NUMERIC_CHARACTERS=,.')", ' 1.234,50'),
+        ("TO_CHAR(1234.5, '9G999D99', 'NLS_DATE_LANGUAGE=GERMAN')", ' 1,234.50'),
+        ("TO_CHAR(1234.5, '9G999D99', NULL)", None),
+        ("TO_CHAR(1234.5, 'L9999D99')", '          $1234.50'),
+        ("TO_CHAR(-1234.5, 'L9999D99')", '         -$1234.50'),
+        ("TO_CHAR(1234.5, 'L9999D99', 'NLS_CURRENCY=''EUR''')", '        EUR1234.50'),
+        ("TO_CHAR(1234.5, 'FML9999D99', 'NLS_CURRENCY=''EUR''')", 'EUR1234.5'),
+        ("TO_CHAR(-1234.5, '9999D99L')", '         -1234.50$'),
+        ("TO_CHAR(-1234.5, 'L9999D99MI')", '         $1234.50-'),
+        ("TO_CHAR(-1234.5, 'L9999D99PR')", '         <$1234.50>'),
+        ("TO_CHAR(1234.5, 'SL9999D99')", '         +$1234.50'),
+        ("TO_CHAR(-0.5, 'L0999D99')", '         -$0000.50'),
+        ("TO_CHAR(0, 'L9999D99')", '              $.00'),
+        ("TO_CHAR(0, 'FML9999D99')", '$0.'),
+        ("TO_CHAR(1234.5, 'L99')", '#' * 13),
+        ("TO_CHAR(1234.5, 'C9999D99')", '     USD1234.50'),
+        ("TO_CHAR(-1234.5, 'C9999D99', 'NLS_ISO_CURRENCY=GERMANY')", '    -EUR1234.50'),
+        ("TO_CHAR(12.5, 'C99D9', 'NLS_ISO_CURRENCY=''JAPAN''')", '     JPY12.5'),
+        ("TO_CHAR(1234.5, 'U9999D99')", '          $1234.50'),
+        (
+            "TO_CHAR(1234.5, 'U9999D99', 'NLS_DUAL_CURRENCY=''XX''')",
+            '         XX1234.50',
+        ),
+        ("TO_CHAR(-1234.5, '$9999')", '-$1235'),
+        ("TO_CHAR(12.5, 'L99D9', 'NLS_CURRENCY=''ABCDEFGHIJK''')", ' ABCDEFGHIJ12.5'),
+        (
+            "TO_CHAR(1234.5, 'L9G999D99', "
+            "'NLS_NUMERIC_CHARACTERS='',.'' NLS_CURRENCY=''EUR''')",
+            '        EUR1.234,50',
+        ),
+        ("TO_CHAR(DATE '2024-01-02', 'YYYY', 'NLS_DATE_LANGUAGE=AMERICAN')", '2024'),
+        (f"TO_CHAR(DATE '2024-01-02', 'DD-MON-YYYY', {n})", '02-JAN-2024'),
+        ("TO_CHAR(INTERVAL '1' DAY, 'DD', NULL)", None),
+    )
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        for expr, value in values:
+            rows = backend.execute(f'SELECT {expr} FROM dual').rows
+            assert rows == [(value,)], expr
+        for bad, code in (
+            ("TO_CHAR(1234.5, '9G999.99', 'NLS_NUMERIC_CHARACTERS='',.''')", 1481),
+            ("TO_CHAR(1234.5, 'L$9999')", 1481),
+            ("TO_CHAR(12.5, 'LL99')", 1481),
+            ("TO_CHAR(12.5, '99D9L9')", 1481),
+            ("TO_CHAR(255, 'LXX')", 1481),
+            ("TO_CHAR(1, '9', 'NLS_NUMERIC_CHARACTERS='',,''')", 12702),
+            ("TO_CHAR(1, '9', 'NLS_NUMERIC_CHARACTERS='',''')", 12702),
+            ("TO_CHAR(1, '9', 'NLS_FOO=''x''')", 12702),
+            ("TO_CHAR(1, '9', 'NLS_TERRITORY=GERMANY')", 12702),
+            ("TO_CHAR(1, 'L9', 'NLS_CURRENCY=''''')", 12702),
+            ("TO_CHAR(1, 'C9', 'NLS_ISO_CURRENCY=NOWHERE')", 12702),
+            ("TO_CHAR(1, 'C9', 'NLS_ISO_CURRENCY=UNITED KINGDOM')", 12702),
+            (
+                "TO_CHAR(1, 'L9', 'NLS_NUMERIC_CHARACTERS='',.'', NLS_CURRENCY=''E''')",
+                12702,
+            ),
+            (
+                "TO_CHAR(1, '9', 'NLS_CURRENCY=''A''  NLS_CURRENCY=''B''')",
+                12702,
+            ),
+            ("TO_CHAR(DATE '2024-01-02', 'YYYY', 'NLS_FOO=x')", 12702),
+            ("TO_CHAR(DATE '2024-01-02', 'TM')", 1821),
+            ("TO_CHAR(DATE '2024-01-02', 'YYYY tm')", 1821),
+            ("TO_CHAR(DATE '2024-01-02', 'FMTM9')", 1821),
+            ("TO_CHAR(TIMESTAMP '2024-01-02 03:04:05', 'TME')", 1821),
+            ("TO_CHAR(SYSTIMESTAMP, 'TM')", 1821),
+            ("TO_CHAR(INTERVAL '1' DAY, 'TM')", 1821),
+            ("TO_CHAR(DATE '2024-01-02', 'TM', 'NLS_DATE_LANGUAGE=AMERICAN')", 1821),
+        ):
+            with pytest.raises(BackendError) as raised:
+                backend.execute(f'SELECT {bad} FROM dual')
+            backend.rollback()
+            assert raised.value.ora_code == code, bad
+        # Quoted text in a date's format is no TM.
+        rows = backend.execute(
+            """SELECT TO_CHAR(DATE '2024-01-02', '"TM "YYYY') FROM dual"""
+        ).rows
+        assert rows == [('TM 2024',)]
     finally:
         backend.rollback()
         backend.close()

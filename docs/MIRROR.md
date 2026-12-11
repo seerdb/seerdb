@@ -1514,6 +1514,12 @@ The PostgreSQL backend does not reproduce all of Oracle. The main limits:
   name under `Mon` and digits without the format's separators are refused
   where Oracle reads them
   ([#3065](https://github.com/seerdb/seerdb/issues/3065)).
+- **`TO_CHAR` in another language, and some number elements.** A third
+  argument's `NLS_NUMERIC_CHARACTERS` and currencies are Oracle's, but its
+  `NLS_DATE_LANGUAGE` is accepted and not applied: month and day names are
+  English. In a number format, PostgreSQL writes `EEEE`'s exponent in lower
+  case and with its own digits, and has no `X` (hexadecimal) or `B` (blank
+  for zero) ([#3073](https://github.com/seerdb/seerdb/issues/3073)).
 - **XMLTYPE's methods**, such as `getClobVal()` and `getStringVal()`, are
   refused with ORA-00900; an XMLTYPE column stores and reads back
   ([#2904](https://github.com/seerdb/seerdb/issues/2904)).
