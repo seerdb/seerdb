@@ -1507,13 +1507,12 @@ The PostgreSQL backend does not reproduce all of Oracle. The main limits:
 - **`TO_DATE` reads its input against the format as Oracle does**: a zero
   or out-of-range field, input shorter than the format or text after it, and
   FX's exact matching are refused with Oracle's codes (ORA-01830 to
-  ORA-01862). A blank value is ORA-01840, 23ai's; 11.2 gives ORA-01841. A format
-  with an element the check doesn't know, such as `DY`, `IW`, `Q` or `FF`,
-  is left to PostgreSQL's reading. A missing year or month is year 1 BC,
-  January, where Oracle takes today's. A month name under `MM`, a full month
-  name under `Mon` and digits without the format's separators are refused
-  where Oracle reads them
-  ([#3065](https://github.com/seerdb/seerdb/issues/3065)).
+  ORA-01862). A blank value is ORA-01840, 23ai's; 11.2 gives ORA-01841. A year
+  or month left out is today's, and RR's window and SYYYY's sign apply to a
+  format from a bind too
+  ([#3065](https://github.com/seerdb/seerdb/issues/3065)). A format with an
+  element the Mirror doesn't read itself, such as `DY`, `IW`, `Q` or `FF`, is
+  left to PostgreSQL's reading, which takes much that Oracle refuses.
 - **`TO_CHAR` in another language, and some number elements.** A third
   argument's `NLS_NUMERIC_CHARACTERS` and currencies are Oracle's, but its
   `NLS_DATE_LANGUAGE` is accepted and not applied: month and day names are

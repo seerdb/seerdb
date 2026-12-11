@@ -2134,17 +2134,16 @@ def test_translate_ddl_time_zone_variants() -> None:
 
 def test_a_signed_year_format_is_given_a_postgresql_meaning() -> None:
     # PostgreSQL knows no S in SYYYY: reading it dropped the sign (4712 BC came
-    # back AD), writing it printed a literal S (#1063). A parse loses the S --
-    # PostgreSQL's YYYY reads -4712 as 4712 BC -- and a print goes to the helper
-    # that writes the sign itself.
-    assert (
-        _translate_signed_year("SELECT TO_DATE('-4712-01-01', 'SYYYY-MM-DD') FROM dual")
-        == "SELECT TO_DATE('-4712-01-01', 'YYYY-MM-DD') FROM dual"
-    )
+    # back AD), writing it printed a literal S (#1063). TO_TIMESTAMP's parse
+    # loses the S -- PostgreSQL's YYYY reads -4712 as 4712 BC -- and a print
+    # goes to the helper that writes the sign itself. TO_DATE reads its own
+    # (sys.ora_to_date, #3065).
+    sql = "SELECT TO_DATE('-4712-01-01', 'SYYYY-MM-DD') FROM dual"
+    assert _translate_signed_year(sql) == sql
     assert _translate_signed_year(
         "SELECT TO_CHAR(TO_DATE('-4712-01-01', 'SYYYY-MM-DD'), 'SYYYY-MM-DD') FROM dual"
     ) == (
-        "SELECT ora_to_char_signed(TO_DATE('-4712-01-01', 'YYYY-MM-DD'), "
+        "SELECT ora_to_char_signed(TO_DATE('-4712-01-01', 'SYYYY-MM-DD'), "
         "'SYYYY-MM-DD') FROM dual"
     )
     assert _translate_signed_year("SELECT to_timestamp(:1, 'syyyy-mm-dd') FROM t") == (
@@ -8754,6 +8753,122 @@ def test_to_date_reads_its_input_as_oracle_does() -> None:
                 [],
             )
             assert result.rows == [(text,)], (value, fmt)
+    finally:
+        backend.rollback()
+        backend.close()
+
+
+def test_to_date_fills_left_out_fields_and_reads_as_oracle_does() -> None:
+    # #3065, each case as 23ai and 11.2 answer it, the format a bind's: a year
+    # or month left out is today's, a day the 1st; Y, YY and YYY take the rest
+    # of today's year; RR's window and SYYYY's sign are read from a bind's
+    # format too; a month's name under MM and digits run together are taken.
+    from seerdb.server.backend import BackendError
+
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        ((today,),) = backend.execute(
+            "SELECT TO_CHAR(SYSDATE, 'YYYY-MM') FROM dual"
+        ).rows
+        year, month = int(today[:4]), today[5:]
+
+        def y(n: int) -> str:
+            return f'{n:05d}' if n < 0 else f' {n:04d}'
+
+        taken = (
+            ('10:00', 'HH24:MI', f'{y(year)}-{month}-01 10:00:00'),
+            ('36000 10', 'SSSSS HH24', f'{y(year)}-{month}-01 10:00:00'),
+            ('PM 3', 'AM HH', f'{y(year)}-{month}-01 15:00:00'),
+            ('12', 'HH', f'{y(year)}-{month}-01 12:00:00'),
+            ('12 AM', 'HH AM', f'{y(year)}-{month}-01 00:00:00'),
+            ('15', 'DD', f'{y(year)}-{month}-15 00:00:00'),
+            ('3', 'MM', f'{y(year)}-03-01 00:00:00'),
+            ('JUN', 'MON', f'{y(year)}-06-01 00:00:00'),
+            ('2020', 'YYYY', f' 2020-{month}-01 00:00:00'),
+            ('20', 'YYYY', f' 0020-{month}-01 00:00:00'),
+            ('2020 15', 'YYYY DD', f' 2020-{month}-15 00:00:00'),
+            ('2020 100', 'YYYY DDD', ' 2020-04-09 00:00:00'),
+            ('2020 100 04', 'YYYY DDD MM', ' 2020-04-09 00:00:00'),
+            ('2020 366', 'YYYY DDD', ' 2020-12-31 00:00:00'),
+            ('2459000 10', 'J HH24', ' 2020-05-30 10:00:00'),
+            ('2459000 2020 05 30', 'J YYYY MM DD', ' 2020-05-30 00:00:00'),
+            ('1', 'Y', f'{y(year - year % 10 + 1)}-{month}-01 00:00:00'),
+            ('5', 'YY', f'{y(year - year % 100 + 5)}-{month}-01 00:00:00'),
+            ('20', 'YY', f'{y(year - year % 100 + 20)}-{month}-01 00:00:00'),
+            ('202', 'YYY', f'{y(year - year % 1000 + 202)}-{month}-01 00:00:00'),
+            ('2020-01-01', 'YY-MM-DD', ' 2020-01-01 00:00:00'),
+            ('5 BC', 'Y BC', f'{y(-(year - year % 10 + 5))}-{month}-01 00:00:00'),
+            ('BC 2020', 'BC YYYY', f'-2020-{month}-01 00:00:00'),
+            ('-2020', 'SYYYY', f'-2020-{month}-01 00:00:00'),
+            ('-4712-01-01', 'SYYYY-MM-DD', '-4712-01-01 00:00:00'),
+            # RR's window, this century's 00-49 while the year ends in 00-49.
+            ('01-JAN-20', 'DD-MON-RR', ' 2020-01-01 00:00:00'),
+            ('01-JAN-2020', 'DD-MON-RR', ' 2020-01-01 00:00:00'),
+            ('50', 'RR', f' 1950-{month}-01 00:00:00'),
+            ('0', 'RR', f' 2000-{month}-01 00:00:00'),
+            ('123', 'RR', f' 0123-{month}-01 00:00:00'),
+            ('50', 'RRRR', f' 1950-{month}-01 00:00:00'),
+            ('150', 'RRRR', f' 0150-{month}-01 00:00:00'),
+            ('2020 30', 'YYYY RR', f' 2030-{month}-01 00:00:00'),
+            ('30 20', 'RR YY', f' 2020-{month}-01 00:00:00'),
+            ('20200101', 'YYYY-MM-DD', ' 2020-01-01 00:00:00'),
+            ('2020-0101', 'YYYY-MM-DD', ' 2020-01-01 00:00:00'),
+            ('2020123', 'YYYYMMDD', ' 2020-12-03 00:00:00'),
+            ('20200101 1030', 'YYYYMMDD HH24MI', ' 2020-01-01 10:30:00'),
+            ('2020-JAN-01', 'YYYY-MM-DD', ' 2020-01-01 00:00:00'),
+            ('2020-January-01', 'YYYY-MM-DD', ' 2020-01-01 00:00:00'),
+            ('Jan 05 2020', 'Month DD YYYY', ' 2020-01-05 00:00:00'),
+            ('January 05 2020', 'Mon DD YYYY', ' 2020-01-05 00:00:00'),
+            ('2020-01-01T10:30', 'YYYY-MM-DD"T"HH24:MI', ' 2020-01-01 10:30:00'),
+            ('36001 10:00:01', 'SSSSS HH24:MI:SS', f'{y(year)}-{month}-01 10:00:01'),
+        )
+        refused = (
+            ('2020 2020', 'YYYY YYYY', 1810),
+            ('20 21', 'RR RR', 1810),
+            ('2020 AD BC', 'YYYY AD BC', 1810),
+            ('2459000 100', 'J DDD', 1811),
+            ('2020 20', 'YYYY YY', 1812),
+            ('20 2', 'YY Y', 1812),
+            ('-2020 BC', 'SYYYY BC', 1819),
+            ('99', 'Y', 1830),
+            ('2020', 'YYY', 1830),
+            ('10000', 'YYYY', 1830),
+            ('2459000 2021', 'J YYYY', 1831),
+            ('2020 100 05', 'YYYY DDD MM', 1833),
+            ('2459000 01', 'J DD', 1834),
+            ('36000 11', 'SSSSS HH24', 1836),
+            ('36000 10:01', 'SSSSS HH24:MI', 1837),
+            ('36000 10:00:01', 'SSSSS HH24:MI:SS', 1838),
+            ('-2020-01-01', 'YYYY-MM-DD', 1841),
+            ('00', 'YYYY', 1841),
+            ('-20', 'RR', 1841),
+            ('-0', 'SYYYY', 1841),
+            ('-4713', 'SYYYY', 1841),
+            ('0 AM', 'HH AM', 1849),
+            ('2020-01-01 13:30:15', 'YYYY-MM-DD HH:MI:SS', 1849),
+            ('12345-01-01', 'YYYY-MM-DD', 1861),
+            ('2020011', 'YYYY-MM-DD', 1861),
+            ('2020-01-01', 'Y-MM-DD', 1861),
+        )
+        for value, fmt, text in taken:
+            rows = backend.execute(
+                "SELECT TO_CHAR(TO_DATE(:1, :2), 'SYYYY-MM-DD HH24:MI:SS') FROM dual",
+                [value, fmt],
+            ).rows
+            assert rows == [(text,)], (value, fmt)
+        for value, fmt, code in refused:
+            with pytest.raises(BackendError) as raised:
+                backend.execute('SELECT TO_DATE(:1, :2) FROM dual', [value, fmt])
+            backend.rollback()
+            assert raised.value.ora_code == code, (value, fmt)
+        # A literal format reads the same, and an empty one is NULL.
+        rows = backend.execute(
+            "SELECT TO_CHAR(TO_DATE('01-JAN-20', 'DD-MON-RR'), 'YYYY-MM-DD'), "
+            "TO_CHAR(TO_DATE('-20', 'SYYYY'), 'SYYYY'), TO_DATE('2020', '') FROM dual"
+        ).rows
+        assert rows == [('2020-01-01', '-0020', None)]
     finally:
         backend.rollback()
         backend.close()
