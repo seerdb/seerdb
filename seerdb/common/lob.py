@@ -74,6 +74,36 @@ def _check_read_range(offset: int, amount: int | None) -> None:
             raise InterfaceError('DPY-2047: LOB amount must be greater than zero')
 
 
+# A LOB's content as the Mirror holds it and sends it, and the units its
+# offsets, amounts and lengths count in (#3004): a CLOB's, NCLOB's too, count
+# characters and its content is UTF-16BE, two bytes each; a BLOB's count bytes.
+def _lob_unit(is_clob: bool) -> int:
+    return 2 if is_clob else 1
+
+
+def lob_length(content: bytes, is_clob: bool) -> int:
+    """The length a LOB whose content is ``content`` reports, in its units."""
+    return len(content) // _lob_unit(is_clob)
+
+
+def lob_bytes(count: int, is_clob: bool) -> int:
+    """The bytes of content ``count`` of a LOB's units take."""
+    return count * _lob_unit(is_clob)
+
+
+def lob_slice(
+    content: bytes, is_clob: bool, offset: int, amount: int | None
+) -> tuple[bytes, int]:
+    """The part of a LOB's content a read asks for, and the count of its units
+    the reply reports: from ``offset``, 1-based, ``amount`` units or the rest
+    where it is None. A read past the end, or of no units, is empty."""
+    unit = _lob_unit(is_clob)
+    start = max(offset - 1, 0)
+    rest = max(len(content) // unit - start, 0)
+    count = rest if amount is None else max(min(amount, rest), 0)
+    return (content[start * unit : (start + count) * unit], count)
+
+
 class LOB:
     __slots__ = (
         'data_type',

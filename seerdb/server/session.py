@@ -45,6 +45,7 @@ from seerdb.common.features import (
     Features,
     session_features,
 )
+from seerdb.common.lob import lob_bytes, lob_length, lob_slice
 from seerdb.common.oci import (
     OCI_CMD_ALTER_SESSION,
     OCI_CMD_COMMIT,
@@ -2655,14 +2656,14 @@ class _Pre10gThinSession:
                 f'ORA-{ORA_INVALID_LOB_LOCATOR:05d}: invalid LOB locator specified\n',
             )
         content, kind, _cursor = lob
-        width = 1 if kind == 'blob' else 2
+        is_clob = kind != 'blob'
         data = b''
         if operation == TNS_LOB_OP_GET_LENGTH:
-            amount = len(content) // width
+            amount = lob_length(content, is_clob)
         else:
-            start = (max(call['short_source_offset'], 1) - 1) * width
-            part = content[start : start + call['short_amount'] * width]
-            amount = len(part) // width
+            (part, amount) = lob_slice(
+                content, is_clob, call['short_source_offset'], call['short_amount']
+            )
             data = encode_o7_lob_data(part, kind)
         self.stream.write_packet(
             TNS_DATA,
@@ -3443,11 +3444,7 @@ def _serve_oci_session(
                         current_lob = lobs.pop(0) if lobs else (b'', True, False)
                     content, is_clob, national = current_lob
                     slot = None
-                unit = 2 if is_clob else 1  # bytes per counted unit (CLOB is UTF-16)
-                total = len(content) // unit
-                start = offset - 1
-                count = max(0, min(amount, total - start))
-                chunk = content[start * unit : (start + count) * unit]
+                (chunk, count) = lob_slice(content, is_clob, offset, amount)
                 stream.write_packet(
                     TNS_DATA,
                     encode_lob_read_response_oci(
@@ -5103,6 +5100,11 @@ def _answer_bfile_content(
 _LOB_CHUNK_SIZE = 8132
 
 
+def _read_amount(request: LobOpsRequest) -> int | None:
+    # A thin READ's amount for lob_slice: none, 0 or less, is the rest.
+    return None if request.amount <= 0 else request.amount
+
+
 def _answer_lobops(
     stream: PacketStream,
     body: bytes,
@@ -5201,8 +5203,10 @@ def _answer_lobops(
             return lobs, current_lob, current_object_lob
         # Truncate the temp LOB to the requested length and report the new one.
         # A CLOB counts CHARACTERS and its buffer is UTF-16BE, so two bytes each.
-        unit = 1 if temp_lobs.is_blob(request.locator) else 2
-        temp_lobs.truncate(request.locator, request.amount * unit)
+        temp_lobs.truncate(
+            request.locator,
+            lob_bytes(request.amount, not temp_lobs.is_blob(request.locator)),
+        )
         stream.write_packet(
             TNS_DATA, encode_lobops_length(request.locator, request.amount)
         )
@@ -5225,11 +5229,10 @@ def _answer_lobops(
         # A temp LOB the client created is measured from what it has streamed
         # in; a CLOB counts CHARACTERS, and its buffer holds UTF-16BE, so two
         # bytes per character (#826).
-        content = temp_lobs.content(request.locator)
-        unit = 1 if temp_lobs.is_blob(request.locator) else 2
-        stream.write_packet(
-            TNS_DATA, encode_lobops_length(request.locator, len(content) // unit)
+        length = lob_length(
+            temp_lobs.content(request.locator), not temp_lobs.is_blob(request.locator)
         )
+        stream.write_packet(TNS_DATA, encode_lobops_length(request.locator, length))
         return lobs, current_lob, current_object_lob
     if request.kind in ('open', 'close'):
         # The state is remembered, because IS_OPEN has to report it back, and
@@ -5292,21 +5295,14 @@ def _answer_lobops(
         # client streamed in, not an entry on the column queue -- serving that
         # queue here handed back another row's LOB, or nothing at all. The reply
         # must echo the client's OWN locator, not the column placeholder (#826).
-        content = temp_lobs.content(temp_key)
         is_clob = not temp_lobs.is_blob(temp_key)
-        unit = 2 if is_clob else 1
-        total = len(content) // unit
-        start = max(request.offset - 1, 0)
-        count = (
-            total - start if request.amount <= 0 else min(request.amount, total - start)
+        (part, _count) = lob_slice(
+            temp_lobs.content(temp_key), is_clob, request.offset, _read_amount(request)
         )
-        count = max(count, 0)
         stream.write_packet(
             TNS_DATA,
             encode_lob_read_response_thin(
-                content[start * unit : (start + count) * unit],
-                is_clob=is_clob,
-                locator=request.locator,
+                part, is_clob=is_clob, locator=request.locator
             ),
         )
         return lobs, current_lob, current_object_lob
@@ -5323,19 +5319,13 @@ def _answer_lobops(
         # A CLOB rides UTF-16BE on the wire and counts CHARACTERS, so the two
         # bytes per unit below are what make an offset/amount read land right.
         content = value.encode('utf-16-be') if isinstance(value, str) else value
-        unit = 2 if is_clob else 1
-        total = len(content) // unit
-        start = max(request.offset - 1, 0)
-        count = (
-            total - start if request.amount <= 0 else min(request.amount, total - start)
+        (part, _count) = lob_slice(
+            content, is_clob, request.offset, _read_amount(request)
         )
-        count = max(count, 0)
         stream.write_packet(
             TNS_DATA,
             encode_lob_read_response_thin(
-                content[start * unit : (start + count) * unit],
-                is_clob=is_clob,
-                locator=request.locator,
+                part, is_clob=is_clob, locator=request.locator
             ),
         )
         return lobs, current_lob, current_object_lob
@@ -5347,12 +5337,9 @@ def _answer_lobops(
     else:
         current = resume
     content, is_clob = current
-    unit = 2 if is_clob else 1  # bytes per counted unit (a CLOB rides UTF-16BE)
-    total = len(content) // unit
-    start = request.offset - 1
-    count = total - start if request.amount <= 0 else min(request.amount, total - start)
-    count = max(count, 0)
-    slice_ = content[start * unit : (start + count) * unit]
+    (slice_, _count) = lob_slice(
+        content, is_clob, request.offset, _read_amount(request)
+    )
     stream.write_packet(
         TNS_DATA, encode_lob_read_response_thin(slice_, is_clob=is_clob)
     )
