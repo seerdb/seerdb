@@ -1949,6 +1949,99 @@ _HELPER_FUNCTIONS_DDL = (
     'LANGUAGE sql IMMUTABLE AS $$ SELECT sys.ora_float_text($1, 17) $$;'
     'CREATE OR REPLACE FUNCTION to_char(real) RETURNS text '
     'LANGUAGE sql IMMUTABLE AS $$ SELECT sys.ora_float_text($1, 9) $$;'
+    # TO_CHAR's text-minimum formats (#3069), which PostgreSQL's to_char
+    # wrote out as letters. TM, TM9, FMTM and FMTM9 print the number as it
+    # stands, `.5` for 0.5, while that takes 64 characters or fewer, and in
+    # scientific notation past that; TME and FMTME always in scientific
+    # notation, the mantissa's digits as few as the value needs, and the
+    # exponent's at least two: `1.5E+00`, `1E-130`. Any other format beginning
+    # with TM is ORA-01481. Measured on 23ai and 11.2.
+    'CREATE OR REPLACE FUNCTION sys.ora_tm_text(n numeric, sci boolean) '
+    'RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT AS $$ DECLARE '
+    "t text := trim_scale(abs(n))::text; ip text := split_part(t, '.', 1); "
+    "fp text := split_part(t, '.', 2); d text; e integer; o text; BEGIN "
+    'IF NOT sci THEN '
+    "o := regexp_replace(trim_scale(n)::text, '^(-?)0[.]', '\\1.'); "
+    'IF length(o) <= 64 THEN RETURN o; END IF; END IF; '
+    "IF n = 0 THEN RETURN '0E+00'; END IF; "
+    "IF ip <> '0' THEN e := length(ip) - 1; "
+    "ELSE e := -(length(fp) - length(ltrim(fp, '0')) + 1); END IF; "
+    "d := rtrim(ltrim(ip || fp, '0'), '0'); "
+    "RETURN CASE WHEN n < 0 THEN '-' ELSE '' END || substr(d, 1, 1) "
+    "|| CASE WHEN length(d) > 1 THEN '.' || substr(d, 2) ELSE '' END "
+    "|| 'E' || CASE WHEN e < 0 THEN '-' ELSE '+' END "
+    "|| CASE WHEN abs(e) < 10 THEN '0' ELSE '' END || abs(e)::text; END $$;"
+    # A BINARY_DOUBLE / BINARY_FLOAT the same way, at the digits TO_CHAR(x)
+    # writes, 17 and 9: `.10000000000000001` for 0.1d. Oracle fills the 64
+    # characters with # for an infinity or NaN.
+    'CREATE OR REPLACE FUNCTION sys.ora_tm_float_text('
+    'x double precision, digits integer, sci boolean) RETURNS text '
+    'LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN '
+    "IF x = 'NaN' OR x IN ('Infinity', '-Infinity') THEN "
+    "RETURN repeat('#', 64); END IF; "
+    'RETURN sys.ora_tm_text(sys.ora_float_text(x, digits)::numeric, sci); '
+    'END $$;'
+    # The format's kind: 1 for TM, TM9, FMTM, FMTM9; 2 for TME, FMTME; 0
+    # for one that is no TM format, which PostgreSQL's to_char prints.
+    'CREATE OR REPLACE FUNCTION sys.ora_tm_kind(f text) RETURNS integer '
+    'LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN '
+    "IF upper(ltrim(f)) !~ '^(FM)?TM' THEN RETURN 0; END IF; "
+    "IF upper(f) ~ '^(FM)?TM9?$' THEN RETURN 1; END IF; "
+    "IF upper(f) ~ '^(FM)?TME$' THEN RETURN 2; END IF; "
+    "RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    "MESSAGE = 'ORA-01481: invalid number format model'; END $$;"
+    # Beside PostgreSQL's, which they hand every other format: an integer
+    # finds its own exact match there before a numeric one here.
+    + ''.join(
+        f'CREATE OR REPLACE FUNCTION to_char({pg_type}, text) RETURNS text '
+        'LANGUAGE sql STABLE AS $$ SELECT CASE sys.ora_tm_kind($2) '
+        f'WHEN 0 THEN pg_catalog.to_char($1, $2) ELSE {tm_text} END $$;'
+        for pg_type, tm_text in (
+            ('numeric', 'sys.ora_tm_text($1, sys.ora_tm_kind($2) = 2)'),
+            ('integer', 'sys.ora_tm_text($1, sys.ora_tm_kind($2) = 2)'),
+            ('bigint', 'sys.ora_tm_text($1, sys.ora_tm_kind($2) = 2)'),
+            (
+                'double precision',
+                'sys.ora_tm_float_text($1, 17, sys.ora_tm_kind($2) = 2)',
+            ),
+            ('real', 'sys.ora_tm_float_text($1, 9, sys.ora_tm_kind($2) = 2)'),
+        )
+    )
+    # CAST(x AS VARCHAR2(n)) and the other character types (#3069): a
+    # number as TO_CHAR(x) writes it, `.5` and `1.5E+000`, not PostgreSQL's
+    # text, and ORA-25137 where that text is longer than n; anything else as
+    # PostgreSQL's cast makes it text, a string cut to n. The translation
+    # wraps the value; $2 is n, NULL where the type gives none. One function
+    # per type: a number's is IMMUTABLE, as PostgreSQL's cast of a number is,
+    # so a virtual column and an index expression still take the CAST, and
+    # the rest's STABLE, as PostgreSQL's cast of a date is (its text reads
+    # the session's DateStyle). Each number's text is its own function's, so
+    # no branch for another type is folded for a constant.
+    + 'CREATE OR REPLACE FUNCTION sys.ora_cast_fits(t text, n integer) '
+    'RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN '
+    'IF length(t) > n THEN '
+    "RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    "MESSAGE = 'ORA-25137: Data value out of range'; END IF; "
+    'RETURN t; END $$;'
+    + ''.join(
+        f'CREATE OR REPLACE FUNCTION sys.ora_cast_text({pg_type}, integer) '
+        'RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT '
+        f'sys.ora_cast_fits({text}, $2) $$;'
+        for pg_type, text in (
+            ('numeric', 'sys.ora_number_text($1)'),
+            ('integer', '$1::text'),
+            ('bigint', '$1::text'),
+            ('smallint', '$1::text'),
+            ('double precision', 'sys.ora_float_text($1, 17)'),
+            ('real', 'sys.ora_float_text($1, 9)'),
+        )
+    )
+    # A string as it is, and the one an untyped literal, NULL or bind finds:
+    # the polymorphic one cannot take an unknown.
+    + 'CREATE OR REPLACE FUNCTION sys.ora_cast_text(text, integer) RETURNS text '
+    'LANGUAGE sql IMMUTABLE AS $$ SELECT $1 $$;'
+    'CREATE OR REPLACE FUNCTION sys.ora_cast_text(anynonarray, integer) '
+    'RETURNS text LANGUAGE sql STABLE AS $$ SELECT $1::text $$;'
     # A NUMBER as PL/SQL converts it to text (#2181), which is not SQL's
     # TO_CHAR: no 40-character limit -- 1/3 is forty 3s, 1e40 its 41 digits --
     # the plain form up to 100 characters, as 23ai prints it; past that,
@@ -10170,6 +10263,55 @@ def _rowid_cast_target_sub(match: 're.Match[str]') -> str:
     return f'AS varchar({match.group(2) or _LOCATOR_LENGTHS["UROWID"]})'
 
 
+# A cast's target character type, after its AS, and its length (#3069).
+_CHARACTER_CAST_TARGET = re.compile(
+    r'\s+(N?VARCHAR2|VARCHAR|N?CHAR)\b\s*(?:\(\s*(\d+)\s*(?:CHAR|BYTE)?\s*\))?\s*$',
+    re.IGNORECASE,
+)
+_CAST_NAMES = frozenset({'CAST'})
+
+
+def _top_level_as(text: str) -> int | None:
+    # Where the last AS outside parentheses, literals and comments starts.
+    (depth, found) = (0, None)
+    for token in _token_tuple(text):
+        piece = text[token.start : token.end]
+        if token.kind == 'other':
+            depth += piece.count('(') - piece.count(')')
+        elif token.kind == 'word' and depth == 0 and piece.upper() == 'AS':
+            found = token.start
+    return found
+
+
+def _translate_character_casts(sql: str) -> str:
+    """`sql` with the value of each CAST to VARCHAR2, VARCHAR, NVARCHAR2,
+    CHAR or NCHAR passed through sys.ora_cast_text with the type's length
+    (#3069): a number as Oracle's text of it, `.5` and not `0.5`, and
+    ORA-25137 where that text is longer. A CHAR without a length is one
+    character, a VARCHAR2 without one has no limit here."""
+    if not re.search(r'\bCAST\b', sql, re.IGNORECASE):
+        return sql
+
+    def rewrite(name: str, args: list[str]) -> str | None:
+        if len(args) != 1:
+            return None
+        arg = args[0]
+        split = _top_level_as(arg)
+        if split is None:
+            return None
+        target = _CHARACTER_CAST_TARGET.match(arg, split + 2)
+        value = arg[:split].strip()
+        if target is None or not value or value.startswith('sys.ora_cast_text('):
+            return None
+        length = target.group(2) or (
+            '1' if target.group(1).upper() in ('CHAR', 'NCHAR') else 'NULL'
+        )
+        value = _translate_character_casts(value)
+        return f'{name}(sys.ora_cast_text({value}, {length}) AS{arg[split + 2 :]})'
+
+    return _rewrite_calls(sql, _CAST_NAMES, rewrite, '_.$#')
+
+
 def _translate_rowid_casts(sql: str) -> str:
     """`sql` with a CAST to ROWID made one to the ora_rowid domain, which
     refuses text that is no rowid with ORA-01410 as Oracle does, and one to
@@ -14644,6 +14786,8 @@ def _rewritten_idiom_text(sql: str) -> str:
     sql = _ruled('date-type', _mirror_date_type(sql), sql)
     sql = _ruled('past-the-gap', _past_the_gap(sql), sql)
     sql = _ruled('hash-identifier', _quote_hash_identifiers(sql), sql)
+    # Before the rules that write CASTs of their own (#3069).
+    sql = _ruled('character-casts', _translate_character_casts(sql), sql)
     # Not a rule: it types a select-list literal as Oracle describes one, which
     # portable SQL needs as much as Oracle SQL does.
     sql = _cast_literal_items(sql)
@@ -17853,6 +17997,9 @@ _ORA_MESSAGE = {
     ),
     # HEXTORAW's, which sys.ora_hextoraw raises (#3068).
     1465: 'invalid hex number',
+    # TO_CHAR's with a TM format, and CAST's to a character type (#3069).
+    1481: 'invalid number format model',
+    25137: 'Data value out of range',
     # The rest of TO_DATE's, which sys.ora_to_date_checked raises (#3064).
     1810: 'format code appears twice',
     1812: 'year may only be specified once',
