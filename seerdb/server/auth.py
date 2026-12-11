@@ -65,6 +65,7 @@ from seerdb.common.tns import (
     decode_auth_head,
     decode_auth_oci,
     decode_auth_oci_head,
+    decode_call_head,
     decode_fast_auth,
     decode_kv,
 )
@@ -247,7 +248,7 @@ def _parse_fun_auth(
     # client writes it length-prefixed (write_bytes_with_length), so the session's
     # negotiated field version decides whether a length byte precedes it — reading
     # the 12c form as 11g yields b'\x03PYO'-style garbage and a rejected login.
-    if len(payload) < 4 or payload[0] != TTI_FUN:
+    if len(payload) < 4 or decode_call_head(payload).message_type != TTI_FUN:
         raise InterfaceError('not a TTI_FUN message')
     (head, rest) = decode_auth_head(payload, field_version)
     (subtype, user) = (head['subtype'], head['user'])
@@ -326,10 +327,11 @@ def _parse_oci_fun_username(payload: bytes, subtype: int, what: str) -> bytes:
     # only the subtype byte and the ub4 field values differ, so the username sits
     # at the same fixed offset in both. Validate every indicator so a
     # differently-shaped message surfaces as an error, not a garbage username.
-    if len(payload) < 4 or payload[0] != TTI_FUN:
+    call = decode_call_head(payload)
+    if len(payload) < 4 or call.message_type != TTI_FUN:
         raise InterfaceError('not a TTI_FUN message')
-    if payload[1] != subtype:
-        raise InterfaceError(f'expected {what}, got subtype {payload[1]}')
+    if call.function != subtype:
+        raise InterfaceError(f'expected {what}, got subtype {call.function}')
     # The four pointers (decode_auth_oci): sqlplus 11.2 fills them with the OCI
     # indicator and sqlplus 10.2 with its own addresses, so what is checked is
     # that each says "present" (#1764), naming where it sits.
@@ -616,7 +618,8 @@ def is_token_auth(payload: bytes) -> bool:
     """Whether a post-DTY auth message is a token AUTH (#125) rather than the
     O5LOGON OSESSKEY (which is a ``TTI_SESS`` subtype). A token AUTH is a
     ``TTI_AUTH`` carrying an ``AUTH_TOKEN`` pair, sent in place of OSESSKEY."""
-    if len(payload) < 2 or payload[0] != TTI_FUN or payload[1] != TTI_AUTH:
+    call = decode_call_head(payload)
+    if call.message_type != TTI_FUN or call.function != TTI_AUTH:
         return False
     _DECODE_FIELD_VERSION.set(_TOKEN_DECODE_FV)
     try:

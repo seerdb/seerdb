@@ -361,6 +361,19 @@ def decode_ano(Data: bytes) -> dict:
     return {'version': Version, 'services': Services}
 
 
+def container_version(Data: bytes) -> int | None:
+    """The version stamped on the negotiation container ``Data`` opens with,
+    from its header (_ANO_HEADER), or None when ``Data`` opens with no whole
+    header of one (#3003)."""
+    if not Data.startswith(ANO_MAGIC_BYTES):
+        return None
+    try:
+        (Header, _) = decode_ano_header(Data)
+    except IndexError:
+        return None
+    return Header['version']
+
+
 def decode_container(Payload: bytes) -> dict:
     """Locate the ANO negotiation container inside ``Payload`` and decode it.
 

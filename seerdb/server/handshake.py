@@ -189,7 +189,7 @@ _ACCEPT_CONN_ID_LEN = 16
 # (`09 20 04 00`), and sqlplus 8.1.7 8.1.6 (`08 10 60 00`, #2770): a stamp's first
 # byte below 10 is OCI's, but for JDBC thin 9.2's, 8.1.5 (`08 10 50 00`, #2977).
 _THIN_ANO_FIRST_RELEASE = 0x0A
-_JDBC_THIN_9I_ANO_VERSION = bytes.fromhex('08105000')
+_JDBC_THIN_9I_ANO_VERSION = 0x08105000
 
 
 def opens_with_oci_ano(first: bytes) -> bool:
@@ -215,11 +215,11 @@ def opens_with_oci_ano(first: bytes) -> bool:
     OCI's and refused (#2977).
     """
     # Zero, OCI's stamp from 10.2 on, is below it too.
+    stamp = ano.container_version(first)
     return (
-        first[:4] == ano.ANO_MAGIC_BYTES
-        and len(first) >= 10
-        and first[6] < _THIN_ANO_FIRST_RELEASE
-        and first[6:10] != _JDBC_THIN_9I_ANO_VERSION
+        stamp is not None
+        and stamp >> 24 < _THIN_ANO_FIRST_RELEASE
+        and stamp != _JDBC_THIN_9I_ANO_VERSION
     )
 
 
@@ -642,10 +642,8 @@ def is_ano_negotiation(pro_body: bytes) -> bool:
     zero, or 9.2 with its own (:func:`opens_with_oci_ano`). Any release from
     10g counts, not only python-oracledb's 11.2.0.2: JDBC thin 11.2 stamps 10.2
     (#2854)."""
-    return (
-        pro_body[:4] == ano.ANO_MAGIC_BYTES
-        and len(pro_body) >= 10
-        and not opens_with_oci_ano(pro_body)
+    return ano.container_version(pro_body) is not None and not opens_with_oci_ano(
+        pro_body
     )
 
 
