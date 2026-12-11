@@ -614,15 +614,6 @@ _DAY_MICROSECONDS = '86400000000'
 _JULIAN_YEAR_END = "'1583-01-08'::timestamp"
 
 
-# TO_DATE with a J in its format, quoted text aside (#2600): orafce reads the
-# number as PostgreSQL's Julian day, the Gregorian one, so its result is the
-# twin of Oracle's, and maps back. Its `call` reads the value and format.
-_JULIAN_DAY_FORMAT = (
-    "CASE WHEN regexp_replace($2, '\"[^\"]*\"', '', 'g') ~* 'j' "
-    'THEN sys.ora_julian_from_twin({call}) ELSE {call} END'
-)
-
-
 def _pg_op(left: str, op: str, right: str) -> str:
     # `left op right` by PostgreSQL's own operator, parenthesised: the Mirror's
     # own `/` of two integers is a NUMBER's, and every OPERATOR(...) binds
@@ -3026,21 +3017,26 @@ _HELPER_FUNCTIONS_DDL = (
 )
 
 
-# TO_DATE's input read against its format as Oracle reads it (#3064), ahead of
-# orafce's to_date, which runs PostgreSQL's to_timestamp: that one took a zero
-# year, month or day, input shorter than the format, and text after it, and
-# gave a date for each. sys.ora_to_date_checked returns the value when Oracle
-# would take it, and raises Oracle's error when it would not; orafce still
-# makes the date. Measured against 23ai and 11.2, which agree throughout:
+# TO_DATE as Oracle reads its input against its format (#3064, #3065). orafce's
+# to_date runs PostgreSQL's to_timestamp, which took a zero year, month or day,
+# input shorter than the format and text after it, gave year 1 BC, January for
+# a field left out, and refused a month's name under MM and digits run
+# together; sys.ora_to_date reads the input itself and makes the timestamp.
+# Measured against 23ai and 11.2, which agree throughout:
 # - each number reads up to its element's width, past spaces and a sign, and is
 #   checked against its range (ORA-01841 a year of 0, ORA-01843 a month,
 #   ORA-01847 a day, ORA-01848 a day of the year, ORA-01849 / 01850 an hour,
 #   ORA-01851 minutes, ORA-01852 / 01853 seconds, ORA-01854 a Julian day; then
 #   ORA-01839 a day past its month's end); none where one is due is ORA-01841
-#   for a year, ORA-01858 for anything else;
-# - a separator in the format takes one punctuation character, or none before a
-#   digit; a letter where a number comes next is ORA-01861, as is quoted text
-#   that isn't there (compared without regard to case);
+#   for a year, ORA-01858 for anything else; a minus before a year other than
+#   SYYYY's is ORA-01841;
+# - YY and RR read four digits where four are given, as the year they are; RR
+#   reads three too; two digits of RR, or of RRRR, go into Oracle's window;
+#   Y, YY and YYY otherwise take the rest of the year from today's;
+# - a separator in the format takes one punctuation character, or none before
+#   a digit, and then the number after it must be its full width (ORA-01861);
+#   a letter where a number comes next is ORA-01861, as is quoted text that
+#   isn't there (compared without regard to case);
 # - a month (MON, MONTH or MM) may be its name or its first three letters, else
 #   ORA-01843 (other letters under MM are a number that isn't, ORA-01858); AM
 #   takes AM or PM and A.M. the dotted ones, else ORA-01855; AD and BC alike,
@@ -3050,22 +3046,52 @@ _HELPER_FUNCTIONS_DDL = (
 #   ORA-01830;
 # - under FX a separator must be the same character (ORA-01861), a number its
 #   full width unless FM (ORA-01862), and neither spaces nor an early end pass;
-# - an element twice is ORA-01810; HH24 with HH ORA-01813, with a meridian
-#   ORA-01818; two months ORA-01816; J with a month ORA-01833, a day ORA-01834.
-# A format with an element not listed here (DY, IW, Q, FF, TZH, Y,YYY, ...) is
-# left to orafce unchecked, and so is a year read twice: a literal format's RR
-# and SYYYY reach here as YYYY (_translate_rr_year, _translate_signed_year), so
-# YYYY RR, which Oracle takes, would read as YYYY twice. For the same reason
-# YYYY takes a sign, and a year of 00 in two digits passes (RR's 2000); 0000
-# does not.
-_TO_DATE_CHECK_DDL = """
+# - an element twice is ORA-01810, AD and BC counting as one; two years
+#   ORA-01812, unless one is RR or RRRR, when the later one counts; HH24 with HH
+#   ORA-01813, with a meridian ORA-01818; two months ORA-01816; J with DDD
+#   ORA-01811; SYYYY with AD or BC ORA-01819;
+# - a year or month left out is today's, a day the 1st, a time 0; J's date
+#   must agree with a year, month or day given (ORA-01831, 01833, 01834), and
+#   DDD's with a month or day (ORA-01833, 01834); SSSSS's time with an hour,
+#   minutes or seconds (ORA-01836, 01837, 01838). An hour under HH without a
+#   meridian is the hour given, 12 included.
+# A format with an element not listed here (DY, IW, Q, FF, TZH, Y,YYY, ...) goes
+# to orafce, its RR and SYYYY made YYYY and the RR window applied after, as
+# sys.ora_to_date_orafce does. 23ai refuses `RR RRRR` with ORA-01830, where
+# 11.2 takes the later year, as this does.
+_TO_DATE_CHECK_DDL = (
+    """
 CREATE OR REPLACE FUNCTION sys.ora_date_raise(code integer) RETURNS void
 LANGUAGE plpgsql VOLATILE AS $$ BEGIN
   RAISE EXCEPTION USING ERRCODE = 'P0001',
     MESSAGE = 'ORA-' || lpad(code::text, 5, '0') || ': ' || sys.ora_error_message(code);
 END $$;
-CREATE OR REPLACE FUNCTION sys.ora_to_date_checked(v text, f text) RETURNS text
-LANGUAGE plpgsql STABLE STRICT AS $$
+CREATE OR REPLACE FUNCTION sys.ora_to_date_orafce(v text, f text) RETURNS timestamp
+LANGUAGE plpgsql STABLE STRICT SET search_path = pg_catalog AS $$
+DECLARE
+  g text := '';
+  p text;
+  rr boolean := false;
+  t timestamp;
+BEGIN
+  FOR p IN SELECT m[1] FROM regexp_matches(f, '("[^"]*"|[^"]+|")', 'g') AS r(m) LOOP
+    IF left(p, 1) <> '"' THEN
+      rr := rr OR p ~* 'rr';
+      p := regexp_replace(regexp_replace(p, 'syyyy', 'YYYY', 'gi'), 'rr(rr)?', 'YYYY', 'gi');
+    END IF;
+    g := g || p;
+  END LOOP;
+  t := oracle.to_date(v, g)::timestamp;
+  IF regexp_replace(f, '"[^"]*"', '', 'g') ~* 'j' THEN
+    t := sys.ora_julian_from_twin(t);
+  END IF;
+  IF rr THEN
+    t := sys.ora_rr_year(t);
+  END IF;
+  RETURN t;
+END $$;
+CREATE OR REPLACE FUNCTION sys.ora_to_date(v text, f text) RETURNS timestamp
+LANGUAGE plpgsql STABLE STRICT SET search_path = pg_catalog AS $$
 DECLARE
   fu text := upper(f);
   vu text := upper(v);
@@ -3078,12 +3104,17 @@ DECLARE
   years text[] := ARRAY['SYYYY', 'RRRR', 'YYYY', 'YYY', 'YY', 'Y', 'RR'];
   dates text[] := ARRAY['SYYYY', 'RRRR', 'YYYY', 'YYY', 'YY', 'Y', 'RR', 'MONTH',
     'MON', 'MM', 'DDD', 'DD', 'J', 'A.D.', 'B.C.', 'AD', 'BC'];
+  eras text[] := ARRAY['AD', 'BC', 'A.D.', 'B.C.'];
+  meridians text[] := ARRAY['AM', 'PM', 'A.M.', 'P.M.'];
   months text[] := ARRAY['JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE',
     'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'];
+  today timestamp := localtimestamp;
+  cy integer := extract(year FROM localtimestamp)::integer;
   t text;
   nxt text;
   c text;
   i integer := 1;
+  p integer;
   k integer;
   j integer;
   w integer;
@@ -3092,14 +3123,25 @@ DECLARE
   fx boolean := false;
   fm boolean := false;
   neg boolean;
+  skipped boolean := false;
   yr integer;
+  ytok text;
+  bc boolean := false;
+  mer text;
   mo integer;
   dd integer;
   ddd integer;
+  jd integer;
+  hh integer;
+  mi integer;
+  ss integer;
+  sss integer;
+  ya integer;
   leap boolean;
+  r timestamp;
 BEGIN
-  IF v = '' THEN
-    RETURN v;
+  IF v = '' OR f = '' THEN
+    RETURN NULL;
   END IF;
   -- The format's elements: a name, '"' and quoted text, or '-' and a separator.
   WHILE i <= fl LOOP
@@ -3107,7 +3149,7 @@ BEGIN
     IF c = '"' THEN
       k := strpos(substr(f, i + 1), '"');
       IF k = 0 THEN
-        RETURN v;
+        RETURN sys.ora_to_date_orafce(v, f);
       END IF;
       toks := toks || ('"' || substr(f, i + 1, k - 1));
       i := i + k + 1;
@@ -3124,7 +3166,7 @@ BEGIN
       toks := toks || t;
       i := i + length(t);
     ELSIF c ~ '[[:alnum:]]' OR t IS NOT NULL THEN
-      RETURN v;
+      RETURN sys.ora_to_date_orafce(v, f);
     ELSE
       toks := toks || ('-' || c);
       i := i + 1;
@@ -3132,26 +3174,34 @@ BEGIN
   END LOOP;
   -- What the format itself refuses.
   FOREACH t IN ARRAY toks LOOP
-    IF left(t, 1) NOT IN ('"', '-') AND t NOT IN ('FX', 'FM') AND t <> ALL (years)
+    IF left(t, 1) NOT IN ('"', '-') AND t NOT IN ('FX', 'FM')
         AND (SELECT count(*) FROM unnest(toks) AS u(x) WHERE x = t) > 1 THEN
       PERFORM sys.ora_date_raise(1810);
     END IF;
   END LOOP;
+  IF (SELECT count(*) FROM unnest(toks) AS u(x) WHERE x = ANY (eras)) > 1
+      OR (SELECT count(*) FROM unnest(toks) AS u(x) WHERE x = ANY (meridians)) > 1 THEN
+    PERFORM sys.ora_date_raise(1810);
+  END IF;
+  IF (SELECT count(*) FROM unnest(toks) AS u(x) WHERE x = ANY (years)) > 1
+      AND NOT toks && ARRAY['RR', 'RRRR'] THEN
+    PERFORM sys.ora_date_raise(1812);
+  END IF;
   IF ('HH24' = ANY (toks) AND ('HH' = ANY (toks) OR 'HH12' = ANY (toks)))
       OR ('HH' = ANY (toks) AND 'HH12' = ANY (toks)) THEN
     PERFORM sys.ora_date_raise(1813);
   END IF;
-  IF 'HH24' = ANY (toks) AND toks && ARRAY['AM', 'PM', 'A.M.', 'P.M.'] THEN
+  IF 'HH24' = ANY (toks) AND toks && meridians THEN
     PERFORM sys.ora_date_raise(1818);
   END IF;
   IF (SELECT count(*) FROM unnest(toks) AS u(x) WHERE x IN ('MM', 'MON', 'MONTH')) > 1 THEN
     PERFORM sys.ora_date_raise(1816);
   END IF;
-  IF 'J' = ANY (toks) AND toks && ARRAY['MM', 'MON', 'MONTH'] THEN
-    PERFORM sys.ora_date_raise(1833);
+  IF 'J' = ANY (toks) AND 'DDD' = ANY (toks) THEN
+    PERFORM sys.ora_date_raise(1811);
   END IF;
-  IF 'J' = ANY (toks) AND 'DD' = ANY (toks) THEN
-    PERFORM sys.ora_date_raise(1834);
+  IF 'SYYYY' = ANY (toks) AND toks && eras THEN
+    PERFORM sys.ora_date_raise(1819);
   END IF;
   -- The input, read element by element.
   i := 1;
@@ -3164,6 +3214,7 @@ BEGIN
       fm := NOT fm;
       CONTINUE;
     END IF;
+    p := i;
     IF NOT fx AND left(t, 1) <> '"' THEN
       WHILE i <= vl AND substr(v, i, 1) = ' ' LOOP
         i := i + 1;
@@ -3198,7 +3249,11 @@ BEGIN
         END IF;
       ELSIF c !~ '[0-9]' THEN
         i := i + 1;
+      ELSE
+        -- A digit right after a number: the separator takes none.
+        skipped := skipped OR i = p;
       END IF;
+      CONTINUE;
     ELSIF left(t, 1) = '"' THEN
       IF substr(vu, i, length(t) - 1) <> upper(substr(t, 2)) THEN
         PERFORM sys.ora_date_raise(1861);
@@ -3226,7 +3281,7 @@ BEGIN
       IF mo IS NULL THEN
         PERFORM sys.ora_date_raise(1843);
       END IF;
-    ELSIF t IN ('AM', 'PM', 'A.M.', 'P.M.', 'AD', 'BC', 'A.D.', 'B.C.') THEN
+    ELSIF t = ANY (meridians) OR t = ANY (eras) THEN
       IF NOT (substr(vu, i, length(t)) = ANY (CASE
           WHEN t IN ('AM', 'PM') THEN ARRAY['AM', 'PM']
           WHEN t IN ('A.M.', 'P.M.') THEN ARRAY['A.M.', 'P.M.']
@@ -3234,20 +3289,27 @@ BEGIN
           ELSE ARRAY['A.D.', 'B.C.'] END)) THEN
         PERFORM sys.ora_date_raise(CASE WHEN t LIKE '%M%' THEN 1855 ELSE 1856 END);
       END IF;
+      IF t = ANY (meridians) THEN
+        mer := c;
+      ELSE
+        bc := c = 'B' OR c = 'b';
+      END IF;
       i := i + length(t);
     ELSE
-      w := CASE t WHEN 'YYY' THEN 3 WHEN 'YY' THEN 2 WHEN 'Y' THEN 1
-        WHEN 'RR' THEN 2 WHEN 'DDD' THEN 3 WHEN 'SSSSS' THEN 5 WHEN 'J' THEN 7
-        ELSE CASE WHEN t IN ('SYYYY', 'RRRR', 'YYYY') THEN 4 ELSE 2 END END;
       neg := false;
       IF (NOT fx OR t IN ('SYYYY', 'YYYY')) AND c IN ('+', '-') THEN
         neg := c = '-';
         i := i + 1;
       END IF;
       dg := 0;
-      WHILE dg < w AND i + dg <= vl AND substr(v, i + dg, 1) ~ '[0-9]' LOOP
+      WHILE i + dg <= vl AND substr(v, i + dg, 1) ~ '[0-9]' LOOP
         dg := dg + 1;
       END LOOP;
+      w := CASE t WHEN 'YYY' THEN 3 WHEN 'Y' THEN 1 WHEN 'DDD' THEN 3
+        WHEN 'SSSSS' THEN 5 WHEN 'J' THEN 7 WHEN 'RR' THEN 4
+        WHEN 'YY' THEN CASE WHEN dg >= 4 THEN 4 ELSE 2 END
+        ELSE CASE WHEN t IN ('SYYYY', 'RRRR', 'YYYY') THEN 4 ELSE 2 END END;
+      dg := least(dg, w);
       IF dg = 0 THEN
         IF i > vl AND t <> ALL (dates) THEN
           CONTINUE;
@@ -3258,16 +3320,30 @@ BEGIN
       IF fx AND NOT fm AND dg < w THEN
         PERFORM sys.ora_date_raise(1862);
       END IF;
+      IF skipped AND dg < (CASE WHEN t IN ('RR', 'YY') THEN 2 ELSE w END) THEN
+        PERFORM sys.ora_date_raise(1861);
+      END IF;
       n := substr(v, i, dg)::integer;
       i := i + dg;
       IF neg THEN
-        n := -n;
-      END IF;
-      IF t IN ('SYYYY', 'RRRR', 'YYYY') THEN
-        IF (n = 0 AND dg > 2) OR n < -4713 THEN
+        IF t = ANY (years) AND t <> 'SYYYY' THEN
           PERFORM sys.ora_date_raise(1841);
         END IF;
-        yr := n;
+        n := -n;
+      END IF;
+      IF t = ANY (years) THEN
+        IF t = 'SYYYY' AND (n = 0 OR n < -4712) THEN
+          PERFORM sys.ora_date_raise(1841);
+        END IF;
+        yr := CASE
+          WHEN t IN ('SYYYY', 'YYYY') THEN n
+          WHEN t = 'RR' AND n < 100 OR t = 'RRRR' AND dg <= 2 THEN n + sys.ora_rr_shift(n)
+          WHEN t IN ('RR', 'RRRR') OR dg = 4 THEN n
+          ELSE cy - cy % (10 ^ length(t))::integer + n END;
+        IF yr = 0 THEN
+          PERFORM sys.ora_date_raise(1841);
+        END IF;
+        ytok := t;
       ELSIF t = 'MM' AND n NOT BETWEEN 1 AND 12 THEN
         PERFORM sys.ora_date_raise(1843);
       ELSIF t = 'DD' AND n NOT BETWEEN 1 AND 31 THEN
@@ -3287,14 +3363,18 @@ BEGIN
       ELSIF t = 'J' AND n NOT BETWEEN 1 AND 5373484 THEN
         PERFORM sys.ora_date_raise(1854);
       END IF;
-      IF t = 'MM' THEN
-        mo := n;
-      ELSIF t = 'DD' THEN
-        dd := n;
-      ELSIF t = 'DDD' THEN
-        ddd := n;
-      END IF;
+      CASE t
+        WHEN 'MM' THEN mo := n;
+        WHEN 'DD' THEN dd := n;
+        WHEN 'DDD' THEN ddd := n;
+        WHEN 'J' THEN jd := n;
+        WHEN 'MI' THEN mi := n;
+        WHEN 'SS' THEN ss := n;
+        WHEN 'SSSSS' THEN sss := n;
+        ELSE IF t LIKE 'HH%' THEN hh := n; END IF;
+      END CASE;
     END IF;
+    skipped := false;
   END LOOP;
   IF NOT fx THEN
     WHILE i <= vl AND substr(v, i, 1) = ' ' LOOP
@@ -3304,19 +3384,70 @@ BEGIN
   IF i <= vl THEN
     PERFORM sys.ora_date_raise(1830);
   END IF;
-  -- Oracle's leap years: Julian to 1582, Gregorian after.
-  leap := yr IS NULL OR CASE WHEN yr <= 1582 THEN yr % 4 = 0
-    ELSE yr % 4 = 0 AND (yr % 100 <> 0 OR yr % 400 = 0) END;
-  IF dd > (CASE WHEN mo = 2 THEN CASE WHEN leap THEN 29 ELSE 28 END
-      WHEN mo IN (4, 6, 9, 11) THEN 30 ELSE 31 END) THEN
-    PERFORM sys.ora_date_raise(1839);
+  -- The day.
+  IF jd IS NOT NULL THEN
+    r := sys.ora_day_label(jd);
+    IF yr IS NOT NULL AND yr <> extract(year FROM r) THEN
+      PERFORM sys.ora_date_raise(1831);
+    END IF;
+  ELSE
+    yr := coalesce(yr, cy);
+    IF bc AND ytok IS DISTINCT FROM 'SYYYY' THEN
+      yr := -yr;
+    END IF;
+    -- Oracle's leap years: Julian to 1582, Gregorian after; 1 BC is year 0.
+    ya := CASE WHEN yr < 0 THEN yr + 1 ELSE yr END;
+    leap := CASE WHEN yr <= 1582 THEN ya % 4 = 0
+      ELSE ya % 4 = 0 AND (ya % 100 <> 0 OR ya % 400 = 0) END;
+    IF ddd IS NOT NULL THEN
+      IF ddd = 366 AND NOT leap THEN
+        PERFORM sys.ora_date_raise(1848);
+      END IF;
+      r := sys.ora_day_label(sys.ora_day_number(make_timestamp(yr, 1, 1, 0, 0, 0)) + ddd - 1);
+    ELSE
+      mo := coalesce(mo, extract(month FROM today)::integer);
+      dd := coalesce(dd, 1);
+      IF dd > (CASE WHEN mo = 2 THEN CASE WHEN leap THEN 29 ELSE 28 END
+          WHEN mo IN (4, 6, 9, 11) THEN 30 ELSE 31 END) THEN
+        PERFORM sys.ora_date_raise(1839);
+      END IF;
+      IF mo = 2 AND dd = 29 AND NOT (ya % 4 = 0 AND (ya % 100 <> 0 OR ya % 400 = 0)) THEN
+        RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = '"""
+    + _JULIAN_LEAP_DAY
+    + """';
+      END IF;
+      r := make_timestamp(yr, mo, dd, 0, 0, 0);
+    END IF;
   END IF;
-  IF ddd = 366 AND NOT leap THEN
-    PERFORM sys.ora_date_raise(1848);
+  IF mo IS NOT NULL AND mo <> extract(month FROM r) THEN
+    PERFORM sys.ora_date_raise(1833);
   END IF;
-  RETURN v;
+  IF dd IS NOT NULL AND dd <> extract(day FROM r) THEN
+    PERFORM sys.ora_date_raise(1834);
+  END IF;
+  -- The time.
+  IF mer IS NOT NULL AND hh IS NOT NULL THEN
+    hh := hh % 12 + CASE WHEN mer IN ('P', 'p') THEN 12 ELSE 0 END;
+  END IF;
+  IF sss IS NOT NULL THEN
+    IF hh IS NOT NULL AND hh <> div(sss, 3600) THEN
+      PERFORM sys.ora_date_raise(1836);
+    END IF;
+    IF mi IS NOT NULL AND mi <> div(sss, 60) % 60 THEN
+      PERFORM sys.ora_date_raise(1837);
+    END IF;
+    IF ss IS NOT NULL AND ss <> sss % 60 THEN
+      PERFORM sys.ora_date_raise(1838);
+    END IF;
+    hh := div(sss, 3600);
+    mi := div(sss, 60) % 60;
+    ss := sss % 60;
+  END IF;
+  RETURN r + make_interval(hours => coalesce(hh, 0), mins => coalesce(mi, 0),
+    secs => coalesce(ss, 0));
 END $$;
 """
+)
 
 
 # Helpers built on orafce's own functions, so they are installed apart from
@@ -3340,7 +3471,7 @@ _ORAFCE_HELPERS_DDL = (
     'DO $$ BEGIN '
     'CREATE OR REPLACE FUNCTION to_date(numeric, text) RETURNS ora_date '
     'LANGUAGE sql STABLE STRICT AS $f$ SELECT sys.ora_past_the_gap('
-    f'{_JULIAN_DAY_FORMAT.format(call="oracle.to_date(sys.ora_to_date_checked($1::text, $2), $2)")})::ora_date $f$; '
+    'sys.ora_to_date($1::text, $2))::ora_date $f$; '
     'EXCEPTION WHEN invalid_function_definition THEN NULL; END $$;'
     # TO_DATE gives orafce's DATE, a domain of its own beside ora_date, the
     # Mirror's: NVL, COALESCE, CASE or DECODE of a DATE column and a TO_DATE
@@ -3352,22 +3483,17 @@ _ORAFCE_HELPERS_DDL = (
         'LANGUAGE sql STABLE STRICT AS '
         '$$ SELECT sys.ora_past_the_gap('
         + (
-            _JULIAN_DAY_FORMAT.format(call=f'oracle.to_date({params})')
+            f'sys.ora_to_date({params})'
             if ',' in params
             else f'oracle.to_date({params})'
         )
         + ')::ora_date $$;'
         for args, params in (
             ('text', '$1'),
-            # Read against its format first, as Oracle reads it (#3064).
-            ('text, text', 'sys.ora_to_date_checked($1, $2), $2'),
-            ('integer, text', '$1, $2'),
+            # Read as Oracle reads it (#3064, #3065).
+            ('text, text', '$1, $2'),
+            ('integer, text', '$1::text, $2'),
         )
-    )
-    + (
-        'CREATE OR REPLACE FUNCTION sys.ora_rr_year(ora_date) RETURNS ora_date '
-        'LANGUAGE sql STABLE STRICT AS $$ SELECT ($1::timestamp + make_interval(years => '
-        'sys.ora_rr_shift(extract(year FROM $1)::integer)))::ora_date $$;'
     )
     # TRUNC / ROUND of a DATE or a TIMESTAMP return a DATE (#2076), so the
     # difference of two is a number of days. orafce's return a timestamp, which
@@ -10913,16 +11039,18 @@ def _translate_signed_year(sql: str) -> str:
 
     PostgreSQL knows no ``S``. Reading a date it dropped the sign, so 4712 BC
     became 4712 AD; writing one it printed a literal ``S``. PostgreSQL's own
-    ``YYYY`` already reads ``-4712`` as 4712 BC, so a parsing format just loses
-    the ``S``. Printing needs the sign itself, which only the value knows, so
-    that call goes to ``ora_to_char_signed``. Only a format given as a literal
-    is rewritten; nothing else is touched.
+    ``YYYY`` already reads ``-4712`` as 4712 BC, so TO_TIMESTAMP's format just
+    loses the ``S``; TO_DATE's reads it itself (#3065). Printing needs the sign
+    itself, which only the value knows, so that call goes to
+    ``ora_to_char_signed``. Only a format given as a literal is rewritten;
+    nothing else is touched.
     """
     if not _SIGNED_YEAR.search(sql):
         return sql
 
     def rewrite(name: str, args: list[str], fmt: str) -> str | None:
-        if not _SIGNED_YEAR.search(fmt):
+        # TO_DATE reads its own (sys.ora_to_date, #3065).
+        if name.lower() == 'to_date' or not _SIGNED_YEAR.search(fmt):
             return None
         inner = [_translate_signed_year(a) for a in args]
         if name.lower() == 'to_char':
@@ -11810,15 +11938,17 @@ def _translate_rr_year(sql: str) -> str:
 
     PostgreSQL knows neither: printing one it wrote the letters, and reading
     one it took no year at all, year 1. TO_CHAR prints RR as YY and RRRR as
-    YYYY; TO_DATE and TO_TIMESTAMP read them as YYYY and put a two-digit year
-    into Oracle's window (``sys.ora_rr_year``). Only a format given as a
-    literal is rewritten, as for the signed year.
+    YYYY; TO_TIMESTAMP reads them as YYYY and puts a two-digit year into
+    Oracle's window (``sys.ora_rr_year``); TO_DATE reads its own, a bind's
+    format too (#3065). Only a format given as a literal is rewritten, as for
+    the signed year.
     """
     if 'rr' not in sql.lower():
         return sql
 
     def rewrite(name: str, args: list[str], fmt: str) -> str | None:
-        if _rr_format(fmt, True) == fmt:
+        # TO_DATE reads its own (sys.ora_to_date, #3065).
+        if name.lower() == 'to_date' or _rr_format(fmt, True) == fmt:
             return None
         inner = [_translate_rr_year(a) for a in args]
         parsing = name.lower() != 'to_char'
@@ -18165,15 +18295,21 @@ _ORA_MESSAGE = {
     # TO_CHAR's: TM in a date's format, and a bad third argument (#3072).
     1821: 'date format not recognized',
     12702: 'invalid NLS parameter string used in SQL function',
-    # The rest of TO_DATE's, which sys.ora_to_date_checked raises (#3064).
+    # The rest of TO_DATE's, which sys.ora_to_date raises (#3064, #3065).
     1810: 'format code appears twice',
+    1811: 'Julian date precludes use of day of year',
     1812: 'year may only be specified once',
     1813: 'hour may only be specified once',
     1816: 'month may only be specified once',
     1818: "'HH24' precludes use of meridian indicator",
+    1819: 'signed year precludes use of BC/AD',
     1830: 'date format picture ends before converting entire input string',
+    1831: 'year conflicts with Julian date',
     1833: 'month conflicts with Julian date',
     1834: 'day of month conflicts with Julian date',
+    1836: 'hour conflicts with seconds in day',
+    1837: 'minutes of hour conflicts with seconds in day',
+    1838: 'seconds of minute conflicts with seconds in day',
     1839: 'date not valid for month specified',
     1847: 'day of month must be between 1 and last day of month',
     1848: 'day of year must be between 1 and 365 (366 for leap year)',
