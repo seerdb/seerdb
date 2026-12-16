@@ -1513,12 +1513,18 @@ The PostgreSQL backend does not reproduce all of Oracle. The main limits:
   ([#3065](https://github.com/seerdb/seerdb/issues/3065)). A format with an
   element the Mirror doesn't read itself, such as `DY`, `IW`, `Q` or `FF`, is
   left to PostgreSQL's reading, which takes much that Oracle refuses.
-- **`TO_CHAR` in another language, and some number elements.** A third
-  argument's `NLS_NUMERIC_CHARACTERS` and currencies are Oracle's, but its
+- **`TO_CHAR` in another language.** A third argument's
+  `NLS_NUMERIC_CHARACTERS` and currencies are Oracle's, but its
   `NLS_DATE_LANGUAGE` is accepted and not applied: month and day names are
-  English. In a number format, PostgreSQL writes `EEEE`'s exponent in lower
-  case and with its own digits, and has no `X` (hexadecimal) or `B` (blank
-  for zero) ([#3073](https://github.com/seerdb/seerdb/issues/3073)).
+  English ([#3073](https://github.com/seerdb/seerdb/issues/3073)).
+- **`TO_CHAR`'s `V`, and a negative number rounded to zero.** A number
+  format's `EEEE`, `X`, `B`, a currency between digits, and a number too
+  wide for its format are Oracle's
+  ([#3073](https://github.com/seerdb/seerdb/issues/3073)), but `V` drops the
+  leading zeros of the digits it writes, `0.01` in `9V99` printing `1` where
+  Oracle prints `01`, and a negative number that rounds to zero loses its
+  sign: `TO_CHAR(-0.4, '9')` is ` 0`, where Oracle writes `-0`
+  ([#3079](https://github.com/seerdb/seerdb/issues/3079)).
 - **XMLTYPE's methods**, such as `getClobVal()` and `getStringVal()`, are
   refused with ORA-00900; an XMLTYPE column stores and reads back
   ([#2904](https://github.com/seerdb/seerdb/issues/2904)).
