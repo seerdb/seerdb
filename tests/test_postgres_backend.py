@@ -6511,8 +6511,10 @@ def test_helper_functions_ddl_defines_the_scalar_helpers() -> None:
     # sys.ora_date_tm and to_char(interval, text) (#3072), and a number's
     # EEEE, X and overflow: sys.ora_to_char_sci, sys.ora_to_char_hex and
     # sys.ora_number_overflow (#3073), and the date languages' names:
-    # sys.ora_date_format and sys.ora_tstz_wall (#3073).
-    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 451
+    # sys.ora_date_format and sys.ora_tstz_wall (#3073); an interval's
+    # TO_CHAR, its format checked and ignored: two sys.ora_interval_checked
+    # and to_char(interval) (#3082).
+    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 454
     # HEXTORAW / RAWTOHEX are orafce's (#800).
     assert 'FUNCTION hextoraw(' not in _HELPER_FUNCTIONS_DDL
     assert 'FUNCTION rawtohex(' not in _HELPER_FUNCTIONS_DDL
@@ -18135,6 +18137,90 @@ def test_to_char_in_a_date_language_is_oracles() -> None:
         assert one("TO_CHAR(DATE '2024-05-02', 'Month')") == 'May      '
     finally:
         backend.rollback()
+        backend.close()
+
+
+def test_to_char_of_an_interval_ignores_its_format() -> None:
+    # #3082, each value as 23ai and 11.2 give it. An interval's TO_CHAR
+    # checks its format, TM refused, and then writes the interval as
+    # TO_CHAR(x) does, at the precisions its type has: a literal's or a
+    # column's own, DAY(9) TO SECOND(9) for a computed one or a bind.
+    from seerdb.server.backend import BackendError
+
+    values = (
+        ("TO_CHAR(INTERVAL '3' DAY, 'Month')", '+03 00:00:00'),
+        ("TO_CHAR(INTERVAL '3' DAY, 'DD')", '+03 00:00:00'),
+        ("TO_CHAR(INTERVAL '3' DAY, 'FF')", '+03 00:00:00'),
+        ("TO_CHAR(INTERVAL '3' DAY, '\"abc\"')", '+03 00:00:00'),
+        ("TO_CHAR(INTERVAL '3' DAY(3), 'DD')", '+003 00:00:00'),
+        ("TO_CHAR(INTERVAL '3 4' DAY TO HOUR, 'DD')", '+03 04:00:00'),
+        ("TO_CHAR(INTERVAL '1-2' YEAR TO MONTH, 'YYYY')", '+01-02'),
+        (
+            "TO_CHAR(INTERVAL '3 04:05:06.789' DAY TO SECOND, 'HH24:MI')",
+            '+03 04:05:06.789000',
+        ),
+        ("TO_CHAR(NUMTODSINTERVAL(1.5, 'DAY'), 'DD')", '+000000001 12:00:00.000000000'),
+        (
+            "TO_CHAR(TIMESTAMP '2024-05-02 10:00:00' "
+            "- TIMESTAMP '2024-05-01 09:00:00', 'DD')",
+            '+000000001 01:00:00.000000000',
+        ),
+        ("TO_CHAR(INTERVAL '3' DAY, 'DD', 'NLS_DATE_LANGUAGE=GERMAN')", '+03 00:00:00'),
+        (
+            "TO_CHAR(INTERVAL '1-2' YEAR TO MONTH, 'YYYY', 'NLS_DATE_LANGUAGE=GERMAN')",
+            '+01-02',
+        ),
+        ("TO_CHAR(INTERVAL '3' DAY, NULL)", None),
+    )
+    columns = (
+        ("SELECT TO_CHAR(a, 'DD') FROM t_3082", '+03 04:05:06.789000'),
+        ("SELECT TO_CHAR(t.b, 'YYYY') FROM t_3082 t", '+01-02'),
+        (
+            "SELECT TO_CHAR(c, 'HH24', 'NLS_DATE_LANGUAGE=GERMAN') FROM t_3082",
+            '+003 04:05:06.79',
+        ),
+        ("SELECT TO_CHAR(a + c, 'DD') FROM t_3082", '+000000006 08:10:13.579000000'),
+        (
+            "SELECT TO_CHAR(a) || '/' || TO_CHAR(b, 'MM') FROM t_3082",
+            '+03 04:05:06.789000/+01-02',
+        ),
+        ("SELECT TO_CHAR(TO_CHAR(b, 'MM')) FROM t_3082", '+01-02'),
+    )
+    bound = datetime.timedelta(days=3, hours=4, seconds=6, microseconds=789000)
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('pyo')
+        for expression, expected in values:
+            rows = backend.execute(f'SELECT {expression} FROM dual').rows
+            assert rows == [(expected,)], expression
+        for sql in (
+            "SELECT TO_CHAR(:1, 'DD') FROM dual",
+            'SELECT TO_CHAR(:1) FROM dual',
+        ):
+            rows = backend.execute(sql, [bound]).rows
+            assert rows == [('+000000003 04:00:06.789000000',)], sql
+        backend.execute('DROP TABLE IF EXISTS t_3082')
+        backend.execute(
+            'CREATE TABLE t_3082 (a INTERVAL DAY TO SECOND, '
+            'b INTERVAL YEAR TO MONTH, c INTERVAL DAY(3) TO SECOND(2))'
+        )
+        backend.execute(
+            "INSERT INTO t_3082 VALUES (INTERVAL '3 04:05:06.789' DAY TO SECOND, "
+            "INTERVAL '1-2' YEAR TO MONTH, INTERVAL '3 04:05:06.789' DAY TO SECOND)"
+        )
+        for sql, expected in columns:
+            assert backend.execute(sql).rows == [(expected,)], sql
+        for bad, code in (
+            ("TO_CHAR(INTERVAL '3' DAY, 'TM')", 1821),
+            ("TO_CHAR(INTERVAL '3' DAY, 'DD', 'NLS_DATE_LANGUAGE=KLINGON')", 12702),
+        ):
+            with pytest.raises(BackendError) as raised:
+                backend.execute(f'SELECT {bad} FROM dual')
+            backend.rollback()
+            assert raised.value.ora_code == code, bad
+    finally:
+        backend.rollback()
+        backend.execute('DROP TABLE IF EXISTS t_3082')
         backend.close()
 
 

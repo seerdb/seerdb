@@ -2348,9 +2348,27 @@ _HELPER_FUNCTIONS_DDL = (
         'sys.ora_to_char_number($1, $2, sys.ora_nls_numeric($3)) $$;'
         for pg_type in ('numeric', 'integer', 'bigint', 'double precision', 'real')
     )
-    + 'CREATE OR REPLACE FUNCTION to_char(interval, text) RETURNS text '
-    'LANGUAGE sql STABLE AS $$ SELECT CASE WHEN sys.ora_date_tm($2) THEN NULL '
-    'ELSE pg_catalog.to_char($1, $2) END $$;'
+    # An interval's TO_CHAR with a format (#3082): Oracle refuses TM in it
+    # as in a date's, and then ignores it, writing the interval as
+    # TO_CHAR(x) does; a NULL format is NULL. The translation gives
+    # sys.ora_interval_checked that text, made at the interval's own
+    # precisions. to_char(interval[, text]) is the rest, a bind's, whose
+    # precisions nothing says: a computed interval's, YEAR TO MONTH where
+    # the value has months and nothing finer. A bound DAY TO SECOND is
+    # DAY(9) TO SECOND(9) on 23ai too.
+    + 'CREATE OR REPLACE FUNCTION sys.ora_interval_checked(t text, f text) '
+    'RETURNS text LANGUAGE sql STABLE AS $$ SELECT CASE WHEN sys.ora_date_tm(f) '
+    "OR f = '' THEN NULL WHEN f IS NOT NULL THEN t END $$;"
+    'CREATE OR REPLACE FUNCTION sys.ora_interval_checked(t text, f text, n text) '
+    'RETURNS text LANGUAGE sql STABLE AS $$ SELECT CASE WHEN '
+    'sys.ora_nls_numeric(n) IS NOT NULL THEN sys.ora_interval_checked(t, f) END $$;'
+    'CREATE OR REPLACE FUNCTION to_char(interval) RETURNS text '
+    'LANGUAGE sql STABLE STRICT AS $$ SELECT CASE WHEN '
+    "$1 - date_trunc('month', $1) = interval '0' AND $1 <> interval '0' "
+    f'THEN sys.ora_intervalym_text($1, {_COMPUTED_INTERVALYM_CODE}) '
+    f'ELSE sys.ora_interval_text($1, {_COMPUTED_INTERVAL_CODE}) END $$;'
+    'CREATE OR REPLACE FUNCTION to_char(interval, text) RETURNS text '
+    'LANGUAGE sql STABLE AS $$ SELECT sys.ora_interval_checked(to_char($1), $2) $$;'
     # A date's TO_CHAR with a third argument (#3072), which is checked as
     # above. Its names are its NLS_DATE_LANGUAGE's, or the session's where it
     # gives none, of the value's wall clock (#3073); an interval has none.
@@ -23560,6 +23578,72 @@ class PostgresBackend:
                 changed = True
         return ''.join(out) if changed else sql
 
+    def _interval_formats(self, sql: str) -> str:
+        """`sql` with each TO_CHAR(x, fmt[, nls]) of an interval x as Oracle
+        writes it (#3082): the format checked, TM refused as a date's is, and
+        then ignored, x written as TO_CHAR(x) writes it, at the precisions
+        its type has, as sys.ora_interval_checked(<x's text>, fmt[, nls]).
+        Measured on 23ai and 11.2. An x the text doesn't say is an interval
+        is left to to_char(interval, text)."""
+        spans = _bind_spans(sql)
+        sig = [i for i, span in enumerate(spans) if span[0] not in ('space', 'comment')]
+
+        def text(k: int) -> str:
+            return spans[sig[k]][1] if 0 <= k < len(sig) else ''
+
+        closes: dict[int, int] = {}
+        opens: list[int] = []
+        for k in range(len(sig)):
+            if text(k) == '(':
+                opens.append(k)
+            elif text(k) == ')' and opens:
+                closes[opens.pop()] = k
+        out = [span[1] for span in spans]
+        tables: list[tuple[str | None, str, str | None]] | None = None
+        changed = False
+        for k in range(len(sig) - 1):
+            if text(k).upper() != 'TO_CHAR' or text(k + 1) != '(' or text(k - 1) == '.':
+                continue
+            close = closes.get(k + 1)
+            if close is None:
+                continue
+            (depth, comma) = (0, None)
+            for j in range(k + 2, close):
+                depth += (text(j) == '(') - (text(j) == ')')
+                if depth == 0 and text(j) == ',':
+                    comma = j
+                    break
+            if comma is None or comma == k + 2:
+                continue
+            if tables is None:
+                tables = _from_tables(sql)
+            # A column at its declared precisions, as TO_CHAR(c) writes it;
+            # anything else at those its operands give it.
+            parts = [text(j) for j in range(k + 2, comma, 2)]
+            column = all(
+                spans[sig[j]][0] in ('word', 'identifier')
+                for j in range(k + 2, comma, 2)
+            ) and all(text(j) == '.' for j in range(k + 3, comma, 2))
+            computed = (
+                self._datetime_text_call(self._concatenated_column(tables, parts))
+                if column and tables
+                else self._computed_text(
+                    ''.join(span[1] for span in spans[sig[k + 2] : sig[comma - 1] + 1]),
+                    tables,
+                )
+            )
+            if computed is None or computed[0] not in (
+                _INTERVAL_TEXT,
+                _INTERVALYM_TEXT,
+            ):
+                continue
+            (call, code) = computed
+            out[sig[k]] = 'sys.ora_interval_checked'
+            out[sig[k + 2]] = f'{call}({out[sig[k + 2]]}'
+            out[sig[comma - 1]] += f', {code})'
+            changed = True
+        return ''.join(out) if changed else sql
+
     def _datetime_text_operands(self, sql: str) -> str:
         """`sql` with each DATE or TIMESTAMP column it converts to text
         without a format -- an operand of || or CONCAT, the argument of
@@ -23576,6 +23660,8 @@ class PostgresBackend:
             word in lowered for word in ('concat', 'to_char', 'cast')
         ):
             return sql
+        if 'to_char' in lowered:
+            sql = self._interval_formats(sql)
         # A literal, SYSDATE, TO_DATE or CAST says its own type.
         wraps = list(_typed_datetime_operands(sql))
         operands = _converted_columns(sql)
