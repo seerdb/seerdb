@@ -2085,20 +2085,99 @@ _HELPER_FUNCTIONS_DDL = (
     "RAISE EXCEPTION USING ERRCODE = 'P0001', "
     "MESSAGE = 'ORA-12702: invalid NLS parameter string used in SQL function'; "
     'END IF; RETURN r; END $$;'
+    # A number past its format's digits (#3073): Oracle fills the whole
+    # field with #, where PostgreSQL's to_char keeps the sign's place blank,
+    # and its width is the format's outside FM too. A BINARY_DOUBLE's
+    # infinities and NaN are #s as well, which PostgreSQL writes as digits or
+    # as NaN. s is what PostgreSQL's to_char wrote for format f.
+    'CREATE OR REPLACE FUNCTION sys.ora_number_overflow(s text, f text) '
+    'RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT CASE WHEN '
+    "strpos(s, '#') > 0 OR strpos(s, 'NaN') > 0 THEN repeat('#', length("
+    "pg_catalog.to_char(0::numeric, regexp_replace(f, '^[Ff][Mm]', '')))) "
+    'ELSE s END $$;'
+    # A number in hexadecimal (#3073), its format FM, then 0s and Xs, at
+    # most 63 of them: rounded half away from zero; in lower case if an x
+    # is; padded with 0s to the format's width if it begins with one, and
+    # with blanks outside FM, a blank in front. A negative number, a
+    # BINARY_DOUBLE that is no whole number, an infinity, NaN and a value
+    # with more digits than the format are #s, the format's width and one.
+    'CREATE OR REPLACE FUNCTION sys.ora_to_char_hex('
+    'x numeric, f text, approx boolean) RETURNS text '
+    'LANGUAGE plpgsql IMMUTABLE STRICT AS $$ DECLARE '
+    "u text := upper(regexp_replace(f, '^[Ff][Mm]', '')); n integer := length(u); "
+    "h text := ''; r numeric; BEGIN "
+    'IF n > 63 THEN '
+    "RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    "MESSAGE = 'ORA-01481: invalid number format model'; END IF; "
+    "IF x = 'NaN' OR x IN ('Infinity', '-Infinity') OR approx AND x <> trunc(x) "
+    "OR round(x) < 0 THEN RETURN repeat('#', n + 1); END IF; "
+    'r := round(x); '
+    "LOOP h := substr('0123456789ABCDEF', mod(r, 16)::integer + 1, 1) || h; "
+    'r := div(r, 16); EXIT WHEN r = 0; END LOOP; '
+    "IF length(h) > n THEN RETURN repeat('#', n + 1); END IF; "
+    "IF strpos(f, 'x') > 0 THEN h := lower(h); END IF; "
+    "h := lpad(h, n, CASE WHEN left(u, 1) = '0' THEN '0' ELSE ' ' END); "
+    "RETURN CASE WHEN f ~* '^FM' THEN ltrim(h) ELSE ' ' || h END; END $$;"
+    # A number in scientific notation (#3073), f as sys.ora_to_char_number
+    # hands it on: FM, a leading S, digits with a point or a V, EEEE, and a
+    # trailing S, MI or PR. The mantissa has one digit before the point
+    # whatever the format's count, as many after it as the format; with a V,
+    # those digits without the point. The exponent is E, its sign and two
+    # digits or three. Outside FM the field holds a three-digit exponent and
+    # the sign; a zero's leading 0 is dropped before a fraction.
+    'CREATE OR REPLACE FUNCTION sys.ora_to_char_sci(x numeric, f text) '
+    'RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT AS $$ DECLARE '
+    "u text := regexp_replace(upper(f), '^FM', ''); lead boolean; "
+    'm text; tail text; nf integer; w integer; e integer := 0; r numeric; '
+    't text; ip text; fp text; neg boolean := x < 0; BEGIN '
+    "lead := left(u, 1) = 'S'; IF lead THEN u := substr(u, 2); END IF; "
+    "m := substring(u FROM '^(.*)EEEE'); tail := substring(u FROM 'EEEE(.*)$'); "
+    "nf := coalesce(length(substring(m FROM '[.V](.*)$')), 0); "
+    "w := 5 + CASE WHEN strpos(m, 'V') > 0 THEN nf "
+    "WHEN strpos(m, '.') > 0 THEN nf + 1 ELSE 0 END "
+    "+ CASE WHEN tail = 'PR' THEN 3 ELSE 2 END; "
+    "IF x = 'NaN' OR x IN ('Infinity', '-Infinity') THEN "
+    "RETURN repeat('#', w); END IF; "
+    'IF x <> 0 THEN '
+    "t := abs(x)::text; ip := split_part(t, '.', 1); fp := split_part(t, '.', 2); "
+    "IF ip <> '0' THEN e := length(ip) - 1; "
+    "ELSE e := -(length(fp) - length(ltrim(fp, '0')) + 1); END IF; "
+    'r := round(abs(x) * 10::numeric ^ (-e), nf); '
+    'IF r >= 10 THEN e := e + 1; r := round(abs(x) * 10::numeric ^ (-e), nf); '
+    'END IF; ELSE r := round(0::numeric, nf); END IF; '
+    "IF strpos(m, 'V') > 0 THEN t := trunc(r * 10::numeric ^ nf)::text; "
+    'ELSE t := trunc(r)::text; '
+    "IF x = 0 AND nf > 0 AND strpos(split_part(m, '.', 1), '0') = 0 THEN "
+    "t := ''; END IF; "
+    "IF strpos(m, '.') > 0 THEN t := t || '.' || split_part(r::text, '.', 2); "
+    'END IF; END IF; '
+    "t := t || 'E' || CASE WHEN e < 0 THEN '-' ELSE '+' END "
+    "|| CASE WHEN abs(e) < 10 THEN '0' ELSE '' END || abs(e)::text; "
+    "t := CASE WHEN tail = 'PR' AND neg THEN '<' || t || '>' "
+    "WHEN tail = 'PR' THEN t || ' ' "
+    "WHEN tail = 'MI' THEN t || CASE WHEN neg THEN '-' ELSE ' ' END "
+    "WHEN tail = 'S' THEN t || CASE WHEN neg THEN '-' ELSE '+' END "
+    "WHEN lead THEN CASE WHEN neg THEN '-' ELSE '+' END || t "
+    "WHEN neg THEN '-' || t ELSE t END; "
+    "IF f ~* '^FM' THEN RETURN btrim(t); END IF; "
+    'RETURN lpad(t, w); END $$;'
     # A number with a format as Oracle writes it, $3 as sys.ora_nls_numeric
     # gives it (#3072). TM as above, its radix point $3's. D and G are $3's
     # decimal and group characters, refused beside a . or a , (ORA-01481).
     # One currency element, L (NLS_CURRENCY), C (the ISO code), U (the dual
-    # currency) or $, at the front, after FM, S or B, or, but $, at the end:
-    # it follows the sign, and outside FM it is right-aligned in a field of
-    # 10 bytes, 7 for C, 1 for $. PostgreSQL's to_char writes the rest, the
-    # element left out: it knows no currency but the locale's, and writes a
-    # $ as text after the sign.
+    # currency) or $: at the front, after FM, S or B, or at the end, it
+    # follows the sign, and outside FM it is right-aligned in a field of 10
+    # bytes, 7 for C, 1 for $. A $ anywhere is at the front; an L, C or U
+    # between digits is the radix point (#3073). X and EEEE are as above, B
+    # blanks a value whose digits are all 0, and the format's other elements
+    # are refused where Oracle refuses them. PostgreSQL's to_char writes the
+    # rest, the elements left out: it knows no currency but the locale's,
+    # writes a $ as text after the sign, and has no X or B.
     'CREATE OR REPLACE FUNCTION sys.ora_to_char_number('
     'v anynonarray, f text, p text[]) RETURNS text '
     'LANGUAGE plpgsql STABLE STRICT SET search_path = pg_catalog AS $$ DECLARE u text := upper(f); '
     'k integer := sys.ora_tm_kind(f); t text; c text; w integer; '
-    'at integer; lead boolean; s text; i integer; BEGIN '
+    'at integer; lead boolean; mid boolean := false; s text; i integer; BEGIN '
     'IF k > 0 THEN '
     "IF pg_typeof(v) = 'double precision'::regtype THEN "
     't := sys.ora_tm_float_text(v::text::double precision, 17, k = 2); '
@@ -2108,39 +2187,57 @@ _HELPER_FUNCTIONS_DDL = (
     "RETURN replace(t, '.', p[1]); END IF; "
     "IF u ~ '[DG]' AND u ~ '[.,]' "
     "OR length(regexp_replace(u, '[^LCU$]', '', 'g')) > 1 "
-    "OR u ~ '[LCU$]' AND u ~ 'X' THEN "
+    "OR u ~ '.FM' OR u ~ 'B.*B' OR u ~ 'B' AND u ~ 'TM|RN|(MI|PR).*B' "
+    "OR u ~ 'X' AND u !~ '^(FM)?0*X+$' "
+    "OR u ~ 'E' AND (u !~ '^(FM)?(S|B|[LCU$])*[09]+([.D][09]*|V[09]+)?EEEE(S|MI|PR)?$' "
+    "OR u ~ 'S.*EEEE.') THEN "
     "RAISE EXCEPTION USING ERRCODE = 'P0001', "
     "MESSAGE = 'ORA-01481: invalid number format model'; END IF; "
     "at := length(substring(u FROM '^[^LCU$]*')) + 1; "
     'IF at > length(u) THEN at := 0; '
-    "ELSE c := substr(u, at, 1); lead := left(u, at - 1) ~ '^(FM|S|B)*$'; "
-    "IF NOT lead AND (at < length(u) OR c = '$') THEN "
-    "IF c <> '$' THEN RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    "ELSE c := substr(u, at, 1); lead := c = '$' OR left(u, at - 1) ~ '^(FM|S|B)*$'; "
+    'IF NOT lead AND at < length(u) THEN '
+    "IF u ~ '[.DV]' THEN RAISE EXCEPTION USING ERRCODE = 'P0001', "
     "MESSAGE = 'ORA-01481: invalid number format model'; END IF; "
-    'at := 0; END IF; END IF; '
-    "s := translate(f, 'DdGg', '..,,'); "
-    'IF at > 0 THEN s := left(s, at - 1) || substr(s, at + 1); END IF; '
-    's := pg_catalog.to_char(v, s); '
+    'mid := true; END IF; END IF; '
+    's := f; '
+    'IF at > 0 THEN s := left(s, at - 1) '
+    "|| CASE WHEN mid THEN 'D' ELSE '' END || substr(s, at + 1); END IF; "
+    "s := translate(s, 'DdGgBb', '..,,'); "
+    "IF u ~ 'X' THEN s := sys.ora_to_char_hex(v::text::numeric, s, "
+    "pg_typeof(v) IN ('double precision'::regtype, 'real'::regtype)); "
+    "ELSIF u ~ 'E' THEN s := sys.ora_to_char_sci(v::text::numeric, s); "
+    'ELSE s := sys.ora_number_overflow(pg_catalog.to_char(v, s), s); END IF; '
+    "IF strpos(s, '#') > 0 OR strpos(s, 'NaN') > 0 THEN "
+    "RETURN repeat('#', length(s) + CASE WHEN at = 0 THEN 0 "
+    "WHEN mid THEN CASE c WHEN 'C' THEN 6 ELSE 9 END "
+    "ELSE CASE c WHEN 'C' THEN 7 WHEN '$' THEN 1 ELSE 10 END END); END IF; "
+    "IF u ~ 'B' AND s !~ '[1-9]' THEN "
+    "IF u ~ '^FM' THEN RETURN NULL; END IF; s := repeat(' ', length(s)); END IF; "
+    "IF mid THEN i := strpos(s, '.'); END IF; "
     "IF u ~ '[DG]' THEN s := translate(s, '.,', p[1] || p[2]); END IF; "
     'IF at = 0 THEN RETURN s; END IF; '
     "w := CASE c WHEN 'C' THEN 7 WHEN '$' THEN 1 ELSE 10 END; "
     "c := CASE c WHEN 'L' THEN p[3] WHEN 'C' THEN p[4] WHEN 'U' THEN p[5] "
     "ELSE '$' END; "
-    "IF strpos(s, '#') > 0 THEN RETURN repeat('#', length(s) + w); END IF; "
-    "IF btrim(s) = '' THEN RETURN repeat(' ', length(s) + w); END IF; "
-    'IF lead THEN i := length(s) - length(ltrim(s)) + 1; '
+    "IF btrim(s) = '' THEN "
+    "RETURN repeat(' ', length(s) + w - CASE WHEN mid THEN 1 ELSE 0 END); "
+    'END IF; '
+    'IF mid THEN s := left(s, i - 1) || c || substr(s, i + 1); '
+    'ELSIF lead THEN i := length(s) - length(ltrim(s)) + 1; '
     "IF substr(s, i, 1) IN ('-', '+', '<') THEN i := i + 1; END IF; "
     's := left(s, i - 1) || c || substr(s, i); ELSE s := s || c; END IF; '
     "IF strpos(u, 'FM') > 0 THEN RETURN s; END IF; "
     "RETURN repeat(' ', greatest(w - octet_length(c), 0)) || s; END $$;"
     # Beside PostgreSQL's, which they hand every other format: an integer
     # finds its own exact match there before a numeric one here. A format
-    # with a currency element or TM is Oracle's, as above, at the session's
-    # settings; the three-argument form at its third argument's.
+    # with a currency element, X, B, EEEE or TM is Oracle's, as above, at the
+    # session's settings; the three-argument form at its third argument's.
     + ''.join(
         f'CREATE OR REPLACE FUNCTION to_char({pg_type}, text) RETURNS text '
-        "LANGUAGE sql STABLE AS $$ SELECT CASE WHEN $2 !~* '[lcu$]' "
-        'AND sys.ora_tm_kind($2) = 0 THEN pg_catalog.to_char($1, $2) '
+        "LANGUAGE sql STABLE AS $$ SELECT CASE WHEN $2 !~* '[lcu$xbe]' "
+        'AND sys.ora_tm_kind($2) = 0 '
+        'THEN sys.ora_number_overflow(pg_catalog.to_char($1, $2), $2) '
         "ELSE sys.ora_to_char_number($1, $2, ARRAY['.', ',', '$', 'USD', '$']) "
         'END $$;'
         f'CREATE OR REPLACE FUNCTION to_char({pg_type}, text, text) RETURNS text '
@@ -8823,7 +8920,10 @@ def _fm_spans(fmt: str) -> str | None:
     # to the next, for every element between -- spelt in PostgreSQL's, where FM
     # is a prefix of the one element after it. None for a format that is not
     # one: with no FM, or a letter no datetime element has, as a number
-    # format's 9s and 0s.
+    # format's 9s and 0s, or with no element but X, a number's hexadecimal
+    # (#3073).
+    if fmt.upper().replace('FM', '').strip('X') == '':
+        return None
     out: list[str] = []
     fill = True
     i = 0

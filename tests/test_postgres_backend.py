@@ -6508,8 +6508,10 @@ def test_helper_functions_ddl_defines_the_scalar_helpers() -> None:
     # and TO_CHAR's third argument and currency elements: sys.ora_nls_numeric,
     # sys.ora_to_char_number, five three-argument to_char of a number and four
     # of a date or interval, with TM refused in a date's format by
-    # sys.ora_date_tm and to_char(interval, text) (#3072).
-    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 446
+    # sys.ora_date_tm and to_char(interval, text) (#3072), and a number's
+    # EEEE, X and overflow: sys.ora_to_char_sci, sys.ora_to_char_hex and
+    # sys.ora_number_overflow (#3073).
+    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 449
     # HEXTORAW / RAWTOHEX are orafce's (#800).
     assert 'FUNCTION hextoraw(' not in _HELPER_FUNCTIONS_DDL
     assert 'FUNCTION rawtohex(' not in _HELPER_FUNCTIONS_DDL
@@ -17770,6 +17772,141 @@ def test_to_char_nls_argument_and_currency_are_oracles() -> None:
             """SELECT TO_CHAR(DATE '2024-01-02', '"TM "YYYY') FROM dual"""
         ).rows
         assert rows == [('TM 2024',)]
+    finally:
+        backend.rollback()
+        backend.close()
+
+
+def test_to_char_number_elements_are_oracles() -> None:
+    # #3073, each value as 23ai and 11.2 give it. EEEE writes one digit
+    # before the point and an upper-case exponent, with room for three of
+    # its digits; X writes hexadecimal; B blanks a value whose digits are
+    # all 0; an L, C or U between digits is the radix point, and a $
+    # anywhere is at the front. A number too wide for its format is #s
+    # across the whole field, FM's too, and so are a BINARY_DOUBLE's
+    # infinities and NaN.
+    from seerdb.server.backend import BackendError
+
+    values = (
+        ("TO_CHAR(1.5e10, '9.9EEEE')", '  1.5E+10'),
+        ("TO_CHAR(-1.5e10, '9.9EEEE')", ' -1.5E+10'),
+        ("TO_CHAR(1234.5, '9999EEEE')", '  1E+03'),
+        ("TO_CHAR(1234.5, '99.99EEEE')", '  1.23E+03'),
+        ("TO_CHAR(1234.5, '9.99eeee')", '  1.23E+03'),
+        ("TO_CHAR(1.5e-10, '9.9EEEE')", '  1.5E-10'),
+        ("TO_CHAR(1e100, '9.9EEEE')", ' 1.0E+100'),
+        ("TO_CHAR(-1e125, '9.9EEEE')", '-1.0E+125'),
+        ("TO_CHAR(0, '9.9EEEE')", '   .0E+00'),
+        ("TO_CHAR(0, '0.9EEEE')", '  0.0E+00'),
+        ("TO_CHAR(9.96, '9.9EEEE')", '  1.0E+01'),
+        ("TO_CHAR(-1.5e10, 'FM9.9EEEE')", '-1.5E+10'),
+        ("TO_CHAR(1.5e10, 'S9.9EEEE')", ' +1.5E+10'),
+        ("TO_CHAR(1.5e10, '9.9EEEES')", ' 1.5E+10+'),
+        ("TO_CHAR(-1.5e10, '9.9EEEEMI')", ' 1.5E+10-'),
+        ("TO_CHAR(1.5e10, '9.9EEEEMI')", ' 1.5E+10 '),
+        ("TO_CHAR(-1.5e10, '9.9EEEEPR')", ' <1.5E+10>'),
+        ("TO_CHAR(1.5e10, '9.9EEEEPR')", '  1.5E+10 '),
+        ("TO_CHAR(1.5e10, '9D9EEEE')", '  1.5E+10'),
+        ("TO_CHAR(-1.5e10, '$9.9EEEE')", ' -$1.5E+10'),
+        ("TO_CHAR(-1.5e10, 'L9.9EEEE')", '          -$1.5E+10'),
+        ("TO_CHAR(1.5e10, 'C9.9EEEE')", '      USD1.5E+10'),
+        ("TO_CHAR(1.5e10, '9V99EEEE')", '  150E+10'),
+        ("TO_CHAR(1.25e10, '9V9EEEE')", '  13E+10'),
+        ("TO_CHAR(1.5e10, '9.EEEE')", '  2.E+10'),
+        (
+            "TO_CHAR(123456789.123456789, '9.99999999999999999999EEEE')",
+            '  1.23456789123456789000E+08',
+        ),
+        ("TO_CHAR(TO_BINARY_DOUBLE(2.5e10), '9.9EEEE')", '  2.5E+10'),
+        ("TO_CHAR(BINARY_DOUBLE_INFINITY, '9.9EEEE')", '#########'),
+        ("TO_CHAR(255, 'XX')", ' FF'),
+        ("TO_CHAR(255, 'Xx')", ' ff'),
+        ("TO_CHAR(10, 'xX')", '  a'),
+        ("TO_CHAR(255, 'X')", '##'),
+        ("TO_CHAR(255, '0XXX')", ' 00FF'),
+        ("TO_CHAR(255, '0xX')", ' 0ff'),
+        ("TO_CHAR(255, 'XXXX')", '   FF'),
+        ("TO_CHAR(255, 'FMXXXX')", 'FF'),
+        ("TO_CHAR(255, 'FM0XXX')", '00FF'),
+        ("TO_CHAR(254.5, 'XX')", ' FF'),
+        ("TO_CHAR(254.4, 'XX')", ' FE'),
+        ("TO_CHAR(-1, 'XX')", '###'),
+        ("TO_CHAR(0, 'XX')", '  0'),
+        ("TO_CHAR(1e30, 'XXXXXXXXXXXXXXXXXXXXXXXXXX')", '  C9F2C9CD04674EDEA40000000'),
+        ("TO_CHAR(TO_BINARY_FLOAT(255), 'XX')", ' FF'),
+        ("TO_CHAR(TO_BINARY_DOUBLE(255.5), 'XX')", '###'),
+        ("TO_CHAR(BINARY_DOUBLE_INFINITY, 'XX')", '###'),
+        ("TO_CHAR(255, 'XXX', 'NLS_NUMERIC_CHARACTERS='',.''')", '  FF'),
+        ("TO_CHAR(0, 'B9999')", '     '),
+        ("TO_CHAR(0.004, 'B9.99')", '     '),
+        ("TO_CHAR(0.005, 'B9.99')", '  .01'),
+        ("TO_CHAR(-5, 'B9999')", '   -5'),
+        ("TO_CHAR(0, 'B0999')", '     '),
+        ("TO_CHAR(0, 'FMB9999')", None),
+        ("TO_CHAR(0, '99B99')", '     '),
+        ("TO_CHAR(0, 'SB9999')", '     '),
+        ("TO_CHAR(0, 'B9999PR')", '      '),
+        ("TO_CHAR(0, 'BL9999')", '               '),
+        ("TO_CHAR(0, 'B99L99')", '               '),
+        ("TO_CHAR(0, 'B9.9EEEE')", '         '),
+        ("TO_CHAR(TO_BINARY_DOUBLE(0), 'B9999')", '     '),
+        ("TO_CHAR(12345, '999')", '####'),
+        ("TO_CHAR(-12345, '999')", '####'),
+        ("TO_CHAR(12345, 'FM999')", '####'),
+        ("TO_CHAR(12345, '999PR')", '#####'),
+        ("TO_CHAR(BINARY_DOUBLE_INFINITY, '9999')", '#####'),
+        ("TO_CHAR(BINARY_DOUBLE_NAN, 'B9999')", '#####'),
+        ("TO_CHAR(12.5, '9L9')", '#############'),
+        ("TO_CHAR(12.5, '99L99')", '          12$50'),
+        ("TO_CHAR(-12.5, '99L99MI')", '         12$50-'),
+        ("TO_CHAR(12.5, 'FM99L99')", '12$5'),
+        ("TO_CHAR(12.5, '99L99', 'NLS_CURRENCY=''abc''')", '        12abc50'),
+        ("TO_CHAR(12.5, '99C99')", '     12USD50'),
+        ("TO_CHAR(12.5, '9C9')", '##########'),
+        ("TO_CHAR(12.5, '99U99')", '          12$50'),
+        ("TO_CHAR(12.5, '9G9L99')", '          1,2$50'),
+        ("TO_CHAR(0.5, '9L99')", '           $50'),
+        ("TO_CHAR(12.5, 'FM9L9')", '#############'),
+        ("TO_CHAR(12, '99$')", ' $12'),
+        ("TO_CHAR(12, '9$9.9')", ' $12.0'),
+        ("TO_CHAR(-12, '9$9')", '-$12'),
+        ("TO_CHAR(12, 'FM9$9')", '$12'),
+    )
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        for expr, value in values:
+            rows = backend.execute(f'SELECT {expr} FROM dual').rows
+            assert rows == [(value,)], expr
+        for bad, code in (
+            ("TO_CHAR(1234.5, '.99EEEE')", 1481),
+            ("TO_CHAR(1.5e10, '9,9EEEE')", 1481),
+            ("TO_CHAR(1.5e10, '9.9EEEE9')", 1481),
+            ("TO_CHAR(1.5e10, '9.9EEE')", 1481),
+            ("TO_CHAR(1.5e10, 'EEEE')", 1481),
+            ("TO_CHAR(1.5e10, '9.9V9EEEE')", 1481),
+            ("TO_CHAR(1.5e10, 'S9.9EEEES')", 1481),
+            ("TO_CHAR(1.5e10, '9.9EEEE$')", 1481),
+            ("TO_CHAR(255, '9XX')", 1481),
+            ("TO_CHAR(255, 'X0X')", 1481),
+            ("TO_CHAR(255, 'SXX')", 1481),
+            ("TO_CHAR(255, 'BXX')", 1481),
+            ("TO_CHAR(255, 'XX.X')", 1481),
+            ("TO_CHAR(255, 'XXFM')", 1481),
+            ("TO_CHAR(255, 'FMFMXX')", 1481),
+            (f"TO_CHAR(1, '{'X' * 64}')", 1481),
+            ("TO_CHAR(0, 'BFM9999')", 1481),
+            ("TO_CHAR(0, 'BB9999')", 1481),
+            ("TO_CHAR(0, 'BTM')", 1481),
+            ("TO_CHAR(0, '9999MIB')", 1481),
+            ("TO_CHAR(12.5, '99.9L9')", 1481),
+            ("TO_CHAR(12.5, '99LV99')", 1481),
+        ):
+            with pytest.raises(BackendError) as raised:
+                backend.execute(f'SELECT {bad} FROM dual')
+            backend.rollback()
+            assert raised.value.ora_code == code, bad
     finally:
         backend.rollback()
         backend.close()
