@@ -432,6 +432,10 @@ from seerdb.server.backend import (
     SessionInfo,
     TypeDescription,
 )
+from seerdb.server.backends.date_languages import (
+    DATE_LANGUAGE_NAMES,
+    DATE_LANGUAGE_WIDTHS,
+)
 from seerdb.server.backends.sqlparser import (
     Unsupported,
     rewrite_connect_by,
@@ -1210,6 +1214,37 @@ _ISO_CURRENCIES = (
 )
 
 
+def _sql_text_array(values: tuple[str, ...]) -> str:
+    # Python strings as a PostgreSQL text[] constant.
+    return 'ARRAY[' + ', '.join("'" + v.replace("'", "''") + "'" for v in values) + ']'
+
+
+# The names TO_CHAR writes in each NLS_DATE_LANGUAGE (#3073), as 23ai writes
+# them (date_languages.py): sys.ora_date_widths has a language's widths of
+# MONTH, MON, DAY and DY outside FM, and sys.ora_date_names its names of an
+# element in a case, U, I or L. Rewritten at each installation, as a release's
+# data rather than a deployment's.
+_DATE_LANGUAGES_DDL: Final = (
+    'CREATE TABLE IF NOT EXISTS sys.ora_date_widths (language text PRIMARY KEY, '
+    'widths integer[] NOT NULL);'
+    'CREATE TABLE IF NOT EXISTS sys.ora_date_names (language text NOT NULL, '
+    'element text NOT NULL, letter_case text NOT NULL, names text[] NOT NULL, '
+    'PRIMARY KEY (language, element, letter_case));'
+    'DELETE FROM sys.ora_date_widths; DELETE FROM sys.ora_date_names;'
+    'INSERT INTO sys.ora_date_widths VALUES '
+    + ', '.join(
+        f"('{language}', ARRAY{list(widths)})"
+        for language, widths in DATE_LANGUAGE_WIDTHS.items()
+    )
+    + ';INSERT INTO sys.ora_date_names VALUES '
+    + ', '.join(
+        f"('{language}', '{element}', '{case}', {_sql_text_array(names)})"
+        for language, element, case, names in DATE_LANGUAGE_NAMES
+    )
+    + ';'
+)
+
+
 _HELPER_FUNCTIONS_DDL = (
     # A constant checked against its column per row, as Oracle checks it
     # (#2138): PostgreSQL coerces a bare literal to varchar(n) / numeric(p)
@@ -1243,6 +1278,59 @@ _HELPER_FUNCTIONS_DDL = (
     "RAISE EXCEPTION USING ERRCODE = 'P0001', "
     "MESSAGE = 'ORA-01821: date format not recognized'; END IF; "
     'RETURN false; END $$;'
+    # A date format in a date language (#3073): each MONTH, MON, DAY, DY,
+    # AM / PM, A.M. / P.M., AD / BC and A.D. / B.C. outside quoted text
+    # becomes quoted text, t's name for it in language lang, the session's
+    # NLS_DATE_LANGUAGE for NULL. Its case is the element's: lower for a
+    # lower-case first letter, upper for two capitals, else a capital first;
+    # outside FM a month's or a day's name is padded to the language's width.
+    # The weekday is Oracle's, from its day number, as before 1582 it differs
+    # from PostgreSQL's. DL and DS are AMERICA's formats, which PostgreSQL
+    # has not, DL in the language's names. A format with none of these, in
+    # the session's AMERICAN, comes back as it is.
+    'CREATE OR REPLACE FUNCTION sys.ora_date_format(t timestamp, f text, lang text) '
+    'RETURNS text LANGUAGE plpgsql STABLE AS $$ DECLARE '
+    "o text := ''; i integer := 1; j integer; k text; fm boolean := false; "
+    'el text; idx integer; c2 text; cs text; nm text; w integer[]; BEGIN '
+    'IF lang IS NULL THEN lang := coalesce(nullif(current_setting('
+    "'seerdb.nls_date_language', true), ''), 'AMERICAN'); "
+    "IF lang = 'AMERICAN' AND f !~* 'd[ls]' THEN RETURN f; END IF; END IF; "
+    'SELECT widths INTO w FROM sys.ora_date_widths WHERE language = lang; '
+    'WHILE i <= pg_catalog.length(f) LOOP '
+    "IF pg_catalog.substr(f, i, 1) = '\"' THEN j := strpos(pg_catalog.substr(f, i + 1), '\"'); "
+    'IF j = 0 THEN o := o || pg_catalog.substr(f, i); EXIT; END IF; '
+    'o := o || pg_catalog.substr(f, i, j + 1); i := i + j + 1; CONTINUE; END IF; '
+    'k := upper(pg_catalog.substr(f, i, 5)); el := NULL; '
+    "IF left(k, 2) = 'FM' THEN fm := true; i := i + 2; CONTINUE; END IF; "
+    "IF left(k, 2) IN ('DL', 'DS') THEN f := left(f, i - 1) "
+    "|| CASE WHEN left(k, 2) = 'DL' THEN 'FMDay, FMMonth DD, YYYY' "
+    "ELSE 'FMMM/FMDD/FMYYYY' END || pg_catalog.substr(f, i + 2); fm := false; CONTINUE; END IF; "
+    "IF left(k, 3) IN ('DDD', 'TZD') THEN j := 3; "
+    "ELSIF k = 'MONTH' THEN el := 'MONTH'; j := 5; "
+    "ELSIF left(k, 4) IN ('A.M.', 'P.M.') THEN el := 'A.M.'; j := 4; "
+    "ELSIF left(k, 4) IN ('A.D.', 'B.C.') THEN el := 'A.D.'; j := 4; "
+    "ELSIF left(k, 3) IN ('MON', 'DAY') THEN el := left(k, 3); j := 3; "
+    "ELSIF left(k, 2) IN ('DD', 'MI', 'MM') THEN j := 2; "
+    "ELSIF left(k, 2) = 'DY' THEN el := 'DY'; j := 2; "
+    "ELSIF left(k, 2) IN ('AM', 'PM') THEN el := 'AM'; j := 2; "
+    "ELSIF left(k, 2) IN ('AD', 'BC') THEN el := 'AD'; j := 2; "
+    'ELSE j := 1; END IF; '
+    "IF el IS NULL THEN o := o || CASE WHEN fm THEN 'FM' ELSE '' END "
+    '|| pg_catalog.substr(f, i, j); fm := false; i := i + j; CONTINUE; END IF; '
+    "idx := CASE WHEN el IN ('MONTH', 'MON') THEN extract(month FROM t)::integer "
+    "WHEN el IN ('DAY', 'DY') THEN pg_catalog.mod(sys.ora_day_number(t), 7) + 1 "
+    "WHEN el IN ('AM', 'A.M.') THEN CASE WHEN extract(hour FROM t) < 12 "
+    "THEN 1 ELSE 2 END WHEN t < '0001-01-01'::timestamp THEN 2 ELSE 1 END; "
+    "c2 := substring(pg_catalog.substr(f, i + 1, j - 1) FROM '[A-Za-z]'); "
+    "cs := CASE WHEN pg_catalog.substr(f, i, 1) = lower(pg_catalog.substr(f, i, 1)) THEN 'L' "
+    "WHEN c2 = upper(c2) THEN 'U' ELSE 'I' END; "
+    'SELECT names[idx] INTO nm FROM sys.ora_date_names '
+    'WHERE language = lang AND element = el AND letter_case = cs; '
+    "IF NOT fm AND el IN ('MONTH', 'MON', 'DAY', 'DY') THEN "
+    "nm := pg_catalog.rpad(nm, w[CASE el WHEN 'MONTH' THEN 1 WHEN 'MON' THEN 2 "
+    "WHEN 'DAY' THEN 3 ELSE 4 END]); END IF; "
+    "o := o || '\"' || replace(nm, '\"', '\\\"') || '\"'; "
+    'fm := false; i := i + j; END LOOP; RETURN o; END $$;'
     # TO_CHAR(ts, fmt) with Oracle's fractional-second elements (#2167), which
     # PostgreSQL prints as written: FFn is n digits, truncated -- PostgreSQL's
     # own up to 6, and zeros past its microseconds -- FF alone the value's
@@ -1251,9 +1339,9 @@ _HELPER_FUNCTIONS_DDL = (
     # print as YY and YYYY, as TO_CHAR prints them (#1638), and SYYYY as
     # ora_to_char_signed prints it, an FM before it going on to the year
     # (#2612): a call made this one is no longer a to_char for those
-    # rewrites to find.
+    # rewrites to find. Names are in the session's NLS_DATE_LANGUAGE (#3073).
     'CREATE OR REPLACE FUNCTION sys.ora_to_char(timestamp, text, integer) '
-    'RETURNS text LANGUAGE plpgsql STABLE AS $$ DECLARE f text := $2; '
+    'RETURNS text LANGUAGE plpgsql STABLE AS $$ DECLARE f text := sys.ora_date_format($1, $2, NULL); '
     "o text := ''; i integer := 1; j integer; d integer; m text; BEGIN "
     'PERFORM sys.ora_date_tm(f); '
     'WHILE i <= length(f) LOOP '
@@ -1282,20 +1370,23 @@ _HELPER_FUNCTIONS_DDL = (
     # TM is ORA-01821, as sys.ora_date_tm raises it (#3072).
     # Before 1582-10-15 the elements that count days are Oracle's (#2600),
     # and through the rest of 1582, whose days of the year, weeks and ISO
-    # weeks were counted from a Julian January.
+    # weeks were counted from a Julian January. The names are the session's
+    # NLS_DATE_LANGUAGE's, as sys.ora_date_format writes them (#3073).
     'CREATE OR REPLACE FUNCTION to_char(timestamp, text) RETURNS text '
     'LANGUAGE sql STABLE AS $$ SELECT CASE WHEN sys.ora_date_tm($2) THEN NULL '
     f'WHEN $1 < {_JULIAN_YEAR_END} '
-    "AND $2 ~* '[dijw]' THEN sys.ora_to_char_julian($1, $2) WHEN $2 ~* 'ff|x' "
-    'THEN sys.ora_to_char($1, $2, 6) ELSE pg_catalog.to_char($1, $2) END $$;'
+    "AND f ~* '[dijw]' THEN sys.ora_to_char_julian($1, f) WHEN f ~* 'ff|x' "
+    'THEN sys.ora_to_char($1, f, 6) ELSE pg_catalog.to_char($1, f) END '
+    'FROM (SELECT sys.ora_date_format($1, $2, NULL) AS f) s $$;'
     # A DATE's or a TIMESTAMP(p)'s text where Oracle converts it without a
     # format (#2162): a DATE, $2 = -1, in the session's NLS_DATE_FORMAT, a
     # TIMESTAMP in its NLS_TIMESTAMP_FORMAT, FF as p digits. The settings hold
-    # the formats as PostgreSQL prints them, YY for RR.
+    # the formats as PostgreSQL prints them, YY for RR. Names are in the
+    # session's NLS_DATE_LANGUAGE (#3073).
     'CREATE OR REPLACE FUNCTION sys.ora_datetime_text(timestamp, integer) '
     'RETURNS text LANGUAGE sql STABLE AS $$ SELECT CASE WHEN $2 < 0 THEN '
-    'pg_catalog.to_char($1, coalesce(nullif(current_setting('
-    "'orafce.nls_date_format', true), ''), 'DD-MON-YY')) "
+    'pg_catalog.to_char($1, sys.ora_date_format($1, coalesce(nullif(current_setting('
+    "'orafce.nls_date_format', true), ''), 'DD-MON-YY'), NULL)) "
     'ELSE sys.ora_to_char($1, coalesce(nullif(current_setting('
     "'seerdb.nls_timestamp_print', true), ''), 'DD-MON-YY HH.MI.SSXFF AM'), $2) "
     'END $$;'
@@ -1696,6 +1787,9 @@ _HELPER_FUNCTIONS_DDL = (
     f'CREATE OR REPLACE FUNCTION sys.ora_to_char({_TSTZ_TYPE}, text, integer) '
     'RETURNS text LANGUAGE sql STABLE AS $$ SELECT sys.ora_zone_text('
     f'{_TSTZ_WALL}, ($1).off, $2, $3) $$;'
+    # Its wall clock, which TO_CHAR's names are of (#3073).
+    f'CREATE OR REPLACE FUNCTION sys.ora_tstz_wall({_TSTZ_TYPE}) RETURNS timestamp '
+    f'LANGUAGE sql STABLE AS $$ SELECT {_TSTZ_WALL} $$;'
     'CREATE OR REPLACE FUNCTION sys.ora_to_char(timestamptz, text, integer) '
     'RETURNS text LANGUAGE sql STABLE AS $$ '
     'SELECT sys.ora_to_char(ora_tstz_of_instant($1), $2, $3) $$;'
@@ -2042,10 +2136,12 @@ _HELPER_FUNCTIONS_DDL = (
     # between the pairs but whitespace, NLS_NUMERIC_CHARACTERS that isn't two
     # different characters, an empty currency, an ISO territory Oracle
     # doesn't know. A currency is cut to 10 characters. Measured on 23ai and
-    # 11.2.
+    # 11.2. A sixth element is NLS_DATE_LANGUAGE's language, NULL where the
+    # string gives none (#3073); one Oracle doesn't have, or NLS_LANGUAGE
+    # beside it, is ORA-12702 too.
      + 'CREATE OR REPLACE FUNCTION sys.ora_nls_numeric(s text) RETURNS text[] '
-    'LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$ DECLARE '
-    "r text[] := ARRAY['.', ',', '$', 'USD', '$']; seen text[] := '{}'; "
+    'LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$ DECLARE '
+    "r text[] := ARRAY['.', ',', '$', 'USD', '$', NULL]; seen text[] := '{}'; "
     'i integer := 1; n integer := length(s); j integer; name text; val text; '
     'BEGIN '
     "IF s IS NULL OR s = '' THEN RETURN NULL; END IF; "
@@ -2078,8 +2174,15 @@ _HELPER_FUNCTIONS_DDL = (
     + _ISO_CURRENCIES
     + "', ';')) e WHERE split_part(e, '=', 1) = upper(val); "
     'IF val IS NULL THEN name := NULL; EXIT; END IF; r[4] := val; '
-    "ELSIF name NOT IN ('NLS_DATE_LANGUAGE', 'NLS_LANGUAGE', 'NLS_SORT', "
-    "'NLS_CALENDAR') THEN name := NULL; EXIT; END IF; "
+    "ELSIF name IN ('NLS_DATE_LANGUAGE', 'NLS_LANGUAGE') "
+    "AND seen @> ARRAY['NLS_DATE_LANGUAGE', 'NLS_LANGUAGE'] THEN "
+    'name := NULL; EXIT; '
+    "ELSIF name = 'NLS_DATE_LANGUAGE' THEN "
+    'r[6] := (SELECT language FROM sys.ora_date_widths '
+    'WHERE language = upper(val)); '
+    'IF r[6] IS NULL THEN name := NULL; EXIT; END IF; '
+    "ELSIF name NOT IN ('NLS_LANGUAGE', 'NLS_SORT', 'NLS_CALENDAR') THEN "
+    'name := NULL; EXIT; END IF; '
     'END LOOP; '
     'IF name IS NULL THEN '
     "RAISE EXCEPTION USING ERRCODE = 'P0001', "
@@ -2249,13 +2352,22 @@ _HELPER_FUNCTIONS_DDL = (
     'LANGUAGE sql STABLE AS $$ SELECT CASE WHEN sys.ora_date_tm($2) THEN NULL '
     'ELSE pg_catalog.to_char($1, $2) END $$;'
     # A date's TO_CHAR with a third argument (#3072), which is checked as
-    # above. Its names of months and days are English whatever
-    # NLS_DATE_LANGUAGE says (docs/MIRROR.md).
+    # above. Its names are its NLS_DATE_LANGUAGE's, or the session's where it
+    # gives none, of the value's wall clock (#3073); an interval has none.
     + ''.join(
         f'CREATE OR REPLACE FUNCTION to_char({pg_type}, text, text) '
-        'RETURNS text LANGUAGE sql STABLE AS $$ SELECT CASE WHEN '
-        'sys.ora_nls_numeric($3) IS NOT NULL THEN to_char($1, $2) END $$;'
-        for pg_type in ('timestamp', _TSTZ_TYPE, 'timestamptz', 'interval')
+        'RETURNS text LANGUAGE sql STABLE AS $$ SELECT CASE WHEN p IS NOT NULL '
+        f'THEN to_char($1, {named}) END FROM sys.ora_nls_numeric($3) AS n(p) $$;'
+        for pg_type, named in (
+            ('timestamp', 'sys.ora_date_format($1, $2, p[6])'),
+            (_TSTZ_TYPE, 'sys.ora_date_format(sys.ora_tstz_wall($1), $2, p[6])'),
+            (
+                'timestamptz',
+                'sys.ora_date_format(sys.ora_tstz_wall(ora_tstz_of_instant($1)), '
+                '$2, p[6])',
+            ),
+            ('interval', '$2'),
+        )
     )
     # CAST(x AS VARCHAR2(n)) and the other character types (#3069): a
     # number as TO_CHAR(x) writes it, `.5` and `1.5E+000`, not PostgreSQL's
@@ -4947,9 +5059,14 @@ _ORACLE_DICTIONARY_DDL = (
     "('NLS_NCHAR_CHARACTERSET', 'AL16UTF16')"
     ') AS p(parameter, value);'
     # The session's NLS_DATE_FORMAT, NLS_TIMESTAMP_FORMAT and
-    # NLS_TIMESTAMP_TZ_FORMAT are the ones ALTER SESSION set (#1616, #2162).
+    # NLS_TIMESTAMP_TZ_FORMAT are the ones ALTER SESSION set (#1616, #2162),
+    # and its NLS_LANGUAGE and NLS_DATE_LANGUAGE too (#3073).
     'CREATE OR REPLACE VIEW sys.nls_session_parameters AS SELECT parameter, '
-    "CASE WHEN parameter = 'NLS_DATE_FORMAT' THEN coalesce(nullif("
+    "CASE WHEN parameter = 'NLS_LANGUAGE' THEN coalesce(nullif("
+    "current_setting('seerdb.nls_language', true), ''), value) "
+    "WHEN parameter = 'NLS_DATE_LANGUAGE' THEN coalesce(nullif("
+    "current_setting('seerdb.nls_date_language', true), ''), value) "
+    "WHEN parameter = 'NLS_DATE_FORMAT' THEN coalesce(nullif("
     "current_setting('seerdb.nls_date_format', true), ''), value) "
     "WHEN parameter = 'NLS_TIMESTAMP_FORMAT' THEN coalesce(nullif("
     "current_setting('seerdb.nls_timestamp_format', true), ''), value) "
@@ -8849,8 +8966,33 @@ _SEARCH_PATH_TAIL: Final = 'public, sys, oracle, pg_catalog, pg_temp'
 # so the Mirror turns it off for its sessions. It is orafce's own setting, and
 # a PostgreSQL without orafce accepts it as a harmless placeholder.
 _ORAFCE_SESSION_SETTINGS_BASE: Final = (
-    'SET orafce.oracle_compatibility_date_limit = off'
+    'SET orafce.oracle_compatibility_date_limit = off; '
+    "SET seerdb.nls_language = 'AMERICAN'; "
+    "SET seerdb.nls_date_language = 'AMERICAN'"
 )
+# A session's NLS_LANGUAGE or NLS_DATE_LANGUAGE (#3073): a name, quoted or
+# not, in any case. NLS_LANGUAGE sets NLS_DATE_LANGUAGE with it, as on 23ai;
+# a language Oracle doesn't have is ORA-12705.
+_ALTER_SESSION_NLS_LANGUAGE = re.compile(
+    r'\s*ALTER\s+SESSION\s+SET\s+NLS_(DATE_)?LANGUAGE\s*=\s*'
+    r"(?:'([^']*)'|\"([^\"]*)\"|(\w+))\s*;?\s*$",
+    re.IGNORECASE,
+)
+_ORA_NLS_ENVIRONMENT: Final = 12705
+
+
+def _nls_language_settings(m: re.Match[str]) -> str:
+    language = next(g for g in m.group(2, 3, 4) if g is not None).upper()
+    if language not in DATE_LANGUAGE_WIDTHS:
+        raise BackendError(
+            'Cannot access NLS data files or invalid environment specified',
+            ora_code=_ORA_NLS_ENVIRONMENT,
+        )
+    settings = f"SET seerdb.nls_date_language = '{language}'"
+    if m.group(1) is None:
+        settings += f"; SET seerdb.nls_language = '{language}'"
+    return settings
+
 
 # Oracle's datetime format elements, longest first, and the suffixes that
 # follow one (#2607). FX, the format-exact toggle, is copied as it is.
@@ -9503,6 +9645,9 @@ def _translate_admin(sql: str) -> str:
     m = _ALTER_SESSION_NLS_DATE_FORMAT.match(sql)
     if m:
         return _nls_date_format_settings(m.group(1).replace("''", "'"))
+    m = _ALTER_SESSION_NLS_LANGUAGE.match(sql)
+    if m:
+        return _nls_language_settings(m)
     m = _ALTER_SESSION_NLS_TIMESTAMP_FORMAT.match(sql)
     if m:
         return _nls_timestamp_format_settings(
@@ -20484,6 +20629,7 @@ _INSTALLATION_DIGEST: Final = hashlib.sha256(
             _ROWID_TYPE_DDL,
             _ORACLE_CALENDAR_DDL,
             _DATE_ARITHMETIC_DDL,
+            _DATE_LANGUAGES_DDL,
             _HELPER_FUNCTIONS_DDL,
             _ORAFCE_HELPERS_DDL,
             _UTL_RAW_DDL,
@@ -20983,6 +21129,7 @@ class PostgresBackend:
             # (#1617), DBMS_OUTPUT.GET_LINES's collection type (#1411) and PL/SQL's
             # SQLCODE and SQLERRM (#2429).
             for part, ddl in (
+                ('date languages', _DATE_LANGUAGES_DDL),
                 ('helpers', _HELPER_FUNCTIONS_DDL),
                 ('orafce helpers', _ORAFCE_HELPERS_DDL),
                 ('utl_raw', _UTL_RAW_DDL + _UTL_RAW_MORE_DDL),
