@@ -6510,8 +6510,9 @@ def test_helper_functions_ddl_defines_the_scalar_helpers() -> None:
     # of a date or interval, with TM refused in a date's format by
     # sys.ora_date_tm and to_char(interval, text) (#3072), and a number's
     # EEEE, X and overflow: sys.ora_to_char_sci, sys.ora_to_char_hex and
-    # sys.ora_number_overflow (#3073).
-    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 449
+    # sys.ora_number_overflow (#3073), and the date languages' names:
+    # sys.ora_date_format and sys.ora_tstz_wall (#3073).
+    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 451
     # HEXTORAW / RAWTOHEX are orafce's (#800).
     assert 'FUNCTION hextoraw(' not in _HELPER_FUNCTIONS_DDL
     assert 'FUNCTION rawtohex(' not in _HELPER_FUNCTIONS_DDL
@@ -17907,6 +17908,231 @@ def test_to_char_number_elements_are_oracles() -> None:
                 backend.execute(f'SELECT {bad} FROM dual')
             backend.rollback()
             assert raised.value.ora_code == code, bad
+    finally:
+        backend.rollback()
+        backend.close()
+
+
+def test_to_char_in_a_date_language_is_oracles() -> None:
+    # #3073, each value as 23ai gives it. TO_CHAR writes a month's and a
+    # day's names, AM / PM and AD / BC in its NLS_DATE_LANGUAGE, the third
+    # argument's or the session's, in the case the element is spelled in,
+    # names padded to the language's width outside FM. DL and DS are
+    # AMERICA's formats, DL in the language's names. A language Oracle
+    # doesn't have is ORA-12702 in TO_CHAR and ORA-12705 in an ALTER SESSION.
+    from seerdb.server.backend import BackendError
+
+    values = (
+        ("DATE '-0044-03-15'", 'DS', 'AMERICAN', '3/15/44'),
+        (
+            "DATE '1582-10-04'",
+            'Day Month DD YYYY',
+            'AMERICAN',
+            'Thursday  October   04 1582',
+        ),
+        ("TIMESTAMP '2024-05-02 09:30:00'", 'FMDy, FMMon', 'ARABIC', 'الخميس, مايو  '),
+        (
+            "TIMESTAMP '2023-12-31 23:59:00'",
+            'FMDay FMMonth',
+            'BRAZILIAN PORTUGUESE',
+            'Domingo Dezembro ',
+        ),
+        (
+            "TIMESTAMP '2024-09-07 00:00:00'",
+            'FMDay FMMonth',
+            'CZECH',
+            'Sobota Září    ',
+        ),
+        (
+            "DATE '-0044-03-15'",
+            'AD BC A.D. b.c. Ad',
+            'DUTCH',
+            'V.CHR. V.CHR. V.CHR. v.Chr. V.chr.',
+        ),
+        (
+            "TIMESTAMP '2023-12-31 23:59:00'",
+            'DL',
+            'FINNISH',
+            'Sunnuntai, Joulukuu 31, 2023',
+        ),
+        (
+            "TIMESTAMP '2024-05-02 09:30:00'",
+            'day month',
+            'FRENCH',
+            'jeudi    mai      ',
+        ),
+        ("TIMESTAMP '2024-05-02 09:30:00'", 'Dy Mon', 'FRENCH', 'Jeu. Mai  '),
+        (
+            "TIMESTAMP '2024-02-25 12:00:00'",
+            'dAY mONTH',
+            'FRENCH',
+            'dimanche février  ',
+        ),
+        (
+            "TIMESTAMP '2024-05-02 09:30:00'",
+            'Day Month DD YYYY',
+            'GERMAN',
+            'Donnerstag Mai       02 2024',
+        ),
+        ("TIMESTAMP '2024-05-02 09:30:00'", 'DL', 'GERMAN', 'Donnerstag, Mai 02, 2024'),
+        (
+            "TIMESTAMP '2023-12-31 23:59:00'",
+            'DAY MONTH',
+            'GERMAN',
+            'SONNTAG    DEZEMBER ',
+        ),
+        (
+            "TIMESTAMP '2024-02-25 12:00:00'",
+            'AM PM A.M. p.m. Am',
+            'GREEK',
+            'ΜΜ ΜΜ ΜΜ μμ Μμ',
+        ),
+        (
+            "DATE '-0044-03-15'",
+            'AD BC A.D. b.c. Ad',
+            'HEBREW',
+            'לפנה"ס לפנה"ס לפנה"ס לפנה"ס לפנה"ס',
+        ),
+        ("TIMESTAMP '2024-05-02 09:30:00'", 'Mon.', 'ITALIAN', 'Mag.'),
+        (
+            "TIMESTAMP '2024-05-02 09:30:00'",
+            'AM PM A.M. p.m. Am',
+            'JAPANESE',
+            '午前 午前 午前 午前 午前',
+        ),
+        (
+            "TIMESTAMP '2024-05-02 09:30:00'",
+            'DD-MON-YYYY HH24:MI',
+            'JAPANESE',
+            '02-5月 -2024 09:30',
+        ),
+        (
+            "TIMESTAMP '2024-02-25 12:00:00'",
+            'Day Month DD YYYY',
+            'KOREAN',
+            '일요일 2월  25 2024',
+        ),
+        (
+            "TIMESTAMP '2024-09-07 00:00:00'",
+            '"Month" Month',
+            'POLISH',
+            'Month Wrzesień   ',
+        ),
+        ("TIMESTAMP '2024-09-07 00:00:00'", 'DY MON', 'RUSSIAN', 'СБ СЕН'),
+        ("TIMESTAMP '2024-09-07 00:00:00'", 'dy mon', 'RUSSIAN', 'сб сен'),
+        (
+            "DATE '1582-10-04'",
+            'Day Month DD YYYY',
+            'SPANISH',
+            'Jueves    Octubre    04 1582',
+        ),
+        ("TIMESTAMP '2023-12-31 23:59:00'", 'Dy Mon', 'TURKISH', 'Paz Ara'),
+    )
+    month = "TO_CHAR(DATE '2024-05-02', 'Month'{})"
+    stamp = "TIMESTAMP '2024-05-02 14:05:06.123456'"
+    zoned = "TIMESTAMP '2024-05-02 23:30:00 +05:00'"
+    nls = (
+        (month.format(", 'NLS_DATE_LANGUAGE=german'"), 'Mai      '),
+        (month.format(", 'nls_date_language = ''german'''"), 'Mai      '),
+        (month.format(", 'NLS_DATE_LANGUAGE=''BRAZILIAN PORTUGUESE'''"), 'Maio     '),
+        (month.format(", 'NLS_LANGUAGE=FRENCH'"), 'May      '),
+        (
+            f"TO_CHAR({stamp}, 'Day DD Mon YYYY HH:MI:SS.FF3 AM', "
+            "'NLS_DATE_LANGUAGE=SPANISH')",
+            'Jueves    02 May 2024 02:05:06.123 PM',
+        ),
+        (
+            f"TO_CHAR({zoned}, 'Dy DD Mon HH24:MI TZH:TZM', 'NLS_DATE_LANGUAGE=FRENCH')",
+            'Jeu. 02 Mai   23:30 +05:00',
+        ),
+    )
+    # The session's language, set by NLS_DATE_LANGUAGE or by NLS_LANGUAGE,
+    # in each place a date becomes text.
+    french = (
+        (
+            f"TO_CHAR({stamp}, 'Day DD Mon YYYY HH:MI:SS.FF3 AM')",
+            'Jeudi    02 Mai   2024 02:05:06.123 PM',
+        ),
+        (
+            f"TO_CHAR({zoned}, 'Dy DD Mon HH24:MI TZH:TZM')",
+            'Jeu. 02 Mai   23:30 +05:00',
+        ),
+        (
+            "TO_CHAR(TIMESTAMP '1500-03-01 10:00:00', 'Day DDD Month')",
+            'Dimanche 061 Mars     ',
+        ),
+        (month.format(", 'NLS_DATE_LANGUAGE=GERMAN'"), 'Mai      '),
+        (month.format(", 'NLS_DATE_LANGUAGE=AMERICAN'"), 'May      '),
+        (month.format(", 'NLS_NUMERIC_CHARACTERS='',.'''"), 'Mai      '),
+        (
+            "TO_CHAR(DATE '2024-05-02', 'fmDay ddth \"de\" fmmonth')",
+            'Jeudi 2nd de mai      ',
+        ),
+        (
+            "CAST(TIMESTAMP '2024-05-02 14:05:06' AS VARCHAR2(40))",
+            '02-MAI  -24 02.05.06.000000000 PM',
+        ),
+    )
+    assert _translate_admin("ALTER SESSION SET NLS_DATE_LANGUAGE = 'french'") == (
+        "SET seerdb.nls_date_language = 'FRENCH'"
+    )
+    assert _translate_admin('ALTER SESSION SET NLS_LANGUAGE = italian') == (
+        "SET seerdb.nls_date_language = 'ITALIAN'; SET seerdb.nls_language = 'ITALIAN'"
+    )
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('pyo')
+
+        def one(expression: str) -> object:
+            return backend.execute(f'SELECT {expression} FROM dual').rows[0][0]
+
+        def session(parameter: str) -> object:
+            return one(
+                '(SELECT value FROM nls_session_parameters '
+                f"WHERE parameter = '{parameter}')"
+            )
+
+        for value, fmt, language, expected in values:
+            expression = (
+                f"TO_CHAR({value}, '{fmt.replace(chr(39), chr(39) * 2)}', "
+                f"'NLS_DATE_LANGUAGE=''{language}''')"
+            )
+            assert one(expression) == expected, expression
+        for expression, expected in nls:
+            assert one(expression) == expected, expression
+        for bad in (
+            "'NLS_DATE_LANGUAGE=KLINGON'",
+            "'NLS_DATE_LANGUAGE=BRAZILIAN PORTUGUESE'",
+            "'NLS_DATE_LANGUAGE=GERMAN NLS_LANGUAGE=FRENCH'",
+            "'NLS_LANGUAGE=FRENCH NLS_DATE_LANGUAGE=GERMAN'",
+        ):
+            with pytest.raises(BackendError) as raised:
+                one(month.format(', ' + bad))
+            backend.rollback()
+            assert raised.value.ora_code == 12702, bad
+
+        assert session('NLS_DATE_LANGUAGE') == 'AMERICAN'
+        backend.execute('ALTER SESSION SET NLS_DATE_LANGUAGE = FRENCH')
+        assert session('NLS_DATE_LANGUAGE') == 'FRENCH'
+        assert session('NLS_LANGUAGE') == 'AMERICAN'
+        for expression, expected in french:
+            assert one(expression) == expected, expression
+        backend.execute("ALTER SESSION SET NLS_DATE_FORMAT = 'FMDay DD Month YYYY'")
+        assert one("DATE '2024-05-02' || ''") == 'Jeudi 2 Mai 2024'
+        assert one("TO_CHAR(DATE '2024-05-02')") == 'Jeudi 2 Mai 2024'
+        backend.execute("ALTER SESSION SET NLS_DATE_LANGUAGE = 'Japanese'")
+        assert one("DATE '2024-05-02' || ''") == '木曜日 2 5月 2024'
+        with pytest.raises(BackendError) as raised:
+            backend.execute('ALTER SESSION SET NLS_DATE_LANGUAGE = KLINGON')
+        assert raised.value.ora_code == 12705
+        backend.rollback()
+        assert session('NLS_DATE_LANGUAGE') == 'JAPANESE'
+        backend.execute('ALTER SESSION SET NLS_LANGUAGE = ITALIAN')
+        assert session('NLS_LANGUAGE') == 'ITALIAN'
+        assert session('NLS_DATE_LANGUAGE') == 'ITALIAN'
+        assert one("TO_CHAR(DATE '2024-05-02', 'Month')") == 'Maggio   '
+        backend.execute('ALTER SESSION SET NLS_LANGUAGE = AMERICAN')
+        assert one("TO_CHAR(DATE '2024-05-02', 'Month')") == 'May      '
     finally:
         backend.rollback()
         backend.close()

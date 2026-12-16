@@ -1513,10 +1513,17 @@ The PostgreSQL backend does not reproduce all of Oracle. The main limits:
   ([#3065](https://github.com/seerdb/seerdb/issues/3065)). A format with an
   element the Mirror doesn't read itself, such as `DY`, `IW`, `Q` or `FF`, is
   left to PostgreSQL's reading, which takes much that Oracle refuses.
-- **`TO_CHAR` in another language.** A third argument's
-  `NLS_NUMERIC_CHARACTERS` and currencies are Oracle's, but its
-  `NLS_DATE_LANGUAGE` is accepted and not applied: month and day names are
-  English ([#3073](https://github.com/seerdb/seerdb/issues/3073)).
+- **Date languages.** `TO_CHAR` and a date made text write month and day
+  names, AM / PM and AD / BC in the `NLS_DATE_LANGUAGE` of the third
+  argument or the session, all 84 of 23ai's languages with 23ai's names
+  ([#3073](https://github.com/seerdb/seerdb/issues/3073)). 11.2 has 63 of
+  them, and a few of its names differ from 23ai's, mostly in case after a
+  period (`N.Chr.` against `N.chr.`). `TO_DATE` reads only English names and
+  takes no language argument
+  ([#3081](https://github.com/seerdb/seerdb/issues/3081)). `ALTER SESSION SET
+  NLS_LANGUAGE` sets the date language alone, leaving messages and
+  `NLS_SORT` as they were. An `ALTER SESSION` that sets a language together
+  with another parameter is accepted and does nothing.
 - **`TO_CHAR`'s `V`, and a negative number rounded to zero.** A number
   format's `EEEE`, `X`, `B`, a currency between digits, and a number too
   wide for its format are Oracle's
