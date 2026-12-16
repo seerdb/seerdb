@@ -13673,6 +13673,41 @@ def _column_text_width(data_type: str, data_length: int) -> int | None:
     return _TYPE_TEXT_WIDTH.get(plain)
 
 
+_FromTables = list[tuple[str | None, str, str | None]]
+
+
+@_kept_per_text
+def _query_blocks(sql: str) -> list[tuple[int, int, _FromTables]]:
+    """Each parenthesized query in `sql`, `(SELECT ...)`, as the first and
+    last of its spans in _bind_spans(sql) and its own FROM tables, innermost
+    first (#3084)."""
+    spans = _bind_spans(sql)
+    sig = [i for i, span in enumerate(spans) if span[0] not in ('space', 'comment')]
+    opens: list[int] = []
+    found: list[tuple[int, int, _FromTables]] = []
+    for k, at in enumerate(sig):
+        if spans[at][1] == '(':
+            opens.append(k)
+        elif spans[at][1] == ')' and opens:
+            open_at = opens.pop()
+            if open_at + 1 < k and spans[sig[open_at + 1]][1].upper() == 'SELECT':
+                inner = ''.join(span[1] for span in spans[sig[open_at + 1] : at])
+                found.append((sig[open_at], at, _from_tables(inner)))
+    found.sort(key=lambda block: block[1] - block[0])
+    return found
+
+
+def _tables_at(sql: str, at: int) -> list[_FromTables]:
+    """The FROM tables a name at span `at` of `sql` may be a column of, the
+    innermost query block's first and the whole statement's last (#3084).
+    A block's own parentheses are in it: a subquery operand is read
+    against its own FROM."""
+    nested = [
+        tables for first, last, tables in _query_blocks(sql) if first <= at <= last
+    ]
+    return [*nested, _from_tables(sql)]
+
+
 def _from_tables(sql: str) -> list[tuple[str | None, str, str | None]]:
     """A query's FROM tables as (schema, table, alias), lower-cased: comma
     separated or joined; none for a subquery among them (#2147)."""
@@ -23599,7 +23634,6 @@ class PostgresBackend:
             elif text(k) == ')' and opens:
                 closes[opens.pop()] = k
         out = [span[1] for span in spans]
-        tables: list[tuple[str | None, str, str | None]] | None = None
         changed = False
         for k in range(len(sig) - 1):
             if text(k).upper() != 'TO_CHAR' or text(k + 1) != '(' or text(k - 1) == '.':
@@ -23615,21 +23649,20 @@ class PostgresBackend:
                     break
             if comma is None or comma == k + 2:
                 continue
-            if tables is None:
-                tables = _from_tables(sql)
-            # A column at its declared precisions, as TO_CHAR(c) writes it;
-            # anything else at those its operands give it.
+            # A column at its declared precisions, as TO_CHAR(c) writes it,
+            # looked for in its own query block first (#3084); anything else
+            # at those its operands give it.
             parts = [text(j) for j in range(k + 2, comma, 2)]
             column = all(
                 spans[sig[j]][0] in ('word', 'identifier')
                 for j in range(k + 2, comma, 2)
             ) and all(text(j) == '.' for j in range(k + 3, comma, 2))
             computed = (
-                self._datetime_text_call(self._concatenated_column(tables, parts))
-                if column and tables
+                self._datetime_text_call(self._column_at(sql, sig[k + 2], parts))
+                if column
                 else self._computed_text(
                     ''.join(span[1] for span in spans[sig[k + 2] : sig[comma - 1] + 1]),
-                    tables,
+                    _tables_at(sql, sig[k + 2])[0],
                 )
             )
             if computed is None or computed[0] not in (
@@ -23664,12 +23697,11 @@ class PostgresBackend:
             sql = self._interval_formats(sql)
         # A literal, SYSDATE, TO_DATE or CAST says its own type.
         wraps = list(_typed_datetime_operands(sql))
-        operands = _converted_columns(sql)
-        tables = _from_tables(sql) if operands else []
-        for first, last, parts in operands if tables else []:
-            converted = self._datetime_text_call(
-                self._concatenated_column(tables, parts)
-            )
+        # A name is looked for in its own query block's FROM first, then in
+        # each enclosing one's: a column in a scalar subquery is that
+        # subquery's (#3084).
+        for first, last, parts in _converted_columns(sql):
+            converted = self._datetime_text_call(self._column_at(sql, first, parts))
             if converted is not None:
                 wraps.append((first, last, *converted))
         spans = _bind_spans(sql)
@@ -23681,7 +23713,7 @@ class PostgresBackend:
                 continue
             computed = self._computed_text(
                 ''.join(span[1] for span in spans[first : last + 1]),
-                tables or _from_tables(sql),
+                _tables_at(sql, first)[0],
             )
             if computed is not None:
                 wraps.append((first, last, *computed))
@@ -23860,24 +23892,20 @@ class PostgresBackend:
         found = _formatted_datetimes(sql)
         if not found:
             return sql
-        tables = _from_tables(sql)
         spans = _bind_spans(sql)
         out = [span[1] for span in spans]
         changed = False
         for name, close, value in found:
             converted = _typed_datetime_value(value)
+            # A column is looked for in its own query block first (#3084).
             if converted is None and re.fullmatch(
                 r'(?:"[^"]+"|[\w$#]+)(?:\s*\.\s*(?:"[^"]+"|[\w$#]+)){0,2}', value
             ):
                 converted = self._datetime_text_call(
-                    self._concatenated_column(
-                        tables, [p.strip() for p in value.split('.')]
-                    )
-                    if tables
-                    else None
+                    self._column_at(sql, name, [p.strip() for p in value.split('.')])
                 )
             if converted is None:
-                computed = self._computed_datetime(value, tables)
+                computed = self._computed_datetime(value, _tables_at(sql, name)[0])
                 if computed is not None:
                     (precision, zones) = computed
                     zone = next(iter(zones)) if len(zones) == 1 else None
@@ -23996,6 +24024,16 @@ class PostgresBackend:
             columns = self._relation_columns(f'{schema}.{table}' if schema else table)
             found.extend(c for c in (columns or {}).values() if c.name == name)
         return found[0] if len(found) == 1 else None
+
+    def _column_at(self, sql: str, at: int, parts: list[str]) -> _TableColumn | None:
+        # The column `parts` at span `at` of `sql` names: its own query
+        # block's, else an enclosing one's, as a correlated subquery reads
+        # it (#3084).
+        for tables in _tables_at(sql, at):
+            column = self._concatenated_column(tables, parts) if tables else None
+            if column is not None:
+                return column
+        return None
 
     def _oson_layout(self, name: str) -> tuple[list[str], frozenset[int]] | None:
         # A relation's columns, in order, and which of them are OSON (#1706),
