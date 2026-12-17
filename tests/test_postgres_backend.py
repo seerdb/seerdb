@@ -3292,6 +3292,77 @@ def test_a_computed_datetime_made_text_follows_the_nls_formats() -> None:
         backend.close()
 
 
+def test_a_datetime_in_a_scalar_subquery_made_text_follows_the_nls_formats() -> None:
+    # A column made text inside a scalar subquery was looked for in the
+    # outer statement's FROM, here dual, and came out as PostgreSQL's text
+    # (#3084). It is its own query block's column first, then an enclosing
+    # one's, as a correlated subquery reads it. 23ai's and 11.2's values;
+    # u3084's s is text, where t3084's is a TIMESTAMP(3).
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('PYO')
+        backend.open_session({})
+        backend.execute(
+            'CREATE TABLE t3084 (id NUMBER, d DATE, s TIMESTAMP(3), '
+            'a INTERVAL DAY TO SECOND, b INTERVAL YEAR TO MONTH)'
+        )
+        backend.execute(
+            'CREATE TABLE u3084 (id NUMBER, s VARCHAR2(20), '
+            'a INTERVAL DAY(4) TO SECOND(1))'
+        )
+        try:
+            backend.execute(
+                "INSERT INTO t3084 VALUES (1, DATE '2024-05-02', "
+                "TIMESTAMP '2024-05-02 10:11:12.345', INTERVAL '3' DAY, "
+                "INTERVAL '1-2' YEAR TO MONTH)"
+            )
+            backend.execute(
+                "INSERT INTO u3084 VALUES (1, 'text', "
+                "INTERVAL '5 06:07:08.9' DAY TO SECOND)"
+            )
+            stamp = '02-MAY-24 10.11.12.345 AM'
+            for sql, shown in (
+                ("SELECT (SELECT s || '' FROM t3084) FROM dual", stamp),
+                ("SELECT (SELECT a || '' FROM t3084) FROM dual", '+03 00:00:00.000000'),
+                ("SELECT (SELECT b || '' FROM t3084) FROM dual", '+01-02'),
+                (
+                    'SELECT (SELECT TO_CHAR(a) FROM t3084) FROM dual',
+                    '+03 00:00:00.000000',
+                ),
+                (
+                    "SELECT (SELECT TO_CHAR(a, 'DD') FROM t3084) FROM dual",
+                    '+03 00:00:00.000000',
+                ),
+                (
+                    "SELECT (SELECT TO_CHAR(s, 'HH24:MI:SS.FF') FROM t3084) FROM dual",
+                    '10:11:12.345',
+                ),
+                ("SELECT (SELECT CONCAT(s, '|') FROM t3084) FROM dual", stamp + '|'),
+                ('SELECT (SELECT CAST(s AS VARCHAR2(40)) FROM t3084) FROM dual', stamp),
+                (
+                    "SELECT (SELECT t3084.s || '/' || u.a FROM u3084 u "
+                    'WHERE u.id = t3084.id) FROM t3084',
+                    stamp + '/+0005 06:07:08.9',
+                ),
+                (
+                    "SELECT (SELECT s || '' FROM u3084) || '/' || s FROM t3084",
+                    'text/' + stamp,
+                ),
+            ):
+                assert backend.execute(sql).rows == [(shown,)], sql
+            rows = backend.execute(
+                "SELECT id FROM t3084 WHERE (SELECT a || '' FROM u3084) = "
+                "'+0005 06:07:08.9'"
+            ).rows
+            assert [int(row[0]) for row in rows] == [1]
+        finally:
+            backend.rollback()
+            backend.execute('DROP TABLE t3084')
+            backend.execute('DROP TABLE u3084')
+    finally:
+        backend.close()
+
+
 def test_translate_admin_sets_the_session_time_zone_without_inverting_it() -> None:
     # A 12.1+ client sends ALTER SESSION SET TIME_ZONE at login. PostgreSQL reads
     # a bare offset as POSIX and INVERTS it (`SET TIME ZONE '+05:30'` runs at
