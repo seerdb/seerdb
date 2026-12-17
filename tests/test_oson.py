@@ -101,6 +101,41 @@ class TestOsonDecode(unittest.TestCase):
                 got = _norm(decode_oson(bytes.fromhex(hexstr)))
                 self.assertEqual(got, json.loads(doc))
 
+    def test_a_tree_without_the_0x2000_flag(self):
+        # Captured from 23ai 23.26.4 (gvenzl/oracle-free:23-slim), which
+        # writes an array or object that JSON_QUERY or dot notation takes out
+        # of a JSON column with flags 0x1106, without 0x2000, and keeps the
+        # document's field names. A scalar image is the one with 0x0010; these
+        # were read as scalars and refused.
+        for select, hexstr, expected in (
+            (
+                "json_query(doc, '$.employees')",
+                'ff4a5a01110601000a0000001b000016000009656d706c6f79656573c003'
+                '0008000d0015044a6f686e074d617474686577054a616d6573',
+                ['John', 'Matthew', 'James'],
+            ),
+            (
+                "json_query(doc, '$.employees')",
+                'ff4a5a0111060500280000003a0000163042e6e90000000a00190014001e'
+                '09656d706c6f7965657309656d706c6f79656531046e616d650463697479'
+                '09656d706c6f79656532c0020006001e840102000b8402040300130018044a'
+                '6f686e0544656c6869840105002384020403002b0033074d617474686577'
+                '064d756d626169',
+                [
+                    {'employee1': {'name': 'John', 'city': 'Delhi'}},
+                    {'employee2': {'name': 'Matthew', 'city': 'Mumbai'}},
+                ],
+            ),
+            (
+                't.doc.employee',
+                'ff4a5a01110602000e0000000a000021e60000000908656d706c6f796565'
+                '046e616d658401020005044a6f686e',
+                {'name': 'John'},
+            ),
+        ):
+            with self.subTest(select=select, expected=expected):
+                self.assertEqual(decode_oson(bytes.fromhex(hexstr)), expected)
+
     def test_bad_magic_raises(self):
         with self.assertRaises(OsonError):
             decode_oson(b'\x00\x01\x02\x03\x04\x05')
@@ -521,8 +556,9 @@ class TestDecodeOsonLarge(unittest.TestCase):
 
     def test_ub4_string_node_0x38(self):
         # 0x38 = string with a ub4 length prefix (used for values >64 KiB);
-        # exercised here as a bare scalar with a short body.
-        Resp = bytes.fromhex('ff4a5a010000000a380000000568656c6c6f')
+        # exercised here as a bare scalar with a short body, under the flags
+        # every scalar image a server or python-oracledb writes has, 0x0016.
+        Resp = bytes.fromhex('ff4a5a010016000a380000000568656c6c6f')
         self.assertEqual(decode_oson(Resp), 'hello')
 
     def test_ub4_tree_size_count_and_offsets(self):

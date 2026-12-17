@@ -11131,6 +11131,23 @@ class JSONIntegration(_IntegrationBase):
         got = self._roundtrip('{"a":{"b":[true,false,null],"s":"x"}}')
         self.assertEqual(got, {'a': {'b': [True, False, None], 's': 'x'}})
 
+    def test_a_value_taken_out_of_a_document(self):
+        # An array or object that JSON_QUERY or dot notation takes out of a
+        # JSON column, and a scalar. 23ai 23.26.4 writes the first two without
+        # the 0x2000 flag, which was read as a bare scalar and refused
+        # ("truncated or malformed OSON image").
+        self._setup_json()
+        self._roundtrip('{"e":["John","Matthew"],"o":{"name":"John","age":30}}')
+        for select, expected in (
+            ("JSON_QUERY(doc, '$.e')", ['John', 'Matthew']),
+            ("JSON_QUERY(doc, '$.o')", {'name': 'John', 'age': 30}),
+            ('t.doc.e', ['John', 'Matthew']),
+            ('t.doc.o', {'name': 'John', 'age': 30}),
+            ('t.doc.o.name', 'John'),
+        ):
+            self.cur.execute(f'SELECT {select} FROM {self.TABLE} t')
+            self.assertEqual(self.cur.fetchone()[0], expected, select)
+
     def test_top_level_array(self):
         self._setup_json()
         self.assertEqual(

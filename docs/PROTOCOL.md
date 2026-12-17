@@ -5958,8 +5958,13 @@ server, each with known content. An OSON image is:
 magic "FF 4A 5A" | version (1) | flags (ub2) | body
 ```
 
-`flags & 0x2000` marks a **tree** image (object/array). Otherwise the body is a
-single **bare scalar**: `reserved(ub1) | value_size(ub1) | <scalar node>`.
+`flags & 0x0010` marks a **bare scalar** image, whose body is a single scalar:
+`reserved(ub1) | value_size(ub1) | <scalar node>`. Every scalar image a server
+or python-oracledb writes has flags `0x0016`. Without `0x0010` the image is a
+**tree** (object/array). Most tree images also set `0x2000`, but that is not
+the mark: 23ai 23.26.4 writes an array or object that JSON_QUERY or dot
+notation takes out of a JSON column with flags `0x1106`, without it, and keeps
+the whole document's field names in the image.
 
 A tree body is:
 
@@ -5971,8 +5976,10 @@ fnames_seg                          field names, each <len(ub1)><utf8 bytes>
 tree_seg                            the node tree, root node at offset 0
 ```
 
-`tree_seg_size` is **`ub4`** (not `ub2`) when the header flag `0x1000` is set —
-i.e. the tree segment exceeds 64 KiB (#88). `fnames_seg_size` stays `ub2`.
+`tree_seg_size` is **`ub4`** (not `ub2`) when the header flag `0x1000` is set.
+A tree segment past 64 KiB needs it (#88), but a server sets it on small images
+too: 23ai sends a 27-byte array with flags `0x3006`. `fnames_seg_size` stays
+`ub2`.
 
 A field id is 1-based: `offset_array[id - 1]` locates the field's name in
 `fnames_seg`.
