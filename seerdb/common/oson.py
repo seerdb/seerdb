@@ -85,7 +85,11 @@ _EXT_SCALAR = {
 }
 
 # Image flags (header ub2).
-_FLAG_TREE = 0x2000  # container image (object/array) vs bare scalar
+_FLAG_SCALAR = 0x0010  # a bare scalar image, not a tree of containers. Every
+# scalar image a server sends has it (flags 0x0016), and no tree image does.
+# 0x2000 is not the mark: most tree images set it, but 23ai 23.26.4 clears it
+# on an array or object that JSON_QUERY or dot notation takes out of a
+# document (flags 0x1106), which was read as a scalar and refused.
 _FLAG_REL_OFFSETS = 0x01  # container value-offsets are relative to the
 # container's own offset, not absolute in the tree
 # segment. A `store as (compress high)` JSON column
@@ -97,8 +101,8 @@ _FLAG_UB2_OFFSETS = 0x04  # container value-offsets are ub2; else ub4 (#69).
 _FLAG_UB2_FNAMES = 0x0400  # num_fnames is ub2 (object with > 255 field names);
 # else ub1 (#69). A container node tag with the
 # 0x08 bit then also has a ub2 count + ub2 field-ids.
-_FLAG_UB4_TREE_SIZE = 0x1000  # tree-segment size is ub4, not ub2 (tree > 64 KiB);
-# set on large documents (#88).
+_FLAG_UB4_TREE_SIZE = 0x1000  # tree-segment size is ub4, not ub2: needed past
+# 64 KiB (#88), and set by the server on small images too.
 _FLAG_UB4_FNAMES_SIZE = 0x0800  # field-name segment size (and its offset array)
 # are ub4, not ub2.
 # Image versions. Version 3 adds a second field-name segment for names longer
@@ -510,7 +514,7 @@ def _decode_image(data: bytes) -> object:
     # Container value-offsets are ub2 when the compact flag is set, else ub4.
     off_size = 2 if (flags & _FLAG_UB2_OFFSETS) else 4
     relative = bool(flags & _FLAG_REL_OFFSETS)
-    if not (flags & _FLAG_TREE):
+    if flags & _FLAG_SCALAR:
         # Bare scalar image: reserved(ub1), value_size(ub1), scalar node.
         size = data[pos + 1]
         seg = data[pos + 2 : pos + 2 + size]
