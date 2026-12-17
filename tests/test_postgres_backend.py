@@ -6578,8 +6578,9 @@ def test_helper_functions_ddl_defines_the_scalar_helpers() -> None:
     # character type: sys.ora_cast_fits and eight sys.ora_cast_text (#3069),
     # and TO_CHAR's third argument and currency elements: sys.ora_nls_numeric,
     # sys.ora_to_char_number, five three-argument to_char of a number and four
-    # of a date or interval, with TM refused in a date's format by
-    # sys.ora_date_tm and to_char(interval, text) (#3072), and a number's
+    # of a date or interval, with a date's format checked by
+    # sys.ora_date_checked (#3085; sys.ora_date_tm, for TM alone, before) and
+    # to_char(interval, text) (#3072), and a number's
     # EEEE, X and overflow: sys.ora_to_char_sci, sys.ora_to_char_hex and
     # sys.ora_number_overflow (#3073), and the date languages' names:
     # sys.ora_date_format and sys.ora_tstz_wall (#3073); an interval's
@@ -18292,6 +18293,124 @@ def test_to_char_of_an_interval_ignores_its_format() -> None:
     finally:
         backend.rollback()
         backend.execute('DROP TABLE IF EXISTS t_3082')
+        backend.close()
+
+
+def test_a_date_format_with_an_unknown_element_is_refused() -> None:
+    # #3085, each value as 23ai and 11.2 give it. Outside quoted text a date
+    # format is its elements, ASCII punctuation and white space: anything
+    # else -- a digit, a letter no element starts with, a suffix on a name,
+    # a suffix alone -- is ORA-01821, and E or EE, an era, ORA-01822 after
+    # that. An interval's format is checked for its elements alone.
+    from seerdb.server.backend import BackendError
+
+    d = "DATE '2024-05-02'"
+    t = "TIMESTAMP '2024-05-02 10:11:12.345'"
+    z = "TIMESTAMP '2024-05-02 10:11:12.345 +02:00'"
+    i = "INTERVAL '3' DAY"
+    values = (
+        (f"TO_CHAR({d}, 'YYYY#')", '2024#'),
+        (f"TO_CHAR({d}, 'YYYY_MM')", '2024_05'),
+        (f"TO_CHAR({d}, 'YYYY[MM]')", '2024[05]'),
+        (f"TO_CHAR({d}, 'YYYY\\MM')", '2024\\05'),
+        (f"TO_CHAR({d}, '-/,.;: ')", '-/,.;: '),
+        (f"TO_CHAR({d}, 'YYYY' || CHR(9) || 'MM')", '2024\t05'),
+        (f"TO_CHAR({d}, 'YYYYY')", '20244'),
+        (f"TO_CHAR({d}, 'Y,YYY')", '2,024'),
+        (f"TO_CHAR({d}, 'DDTH')", '02ND'),
+        (f"TO_CHAR({d}, 'AMPM')", 'AMAM'),
+        (f"TO_CHAR({d}, 'A.M.P.M.')", 'A.M.A.M.'),
+        (f"TO_CHAR({d}, 'Month Day')", 'May       Thursday '),
+        (f"TO_CHAR({d}, 'rm')", 'v   '),
+        (f"TO_CHAR({d}, 'J')", '2460433'),
+        (f"TO_CHAR({d}, 'FXYYYY')", '2024'),
+        (f"TO_CHAR({d}, 'fmdd')", '2'),
+        (f"TO_CHAR({d}, 'DS')", '5/2/2024'),
+        (f"TO_CHAR({d}, 'YYYY\"abc')", '2024abc'),
+        (f'TO_CHAR({d}, \'"XYZ 9"\')', 'XYZ 9'),
+        (f'TO_CHAR({t}, \'yyyy-mm-dd"T"hh24\')', '2024-05-02T10'),
+        (f"TO_CHAR({t}, 'HH24MISS')", '101112'),
+        (f"TO_CHAR({t}, 'FF3TH')", '345TH'),
+        (f"TO_CHAR({z}, 'TZH:TZM')", '+02:00'),
+        (f"TO_CHAR({i}, 'E')", '+03 00:00:00'),
+        (f"TO_CHAR({i}, 'TS')", '+03 00:00:00'),
+        (f"TO_CHAR({i}, '#')", '+03 00:00:00'),
+    )
+    refused = (
+        *(
+            (f"TO_CHAR({v}, '{f}')", 1821)
+            for v in (d, t)
+            for f in (
+                'XYZ',
+                'YYYY1',
+                '9999',
+                'HH13',
+                'CCC',
+                'US',
+                'MS',
+                'OF',
+                'TZ',
+                'B',
+                'S',
+                'SP',
+                'TH',
+                'dd sp',
+                'MONTHTH',
+                'YEARTH',
+                'DAYSP',
+                'DYTH',
+                'RMTH',
+                'A.M.TH',
+                'TSTH',
+                'DDSPSP',
+                'DDTHTH',
+                'EZ',
+                'FMXYZ',
+                'é',
+                'YYYY€',
+            )
+        ),
+        (f"TO_CHAR({d}, 'E')", 1822),
+        (f"TO_CHAR({t}, 'EE')", 1822),
+        (f"TO_CHAR({d}, 'Ee')", 1822),
+        (f"TO_CHAR({d}, 'XYZ', 'NLS_DATE_LANGUAGE=GERMAN')", 1821),
+        (f"TO_CHAR({z}, 'XYZ')", 1821),
+        (f"TO_CHAR({z}, 'TZRTH')", 1821),
+        (f"TO_CHAR({i}, 'XYZ')", 1821),
+        (f"TO_CHAR({i}, '9999')", 1821),
+        (f"TO_CHAR({i}, 'MONTHTH')", 1821),
+    )
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('pyo')
+        for expression, expected in values:
+            rows = backend.execute(f'SELECT {expression} FROM dual').rows
+            assert rows == [(expected,)], expression
+        assert backend.execute(
+            f'SELECT TO_CHAR({d}, :1) FROM dual', ['YYYY-MM']
+        ).rows == [('2024-05',)]
+        for sql, params, code in (
+            (f'SELECT TO_CHAR({d}, :1) FROM dual', ['XYZ'], 1821),
+            (f'SELECT TO_CHAR({d}, :1) FROM dual', ['E'], 1822),
+            (f'SELECT TO_CHAR({i}, :1) FROM dual', ['XYZ'], 1821),
+            (
+                f'SELECT TO_CHAR({d}, f) FROM (SELECT '
+                "'YYYY' f FROM dual UNION ALL SELECT 'XYZ' FROM dual) s",
+                [],
+                1821,
+            ),
+        ):
+            with pytest.raises(BackendError) as raised:
+                backend.execute(sql, params)
+            backend.rollback()
+            assert raised.value.ora_code == code, (sql, params)
+        for bad, code in refused:
+            with pytest.raises(BackendError) as raised:
+                backend.execute(f'SELECT {bad} FROM dual')
+            backend.rollback()
+            assert raised.value.ora_code == code, bad
+    finally:
+        backend.rollback()
         backend.close()
 
 

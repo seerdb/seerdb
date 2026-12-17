@@ -617,6 +617,84 @@ _DAY_MICROSECONDS = '86400000000'
 # Julian January, and its last ISO week ends by 1583-01-07.
 _JULIAN_YEAR_END = "'1583-01-08'::timestamp"
 
+# Oracle's datetime format elements, longest first, and the suffixes that
+# follow one (#2607). FX, the format-exact toggle, is copied as it is.
+_DATETIME_ELEMENTS = (
+    'SYYYY',
+    'Y,YYY',
+    'SYEAR',
+    'YEAR',
+    'IYYY',
+    'RRRR',
+    'YYYY',
+    'MONTH',
+    'SSSSS',
+    'A.D.',
+    'B.C.',
+    'A.M.',
+    'P.M.',
+    'HH24',
+    'HH12',
+    'DAY',
+    'DDD',
+    'IYY',
+    'YYY',
+    'MON',
+    'TZD',
+    'TZH',
+    'TZM',
+    'TZR',
+    'SCC',
+    *(f'FF{n}' for n in range(1, 10)),
+    'FF',
+    'HH',
+    'MI',
+    'MM',
+    'SS',
+    'DD',
+    'DY',
+    'IY',
+    'YY',
+    'RR',
+    'WW',
+    'IW',
+    'CC',
+    'RM',
+    'AM',
+    'PM',
+    'AD',
+    'BC',
+    'DL',
+    'DS',
+    'TS',
+    'EE',
+    'D',
+    'I',
+    'Y',
+    'W',
+    'J',
+    'Q',
+    'E',
+    'X',
+)
+_DATETIME_SUFFIXES = ('SPTH', 'THSP', 'SP', 'TH')
+# Those that take no suffix, each a name or a sign rather than a number;
+# DL and DS take one, and ignore it. Measured on 23ai and 11.2 (#3085).
+_DATETIME_NAME_ELEMENTS = frozenset(
+    {'MONTH', 'MON', 'DAY', 'DY', 'YEAR', 'SYEAR', 'AM', 'PM', 'A.M.', 'P.M.'}
+    | {'AD', 'BC', 'A.D.', 'B.C.', 'RM', 'TS', 'X', 'TZR', 'TZD', 'E', 'EE'}
+)
+# One element of a datetime format, with its suffix, or FM or FX, as a
+# PostgreSQL regular expression: its matches, longest first, are the
+# elements Oracle reads (#3085).
+_DATETIME_TOKEN = '(FM|FX|(?:{})(?:{})?|{})'.format(
+    '|'.join(
+        re.escape(e) for e in _DATETIME_ELEMENTS if e not in _DATETIME_NAME_ELEMENTS
+    ),
+    '|'.join(_DATETIME_SUFFIXES),
+    '|'.join(re.escape(e) for e in _DATETIME_ELEMENTS if e in _DATETIME_NAME_ELEMENTS),
+)
+
 
 def _pg_op(left: str, op: str, right: str) -> str:
     # `left op right` by PostgreSQL's own operator, parenthesised: the Mirror's
@@ -1269,15 +1347,26 @@ _HELPER_FUNCTIONS_DDL = (
     'LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT to_char($1, regexp_replace($2, '
     "'(fm)?syyyy', CASE WHEN $1 < '0001-01-01'::timestamp THEN '\"-\"\\1YYYY' "
     "ELSE '\" \"\\1YYYY' END, 'gi')) $$;"
-    # A date's or an interval's TO_CHAR with TM in its format, outside quoted
-    # text: ORA-01821 (#3072), where PostgreSQL's to_char read what it could.
-    # false otherwise, for a CASE to go on.
-    'CREATE OR REPLACE FUNCTION sys.ora_date_tm(f text) RETURNS boolean '
-    'LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog AS $$ BEGIN '
-    "IF regexp_replace(f, '\"[^\"]*\"', '', 'g') ~* 'tm' THEN "
-    "RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    # A date's or an interval's TO_CHAR format, checked as Oracle checks it,
+    # where PostgreSQL's to_char read what it could and copied the rest:
+    # outside quoted text, anything but its elements, ASCII punctuation and
+    # white space is ORA-01821 -- TM (#3072), a digit, a suffix on a name, a
+    # letter no element starts with (#3085). A date's E or EE, the era of a
+    # calendar it has not, is ORA-01822 after that; an interval's format is
+    # read no further. false otherwise, for a CASE to go on. Quoted text may
+    # hold \", as PostgreSQL reads it: a name sys.ora_date_format quotes can
+    # hold a double quote, as Hebrew's do.
+    'CREATE OR REPLACE FUNCTION sys.ora_date_checked(f text, era boolean) '
+    'RETURNS boolean LANGUAGE plpgsql IMMUTABLE STRICT '
+    'SET search_path = pg_catalog AS $$ DECLARE '
+    "s text := regexp_replace(f, '\"(\\\\.|[^\"\\\\])*(\"|$)', '', 'g'); BEGIN "
+    f"IF regexp_replace(s, '{_DATETIME_TOKEN}', '', 'gi') "
+    "~ '[[:alnum:]]|[^\\x01-\\x7f]' THEN RAISE EXCEPTION USING ERRCODE = 'P0001', "
     "MESSAGE = 'ORA-01821: date format not recognized'; END IF; "
-    'RETURN false; END $$;'
+    f"IF era AND EXISTS (SELECT FROM regexp_matches(s, '{_DATETIME_TOKEN}', 'gi') m "
+    "WHERE upper(m[1]) IN ('E', 'EE')) THEN RAISE EXCEPTION USING ERRCODE = 'P0001', "
+    "MESSAGE = 'ORA-01822: era format code is not valid with this calendar'; "
+    'END IF; RETURN false; END $$;'
     # A date format in a date language (#3073): each MONTH, MON, DAY, DY,
     # AM / PM, A.M. / P.M., AD / BC and A.D. / B.C. outside quoted text
     # becomes quoted text, t's name for it in language lang, the session's
@@ -1343,7 +1432,7 @@ _HELPER_FUNCTIONS_DDL = (
     'CREATE OR REPLACE FUNCTION sys.ora_to_char(timestamp, text, integer) '
     'RETURNS text LANGUAGE plpgsql STABLE AS $$ DECLARE f text := sys.ora_date_format($1, $2, NULL); '
     "o text := ''; i integer := 1; j integer; d integer; m text; BEGIN "
-    'PERFORM sys.ora_date_tm(f); '
+    'PERFORM sys.ora_date_checked(f, true); '
     'WHILE i <= length(f) LOOP '
     "IF substr(f, i, 1) = '\"' THEN j := strpos(substr(f, i + 1), '\"'); "
     'IF j = 0 THEN o := o || substr(f, i); EXIT; END IF; '
@@ -1367,13 +1456,13 @@ _HELPER_FUNCTIONS_DDL = (
     'RETURN pg_catalog.to_char($1, o); END $$;'
     # PostgreSQL's to_char(timestamp, text) but for those elements, ahead of
     # it on the search path: a TIMESTAMP's FF at its default precision, 6.
-    # TM is ORA-01821, as sys.ora_date_tm raises it (#3072).
+    # Its format is checked as sys.ora_date_checked checks it (#3072, #3085).
     # Before 1582-10-15 the elements that count days are Oracle's (#2600),
     # and through the rest of 1582, whose days of the year, weeks and ISO
     # weeks were counted from a Julian January. The names are the session's
     # NLS_DATE_LANGUAGE's, as sys.ora_date_format writes them (#3073).
     'CREATE OR REPLACE FUNCTION to_char(timestamp, text) RETURNS text '
-    'LANGUAGE sql STABLE AS $$ SELECT CASE WHEN sys.ora_date_tm($2) THEN NULL '
+    'LANGUAGE sql STABLE AS $$ SELECT CASE WHEN sys.ora_date_checked($2, true) THEN NULL '
     f'WHEN $1 < {_JULIAN_YEAR_END} '
     "AND f ~* '[dijw]' THEN sys.ora_to_char_julian($1, f) WHEN f ~* 'ff|x' "
     'THEN sys.ora_to_char($1, f, 6) ELSE pg_catalog.to_char($1, f) END '
@@ -1393,12 +1482,15 @@ _HELPER_FUNCTIONS_DDL = (
     # A wall clock $1 at offset $2 (seconds) in the format $3, FF as $4 digits:
     # TZR, TZH and TZM the offset's, `+02:00`, `+02` and `00` -- no region
     # survives into the value, so TZR is the offset, as Oracle prints one --
-    # and TZD nothing (#2162). div(), as the Mirror's own / is NUMBER's.
+    # and TZD nothing (#2162). A suffix on TZH or TZM goes with it, which
+    # Oracle takes there (#3085). div(), as the Mirror's own / is NUMBER's.
     'CREATE OR REPLACE FUNCTION sys.ora_zone_text(timestamp, integer, text, integer) '
     'RETURNS text LANGUAGE sql STABLE AS $$ SELECT sys.ora_to_char($1, '
     'regexp_replace(regexp_replace(regexp_replace(regexp_replace($3, '
-    "'TZR', '\"' || z.h || ':' || z.m || '\"', 'gi'), 'TZH', '\"' || z.h || '\"', "
-    "'gi'), 'TZM', '\"' || z.m || '\"', 'gi'), 'TZD', '', 'gi'), $4) FROM (SELECT "
+    "'TZR', '\"' || z.h || ':' || z.m || '\"', 'gi'), "
+    f"'TZH({'|'.join(_DATETIME_SUFFIXES)})?', '\"' || z.h || '\"', 'gi'), "
+    f"'TZM({'|'.join(_DATETIME_SUFFIXES)})?', '\"' || z.m || '\"', 'gi'), "
+    "'TZD', '', 'gi'), $4) FROM (SELECT "
     "CASE WHEN $2 < 0 THEN '-' ELSE '+' END || lpad(div(abs($2), 3600)::text, 2, '0') "
     "AS h, lpad(div(abs($2) % 3600, 60)::text, 2, '0') AS m) z $$;"
     # A TIMESTAMP WITH TIME ZONE's text, in NLS_TIMESTAMP_TZ_FORMAT at its own
@@ -2348,16 +2440,16 @@ _HELPER_FUNCTIONS_DDL = (
         'sys.ora_to_char_number($1, $2, sys.ora_nls_numeric($3)) $$;'
         for pg_type in ('numeric', 'integer', 'bigint', 'double precision', 'real')
     )
-    # An interval's TO_CHAR with a format (#3082): Oracle refuses TM in it
-    # as in a date's, and then ignores it, writing the interval as
-    # TO_CHAR(x) does; a NULL format is NULL. The translation gives
+    # An interval's TO_CHAR with a format (#3082): Oracle checks its elements
+    # as a date's, but for the era (#3085), and then ignores it, writing the
+    # interval as TO_CHAR(x) does; a NULL format is NULL. The translation gives
     # sys.ora_interval_checked that text, made at the interval's own
     # precisions. to_char(interval[, text]) is the rest, a bind's, whose
     # precisions nothing says: a computed interval's, YEAR TO MONTH where
     # the value has months and nothing finer. A bound DAY TO SECOND is
     # DAY(9) TO SECOND(9) on 23ai too.
     + 'CREATE OR REPLACE FUNCTION sys.ora_interval_checked(t text, f text) '
-    'RETURNS text LANGUAGE sql STABLE AS $$ SELECT CASE WHEN sys.ora_date_tm(f) '
+    'RETURNS text LANGUAGE sql STABLE AS $$ SELECT CASE WHEN sys.ora_date_checked(f, false) '
     "OR f = '' THEN NULL WHEN f IS NOT NULL THEN t END $$;"
     'CREATE OR REPLACE FUNCTION sys.ora_interval_checked(t text, f text, n text) '
     'RETURNS text LANGUAGE sql STABLE AS $$ SELECT CASE WHEN '
@@ -3075,13 +3167,13 @@ _HELPER_FUNCTIONS_DDL = (
         'LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT to_jsonb($1) $$;'
         'CREATE OR REPLACE FUNCTION sys.ora_json_scalar(timestamp) RETURNS jsonb '
         "LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT jsonb_build_object('$oracleTimestamp', "
-        """to_char($1, 'YYYY-MM-DD"T"HH24:MI:SS.US')) $$;"""
+        """pg_catalog.to_char($1, 'YYYY-MM-DD"T"HH24:MI:SS.US')) $$;"""
         # A WITH TIME ZONE value as 23ai writes it (#2754): its wall clock with
         # six fractional digits, then its offset, or Z for none. A WITH LOCAL
         # TIME ZONE one, a timestamptz here, at the session's zone.
         'CREATE OR REPLACE FUNCTION sys.ora_json_zoned(timestamp, integer) RETURNS jsonb '
         "LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT jsonb_build_object('$oracleTimestampTZ', "
-        """to_char($1, 'YYYY-MM-DD"T"HH24:MI:SS.US') || CASE WHEN $2 = 0 THEN 'Z' """
+        """pg_catalog.to_char($1, 'YYYY-MM-DD"T"HH24:MI:SS.US') || CASE WHEN $2 = 0 THEN 'Z' """
         "ELSE CASE WHEN $2 < 0 THEN '-' ELSE '+' END || "
         "lpad(div(abs($2), 3600)::text, 2, '0') || ':' || "
         "lpad(div(abs($2) % 3600, 60)::text, 2, '0') END) $$;"
@@ -3093,7 +3185,7 @@ _HELPER_FUNCTIONS_DDL = (
         'sys.ora_json_zoned($1::timestamp, extract(timezone FROM $1)::integer) $$;'
         f'CREATE OR REPLACE FUNCTION sys.ora_json_scalar({_DATE_TYPE}) RETURNS jsonb '
         "LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT jsonb_build_object('$oracleDate', "
-        """to_char($1, 'YYYY-MM-DD"T"HH24:MI:SS')) $$;"""
+        """pg_catalog.to_char($1, 'YYYY-MM-DD"T"HH24:MI:SS')) $$;"""
         f'CREATE OR REPLACE FUNCTION sys.ora_json_scalar({_INTERVALYM_TYPE}) '
         'RETURNS jsonb LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT jsonb_build_object('
         "'$intervalYearMonth', CASE WHEN $1 < interval '0' THEN '-' ELSE '' END || "
@@ -9010,69 +9102,6 @@ def _nls_language_settings(m: re.Match[str]) -> str:
     if m.group(1) is None:
         settings += f"; SET seerdb.nls_language = '{language}'"
     return settings
-
-
-# Oracle's datetime format elements, longest first, and the suffixes that
-# follow one (#2607). FX, the format-exact toggle, is copied as it is.
-_DATETIME_ELEMENTS = (
-    'SYYYY',
-    'Y,YYY',
-    'SYEAR',
-    'YEAR',
-    'IYYY',
-    'RRRR',
-    'YYYY',
-    'MONTH',
-    'SSSSS',
-    'A.D.',
-    'B.C.',
-    'A.M.',
-    'P.M.',
-    'HH24',
-    'HH12',
-    'DAY',
-    'DDD',
-    'IYY',
-    'YYY',
-    'MON',
-    'TZD',
-    'TZH',
-    'TZM',
-    'TZR',
-    'SCC',
-    *(f'FF{n}' for n in range(1, 10)),
-    'FF',
-    'HH',
-    'MI',
-    'MM',
-    'SS',
-    'DD',
-    'DY',
-    'IY',
-    'YY',
-    'RR',
-    'WW',
-    'IW',
-    'CC',
-    'RM',
-    'AM',
-    'PM',
-    'AD',
-    'BC',
-    'DL',
-    'DS',
-    'TS',
-    'EE',
-    'D',
-    'I',
-    'Y',
-    'W',
-    'J',
-    'Q',
-    'E',
-    'X',
-)
-_DATETIME_SUFFIXES = ('SPTH', 'THSP', 'SP', 'TH')
 
 
 def _fm_spans(fmt: str) -> str | None:
