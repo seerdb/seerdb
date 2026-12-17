@@ -1433,6 +1433,12 @@ _HELPER_FUNCTIONS_DDL = (
     # The weekday is Oracle's, from its day number, as before 1582 it differs
     # from PostgreSQL's. DL and DS are AMERICA's formats, which PostgreSQL
     # has not, DL in the language's names; a suffix after either is ignored.
+    # TS is AMERICA's time, HH:MI:SS AM, the hour not filled, its AM the
+    # language's. Under an FM the three turn their fills over: FMDS is
+    # 05/02/2024 (#3089). YEAR spells the year without its sign, in two
+    # halves where its last two digits are 10 or more (TWENTY TEN), SYEAR
+    # with a space or a minus before it; CC is the century without its sign,
+    # SCC with one, and either takes TH (#3089).
     # A number element with SP, SPTH or THSP becomes quoted text too, its
     # value spelt in English whatever the language (#3089), and one with TH
     # takes the suffix in the element's case, which PostgreSQL reads from the
@@ -1447,12 +1453,14 @@ _HELPER_FUNCTIONS_DDL = (
     'CREATE OR REPLACE FUNCTION sys.ora_date_format(t timestamp, f text, lang text) '
     'RETURNS text LANGUAGE plpgsql STABLE AS $$ DECLARE '
     "o text := ''; i integer := 1; j integer; k text; fm boolean := false; "
-    'el text; idx integer; c2 text; cs text; nm text; w integer[]; m text[]; BEGIN '
+    'el text; idx integer; c2 text; cs text; nm text; w integer[]; m text[]; '
+    'y integer; BEGIN '
     'IF lang IS NULL THEN lang := coalesce(nullif(current_setting('
     "'seerdb.nls_date_language', true), ''), 'AMERICAN'); "
     "IF lang = 'AMERICAN' THEN k := pg_catalog.regexp_replace(f, "
     "'\"[^\"]*(\"|$)|month|mon|day|dy|a\\.?m\\.?|p\\.?m\\.?|a\\.?d\\.?|b\\.?c\\.?', '', 'gi'); "
-    "IF k !~* 'd[ls]|sp|th' AND (k !~ '[a-z]' OR k !~ '[A-Z]') THEN RETURN f; END IF; "
+    "IF k !~* 'd[ls]|ts|sp|th|year|cc' AND (k !~ '[a-z]' OR k !~ '[A-Z]') "
+    'THEN RETURN f; END IF; '
     'END IF; END IF; '
     'SELECT widths INTO w FROM sys.ora_date_widths WHERE language = lang; '
     'WHILE i <= pg_catalog.length(f) LOOP '
@@ -1461,14 +1469,37 @@ _HELPER_FUNCTIONS_DDL = (
     'o := o || pg_catalog.substr(f, i, j + 1); i := i + j + 1; CONTINUE; END IF; '
     'k := upper(pg_catalog.substr(f, i, 5)); el := NULL; '
     "IF left(k, 2) = 'FM' THEN fm := true; i := i + 2; CONTINUE; END IF; "
-    f"m := pg_catalog.regexp_match(pg_catalog.substr(f, i, 9), '{_SPELT_TOKEN}', 'i'); "
-    'IF m IS NOT NULL THEN j := pg_catalog.length(m[1]) '
-    '+ coalesce(pg_catalog.length(m[2]), 0); '
-    "IF m[2] IS NULL THEN o := o || CASE WHEN fm THEN 'FM' ELSE '' END "
-    '|| upper(m[1]); fm := false; i := i + j; CONTINUE; END IF; '
+    "IF left(k, 4) = 'YEAR' OR k = 'SYEAR' THEN j := CASE WHEN left(k, 1) = 'S' "
+    'THEN 5 ELSE 4 END; '
+    'y := abs(extract(year FROM t))::integer; '
+    'nm := CASE WHEN y < 100 OR pg_catalog.mod(y, 100) < 10 THEN sys.ora_spell(y, false) '
+    'ELSE sys.ora_spell(div(y, 100)::bigint, false) '
+    "|| ' ' || sys.ora_spell(pg_catalog.mod(y, 100), false) END; "
     "c2 := substring(pg_catalog.substr(f, i + 1, j - 1) FROM '[A-Za-z]'); "
     'cs := CASE WHEN pg_catalog.substr(f, i, 1) = lower(pg_catalog.substr(f, i, 1)) '
     "THEN 'L' WHEN c2 = upper(c2) THEN 'U' ELSE 'I' END; "
+    "o := o || '\"' || CASE WHEN j = 5 THEN CASE WHEN t < '0001-01-01'::timestamp "
+    "THEN '-' ELSE ' ' END ELSE '' END || CASE cs WHEN 'L' THEN lower(nm) "
+    "WHEN 'I' THEN pg_catalog.initcap(nm) ELSE nm END || '\"'; "
+    'fm := false; i := i + j; CONTINUE; END IF; '
+    f"m := pg_catalog.regexp_match(pg_catalog.substr(f, i, 9), '{_SPELT_TOKEN}', 'i'); "
+    'IF m IS NOT NULL THEN j := pg_catalog.length(m[1]) '
+    '+ coalesce(pg_catalog.length(m[2]), 0); '
+    "c2 := substring(pg_catalog.substr(f, i + 1, j - 1) FROM '[A-Za-z]'); "
+    'cs := CASE WHEN pg_catalog.substr(f, i, 1) = lower(pg_catalog.substr(f, i, 1)) '
+    "THEN 'L' WHEN c2 = upper(c2) THEN 'U' ELSE 'I' END; "
+    "IF upper(m[1]) IN ('CC', 'SCC') AND coalesce(upper(m[2]), 'TH') = 'TH' THEN "
+    'y := div(abs(extract(year FROM t))::integer + 99, 100)::integer; '
+    "o := o || '\"' || CASE WHEN upper(m[1]) = 'CC' THEN '' "
+    "WHEN t < '0001-01-01'::timestamp THEN '-' ELSE ' ' END "
+    "|| CASE WHEN fm OR y >= 10 THEN y::text ELSE '0' || y END "
+    "|| CASE WHEN m[2] IS NULL THEN '' ELSE (SELECT CASE WHEN cs = 'U' THEN s "
+    'ELSE lower(s) END FROM (SELECT CASE WHEN pg_catalog.mod(y, 100) BETWEEN 11 AND 13 '
+    "THEN 'TH' WHEN pg_catalog.mod(y, 10) = 1 THEN 'ST' WHEN pg_catalog.mod(y, 10) = 2 "
+    "THEN 'ND' WHEN pg_catalog.mod(y, 10) = 3 THEN 'RD' ELSE 'TH' END AS s) x) END "
+    "|| '\"'; fm := false; i := i + j; CONTINUE; END IF; "
+    "IF m[2] IS NULL THEN o := o || CASE WHEN fm THEN 'FM' ELSE '' END "
+    '|| upper(m[1]); fm := false; i := i + j; CONTINUE; END IF; '
     "IF upper(m[2]) = 'TH' THEN o := o || CASE WHEN fm THEN 'FM' ELSE '' END "
     "|| upper(m[1]) || CASE WHEN cs = 'U' THEN 'TH' ELSE 'th' END; "
     "ELSE nm := sys.ora_spell(abs(to_char(t, 'FM' || CASE upper(m[1]) "
@@ -1477,11 +1508,14 @@ _HELPER_FUNCTIONS_DDL = (
     "upper(m[2]) <> 'SP'); o := o || '\"' || CASE cs WHEN 'L' THEN lower(nm) "
     "WHEN 'I' THEN pg_catalog.initcap(nm) ELSE nm END || '\"'; END IF; "
     'fm := false; i := i + j; CONTINUE; END IF; '
-    "IF left(k, 2) IN ('DL', 'DS') THEN j := 2 + coalesce(pg_catalog.length("
+    "IF left(k, 2) IN ('DL', 'DS', 'TS') THEN j := 2 + coalesce(pg_catalog.length("
     '(pg_catalog.regexp_match(pg_catalog.substr(f, i + 2, 4), '
     f"'^({'|'.join(_DATETIME_SUFFIXES)})', 'i'))[1]), 0); f := left(f, i - 1) "
-    "|| CASE WHEN left(k, 2) = 'DL' THEN 'FMDay, FMMonth DD, YYYY' "
-    "ELSE 'FMMM/FMDD/FMYYYY' END || pg_catalog.substr(f, i + j); fm := false; CONTINUE; END IF; "
+    "|| CASE left(k, 2) WHEN 'DL' THEN CASE WHEN fm THEN 'Day, Month FMDD, FMYYYY' "
+    "ELSE 'FMDay, FMMonth DD, YYYY' END WHEN 'DS' THEN CASE WHEN fm THEN 'MM/DD/YYYY' "
+    "ELSE 'FMMM/FMDD/FMYYYY' END ELSE CASE WHEN fm THEN 'HH:FMMI:FMSS AM' "
+    "ELSE 'FMHH:MI:SS AM' END END || pg_catalog.substr(f, i + j); fm := false; "
+    'CONTINUE; END IF; '
     "IF left(k, 3) IN ('DDD', 'TZD') THEN j := 3; "
     "ELSIF k = 'MONTH' THEN el := 'MONTH'; j := 5; "
     "ELSIF left(k, 4) IN ('A.M.', 'P.M.') THEN el := 'A.M.'; j := 4; "
@@ -9237,6 +9271,10 @@ def _fm_spans(fmt: str) -> str | None:
         end += len(suffix)
         out.append(('' if fill else 'FM') + fmt[i:end])
         i = end
+        if element in ('DL', 'DS', 'TS'):
+            # Oracle's own formats, whose fills an FM before them turns over
+            # (sys.ora_date_format), leave fill mode on after them (#3089).
+            fill = True
     return ''.join(out) if seen else None
 
 
