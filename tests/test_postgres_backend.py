@@ -6586,8 +6586,8 @@ def test_helper_functions_ddl_defines_the_scalar_helpers() -> None:
     # sys.ora_date_format and sys.ora_tstz_wall (#3073); an interval's
     # TO_CHAR, its format checked and ignored: two sys.ora_interval_checked
     # and to_char(interval) (#3082); a date format's spelt numbers,
-    # sys.ora_spell (#3089).
-    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 455
+    # sys.ora_spell, and sys.ora_th and sys.ora_zone_format (#3089).
+    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 457
     # HEXTORAW / RAWTOHEX are orafce's (#800).
     assert 'FUNCTION hextoraw(' not in _HELPER_FUNCTIONS_DDL
     assert 'FUNCTION rawtohex(' not in _HELPER_FUNCTIONS_DDL
@@ -18635,6 +18635,104 @@ def test_a_date_format_year_century_and_time_are_oracles() -> None:
             ('SCC', ' 21'),
             ('TS', '9:05:03 PM'),
         ):
+            assert backend.execute(sql, [fmt]).rows == [(expected,)], fmt
+    finally:
+        backend.rollback()
+        backend.close()
+
+
+def test_a_date_format_pipes_seconds_and_zones_are_oracles() -> None:
+    # #3089, each value as 23ai and 11.2 give it. A | at the format's start
+    # or after an element is dropped, and one after anything else kept; a
+    # format of FMs alone is NULL; SSSSS is five digits; a TIMESTAMP's TZR is
+    # +00:00 whatever the session's zone, and its TZD nothing. TZH and TZM
+    # take FM, and SP, SPTH or THSP, which spell them without the sign in
+    # the element's case, and TZM takes TH.
+    t = "TIMESTAMP '2024-05-02 00:00:09.345'"
+    d = "DATE '2024-05-02'"
+    values: list[tuple[str, str, str | None]] = [
+        (t, '|', None),
+        (t, '||', '|'),
+        (t, '|||', '||'),
+        (t, '|-|', '-|'),
+        (t, '| ', ' '),
+        (t, ' |', ' |'),
+        (t, 'DD|', '02'),
+        (t, '|DD', '02'),
+        (t, 'DD|MM|YY', '020524'),
+        (t, 'DD||MM', '02|05'),
+        (t, 'DD|||MM', '02||05'),
+        (t, 'DD | MM', '02 | 05'),
+        (t, '"a"|"b"', 'a|b'),
+        (t, 'YYYY"|"MM', '2024|05'),
+        (t, 'FM|', None),
+        (t, '|FM', None),
+        (d, 'YYYY|MM', '202405'),
+        (t, 'FMFM', None),
+        (t, 'FMFMFM', None),
+        (d, 'fmfm', None),
+        (t, 'SSSSS', '00009'),
+        (t, 'sssss', '00009'),
+        (t, 'FMSSSSS', '9'),
+        (t, 'SSSSSth', '00009TH'),
+        (t, 'sssssTH', '00009th'),
+        (d, 'SSSSS', '00000'),
+        (d, 'SSSSSTH', '00000TH'),
+        ("TIMESTAMP '2024-05-02 10:11:12.345'", 'SSSSSTH', '36672ND'),
+        ("TIMESTAMP '2024-05-02 23:59:59.9'", 'SSSSS', '86399'),
+        (t, 'TZR', '+00:00'),
+        (t, 'tzr', '+00:00'),
+        (t, 'TZD', None),
+        (t, 'DD TZD|', '02 '),
+        (t, 'DD TZR', '02 +00:00'),
+    ]
+    for zone, spelt in (
+        ('+02:30', ('TWO', 'THIRTY', 'SECOND', 'THIRTIETH', 'Two', 'thirty')),
+        (
+            '-05:45',
+            ('FIVE', 'FORTY-FIVE', 'FIFTH', 'FORTY-FIFTH', 'Five', 'forty-five'),
+        ),
+        ('-00:30', ('ZERO', 'THIRTY', 'ZEROETH', 'THIRTIETH', 'Zero', 'thirty')),
+        ('+00:00', ('ZERO', 'ZERO', 'ZEROETH', 'ZEROETH', 'Zero', 'zero')),
+    ):
+        value = f"TIMESTAMP '2024-05-02 10:11:12 {zone}'"
+        for spelt_fmt, word in zip(
+            ('TZHSP', 'TZMSP', 'TZHSPTH', 'TZMSPTH', 'Tzhsp', 'tzmsp'), spelt
+        ):
+            values.append((value, spelt_fmt, word))
+        values.append((value, 'TZHTHSP', spelt[2]))
+    z = "TIMESTAMP '2024-05-02 10:11:12 -05:45'"
+    values += [
+        (z, 'TZMTH', '45TH'),
+        (z, 'TZMth tzmTH TzmSp', '45TH 45th Forty-Five'),
+        (z, 'FMTZH', '-5'),
+        (z, 'FMTZH:TZM', '-5:45'),
+        (z, 'TZH:FMTZM', '-05:45'),
+        (z, 'FMTZR', '-05:45'),
+        ("TIMESTAMP '2024-05-02 10:11:12 +00:00'", 'FMTZH:TZM', '+0:0'),
+        ("TIMESTAMP '2024-05-02 10:11:12 +00:00'", 'TZH:FMTZM', '+00:0'),
+        ("TIMESTAMP '2024-05-02 10:11:12 -00:30'", 'FMTZH', '-0'),
+        ("TIMESTAMP '2024-05-02 10:11:12 +02:30'", 'TZR TZH:TZM', '+02:30 +02:30'),
+    ]
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('pyo')
+        for value, fmt, expected in values:
+            sql = f"SELECT TO_CHAR({value}, '{fmt}') FROM dual"
+            assert backend.execute(sql).rows == [(expected,)], sql
+        # A TIMESTAMP's TZR is the same in any session's zone.
+        backend.execute("ALTER SESSION SET TIME_ZONE = '-05:00'")
+        sql = "SELECT TO_CHAR(TIMESTAMP '2024-05-02 10:11:12', 'TZR') FROM dual"
+        assert backend.execute(sql).rows == [('+00:00',)]
+        sql = f'SELECT TO_CHAR({t}, :1) FROM dual'
+        for fmt, expected in (
+            ('YYYY|MM', '202405'),
+            ('FMFM', None),
+            ('SSSSS', '00009'),
+        ):
+            assert backend.execute(sql, [fmt]).rows == [(expected,)], fmt
+        sql = f'SELECT TO_CHAR({z}, :1) FROM dual'
+        for fmt, expected in (('Tzmsp', 'Forty-Five'), ('FMTZH:FMTZM', '-5:45')):
             assert backend.execute(sql, [fmt]).rows == [(expected,)], fmt
     finally:
         backend.rollback()
