@@ -6585,8 +6585,9 @@ def test_helper_functions_ddl_defines_the_scalar_helpers() -> None:
     # sys.ora_number_overflow (#3073), and the date languages' names:
     # sys.ora_date_format and sys.ora_tstz_wall (#3073); an interval's
     # TO_CHAR, its format checked and ignored: two sys.ora_interval_checked
-    # and to_char(interval) (#3082).
-    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 454
+    # and to_char(interval) (#3082); a date format's spelt numbers,
+    # sys.ora_spell (#3089).
+    assert _HELPER_FUNCTIONS_DDL.count('CREATE OR REPLACE FUNCTION') == 455
     # HEXTORAW / RAWTOHEX are orafce's (#800).
     assert 'FUNCTION hextoraw(' not in _HELPER_FUNCTIONS_DDL
     assert 'FUNCTION rawtohex(' not in _HELPER_FUNCTIONS_DDL
@@ -18409,6 +18410,138 @@ def test_a_date_format_with_an_unknown_element_is_refused() -> None:
                 backend.execute(f'SELECT {bad} FROM dual')
             backend.rollback()
             assert raised.value.ora_code == code, bad
+    finally:
+        backend.rollback()
+        backend.close()
+
+
+def test_a_date_format_spells_its_numbers_as_oracle_does() -> None:
+    # #3089, each value as 23ai and 11.2 give it. SP, SPTH and THSP spell a
+    # number element in English, whatever the date language; the word's
+    # case, and TH's, follow the element's letters, the suffix's included,
+    # and a number element written in both cases is still the element.
+    from seerdb.server.backend import BackendError
+
+    t = "TIMESTAMP '2024-05-02 10:11:12.345'"
+    values = (
+        (t, 'ddsp', 'two'),
+        (t, 'Ddsp', 'Two'),
+        (t, 'DDSP', 'TWO'),
+        (t, 'DdSP', 'Two'),
+        (t, 'dDsp', 'two'),
+        (t, 'ddspth', 'second'),
+        (t, 'DDTHSP', 'SECOND'),
+        (t, 'Ddthsp', 'Second'),
+        (t, 'ddth', '02nd'),
+        (t, 'DdTH', '02nd'),
+        (t, 'dDth', '02nd'),
+        (t, 'DDtH', '02ND'),
+        (t, 'Qth', '2nd'),
+        (t, 'QSPTH', 'SECOND'),
+        (t, 'Qsp', 'Two'),
+        (t, 'HH24th', '10TH'),
+        (t, 'Hh24TH', '10th'),
+        (t, 'Y,yyySP', 'Two Thousand Twenty-Four'),
+        (t, 'rrsp', 'twenty-four'),
+        (t, 'RRRRSP', 'TWO THOUSAND TWENTY-FOUR'),
+        (t, 'IYYYsp', 'TWO THOUSAND TWENTY-FOUR'),
+        (t, 'YYYSP', 'TWENTY-FOUR'),
+        (t, 'CCSPTH', 'TWENTY-FIRST'),
+        (t, 'Ccsp', 'Twenty-One'),
+        (t, 'DDDSPTH', 'ONE HUNDRED TWENTY-THIRD'),
+        (t, 'WSPTH', 'FIRST'),
+        (t, 'IWSP', 'EIGHTEEN'),
+        (t, 'MISPTH', 'ELEVENTH'),
+        (t, 'SSSPTH', 'TWELFTH'),
+        (t, 'SSSSSSPTH', 'THIRTY-SIX THOUSAND SIX HUNDRED SEVENTY-SECOND'),
+        (
+            t,
+            'Jsp',
+            'Two Million Four Hundred Sixty Thousand Four Hundred Thirty-Three',
+        ),
+        (t, 'MMSP-DDSP', 'FIVE-TWO'),
+        (t, 'DDSP"x"', 'TWOx'),
+        (t, 'FMDDSP', 'TWO'),
+        (t, 'FMDdth', '2nd'),
+        (t, 'DD Dsp', '02 Five'),
+        (t, 'Dd', '02'),
+        (t, 'Mm', '05'),
+        (t, 'Yyyy', '2024'),
+        (t, 'Hh24', '10'),
+        (t, 'mI', '11'),
+        (t, 'DdD', '123'),
+        (t, 'DLsp', 'Thursday, May 02, 2024'),
+        (t, 'DSTH', '5/2/2024'),
+        (t, 'DLTHSP', 'Thursday, May 02, 2024'),
+        (t, 'Ddsp HH:MI:SS.FF3', 'Two 10:11:12.345'),
+        (t, 'DD Month YYYY', '02 May       2024'),
+        (t, 'dd Mon yyyy', '02 May 2024'),
+        ("DATE '2000-01-01'", 'YYYYSP', 'TWO THOUSAND'),
+        ("DATE '2000-01-01'", 'SYYYYSP', 'TWO THOUSAND'),
+        ("DATE '2000-01-01'", 'SSSSSSP', 'ZERO'),
+        ("DATE '1905-02-03'", 'YYYYSP', 'ONE THOUSAND NINE HUNDRED FIVE'),
+        ("DATE '0099-12-31'", 'YYYYSP', 'NINETY-NINE'),
+        ("DATE '0099-12-31'", 'DDDSPTH', 'THREE HUNDRED SIXTY-FIFTH'),
+        (
+            "DATE '9999-12-31'",
+            'JSP',
+            'FIVE MILLION THREE HUNDRED SEVENTY-THREE THOUSAND FOUR HUNDRED EIGHTY-FOUR',
+        ),
+        (
+            "DATE '1582-10-04'",
+            'DDSPTH JSP',
+            'FOURTH TWO MILLION TWO HUNDRED NINETY-NINE THOUSAND ONE HUNDRED SIXTY',
+        ),
+        ("TIMESTAMP '2024-05-02 00:00:00'", 'HH24SP', 'ZERO'),
+        ("TIMESTAMP '2024-05-02 00:00:00'", 'HHSP', 'TWELVE'),
+        ("TIMESTAMP '2024-05-02 00:00:00'", 'SSSPTH', 'ZEROETH'),
+        (
+            "TIMESTAMP '2024-05-02 23:59:59'",
+            'SSSSSSPTH',
+            'EIGHTY-SIX THOUSAND THREE HUNDRED NINETY-NINTH',
+        ),
+        (
+            "TIMESTAMP '2024-05-02 12:00:00'",
+            'SSSSSSPTH',
+            'FORTY-THREE THOUSAND TWO HUNDREDTH',
+        ),
+        (
+            "TIMESTAMP '2024-05-02 10:11:12.345 +02:00'",
+            'DDSP HH24SPTH TZH:TZM',
+            'TWO TENTH +02:00',
+        ),
+    )
+    ordinals = (
+        'FIRST SECOND THIRD FOURTH FIFTH EIGHTH NINTH ELEVENTH TWELFTH '
+        'THIRTEENTH NINETEENTH TWENTIETH TWENTY-FIRST TWENTY-SECOND '
+        'THIRTIETH THIRTY-FIRST'
+    ).split()
+    days = (1, 2, 3, 4, 5, 8, 9, 11, 12, 13, 19, 20, 21, 22, 30, 31)
+    languages = (
+        ("'DDSPTH Month Dy', 'NLS_DATE_LANGUAGE=GERMAN'", 'SECOND Mai       Do'),
+        ("'Ddsp fmMonth', 'NLS_DATE_LANGUAGE=FRENCH'", 'Two Mai'),
+        ("'Dd Mm', 'NLS_DATE_LANGUAGE=GERMAN'", '02 05'),
+    )
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('pyo')
+        for value, fmt, expected in values:
+            sql = f"SELECT TO_CHAR({value}, '{fmt}') FROM dual"
+            assert backend.execute(sql).rows == [(expected,)], sql
+        for day, word in zip(days, ordinals):
+            sql = f"SELECT TO_CHAR(DATE '2024-01-{day:02}', 'DDSPTH') FROM dual"
+            assert backend.execute(sql).rows == [(word,)], sql
+        for args, expected in languages:
+            sql = f"SELECT TO_CHAR(DATE '2024-05-02', {args}) FROM dual"
+            assert backend.execute(sql).rows == [(expected,)], sql
+        for fmt, expected in (('DDSP', 'TWO'), ('Ddspth', 'Second'), ('Dd', '02')):
+            sql = "SELECT TO_CHAR(DATE '2024-05-02', :1) FROM dual"
+            assert backend.execute(sql, [fmt]).rows == [(expected,)], fmt
+        for bad in ('DSS', 'DDS', 'DYSP'):
+            with pytest.raises(BackendError) as raised:
+                backend.execute(f"SELECT TO_CHAR({t}, '{bad}') FROM dual")
+            backend.rollback()
+            assert raised.value.ora_code == 1821, bad
     finally:
         backend.rollback()
         backend.close()

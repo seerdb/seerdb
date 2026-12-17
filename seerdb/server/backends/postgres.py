@@ -684,15 +684,42 @@ _DATETIME_NAME_ELEMENTS = frozenset(
     {'MONTH', 'MON', 'DAY', 'DY', 'YEAR', 'SYEAR', 'AM', 'PM', 'A.M.', 'P.M.'}
     | {'AD', 'BC', 'A.D.', 'B.C.', 'RM', 'TS', 'X', 'TZR', 'TZD', 'E', 'EE'}
 )
+# An element as a PostgreSQL regular expression. D is not the start of
+# DL, DS, DY or DAY, nor Y of YEAR: Oracle reads the longest element first,
+# so DSS is DS and then S, ORA-01821, and DYSP DY and then SP. D and SP or
+# SPTH is D spelt, as Oracle reads it but at the format's start, where DSP
+# is DS and then P (#3089).
+_ELEMENT_LOOKAHEAD = {'D': 'D(?!S(?!P)|L|Y|AY)', 'Y': 'Y(?!EAR)'}
+
+
+def _element_re(element: str) -> str:
+    return _ELEMENT_LOOKAHEAD.get(element, re.escape(element))
+
+
 # One element of a datetime format, with its suffix, or FM or FX, as a
 # PostgreSQL regular expression: its matches, longest first, are the
 # elements Oracle reads (#3085).
 _DATETIME_TOKEN = '(FM|FX|(?:{})(?:{})?|{})'.format(
     '|'.join(
-        re.escape(e) for e in _DATETIME_ELEMENTS if e not in _DATETIME_NAME_ELEMENTS
+        _element_re(e) for e in _DATETIME_ELEMENTS if e not in _DATETIME_NAME_ELEMENTS
     ),
     '|'.join(_DATETIME_SUFFIXES),
-    '|'.join(re.escape(e) for e in _DATETIME_ELEMENTS if e in _DATETIME_NAME_ELEMENTS),
+    '|'.join(
+        _element_re(e) for e in _DATETIME_ELEMENTS if e in _DATETIME_NAME_ELEMENTS
+    ),
+)
+# A number element and the suffix after it, if any, which
+# sys.ora_date_format writes in capitals, spells or puts in the element's
+# case (#3089), as a PostgreSQL regular expression anchored at the format's
+# next character. The fractions and the offsets are not among them.
+_SPELT_TOKEN = '^({})({})?'.format(
+    '|'.join(
+        _element_re(e)
+        for e in _DATETIME_ELEMENTS
+        if e not in _DATETIME_NAME_ELEMENTS
+        and not e.startswith(('FF', 'TZ', 'DL', 'DS'))
+    ),
+    '|'.join(_DATETIME_SUFFIXES),
 )
 
 
@@ -1345,7 +1372,7 @@ _HELPER_FUNCTIONS_DDL = (
     # it goes on to the year (#2607).
     'CREATE OR REPLACE FUNCTION ora_to_char_signed(timestamp, text) RETURNS text '
     'LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT to_char($1, regexp_replace($2, '
-    "'(fm)?syyyy', CASE WHEN $1 < '0001-01-01'::timestamp THEN '\"-\"\\1YYYY' "
+    "'(fm)?syyyy(?!sp|thsp)', CASE WHEN $1 < '0001-01-01'::timestamp THEN '\"-\"\\1YYYY' "
     "ELSE '\" \"\\1YYYY' END, 'gi')) $$;"
     # A date's or an interval's TO_CHAR format, checked as Oracle checks it,
     # where PostgreSQL's to_char read what it could and copied the rest:
@@ -1367,6 +1394,36 @@ _HELPER_FUNCTIONS_DDL = (
     "WHERE upper(m[1]) IN ('E', 'EE')) THEN RAISE EXCEPTION USING ERRCODE = 'P0001', "
     "MESSAGE = 'ORA-01822: era format code is not valid with this calendar'; "
     'END IF; RETURN false; END $$;'
+    # n spelt in English, as a date format's SP spells it (#3089), in capitals
+    # and without "and": ONE HUNDRED TWENTY-THREE. ordinal for SPTH's word,
+    # ONE HUNDRED TWENTY-THIRD; 0 is ZERO, and ZEROETH.
+    'CREATE OR REPLACE FUNCTION sys.ora_spell(n bigint, ordinal boolean) '
+    'RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT '
+    'SET search_path = pg_catalog AS $$ DECLARE '
+    "ones text[] := ARRAY['ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', "
+    "'EIGHT', 'NINE', 'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', "
+    "'FIFTEEN', 'SIXTEEN', 'SEVENTEEN', 'EIGHTEEN', 'NINETEEN']; "
+    "tens text[] := ARRAY['TEN', 'TWENTY', 'THIRTY', 'FORTY', 'FIFTY', 'SIXTY', "
+    "'SEVENTY', 'EIGHTY', 'NINETY']; "
+    "groups text[] := ARRAY['', ' THOUSAND', ' MILLION', ' BILLION', ' TRILLION', "
+    "' QUADRILLION', ' QUINTILLION']; "
+    "o text := ''; s text; g integer; r integer; k integer := 1; w text; BEGIN "
+    "IF n = 0 THEN o := 'ZERO'; END IF; "
+    'WHILE n > 0 LOOP g := n % 1000; n := n / 1000; '
+    "IF g > 0 THEN s := CASE WHEN g >= 100 THEN ones[g / 100] || ' HUNDRED' "
+    "ELSE '' END; r := g % 100; "
+    "IF r > 0 THEN s := s || CASE WHEN s = '' THEN '' ELSE ' ' END "
+    '|| CASE WHEN r < 20 THEN ones[r] ELSE tens[r / 10] '
+    "|| CASE WHEN r % 10 > 0 THEN '-' || ones[r % 10] ELSE '' END END; END IF; "
+    "o := s || groups[k] || CASE WHEN o = '' THEN '' ELSE ' ' || o END; END IF; "
+    'k := k + 1; END LOOP; '
+    "IF ordinal THEN w := substring(o FROM '[A-Z]+$'); "
+    'o := left(o, length(o) - length(w)) || CASE w '
+    "WHEN 'ONE' THEN 'FIRST' WHEN 'TWO' THEN 'SECOND' WHEN 'THREE' THEN 'THIRD' "
+    "WHEN 'FIVE' THEN 'FIFTH' WHEN 'EIGHT' THEN 'EIGHTH' WHEN 'NINE' THEN 'NINTH' "
+    "WHEN 'TWELVE' THEN 'TWELFTH' WHEN 'ZERO' THEN 'ZEROETH' "
+    "ELSE CASE WHEN w LIKE '%Y' THEN left(w, -1) || 'IETH' ELSE w || 'TH' END END; "
+    'END IF; RETURN o; END $$;'
     # A date format in a date language (#3073): each MONTH, MON, DAY, DY,
     # AM / PM, A.M. / P.M., AD / BC and A.D. / B.C. outside quoted text
     # becomes quoted text, t's name for it in language lang, the session's
@@ -1375,15 +1432,28 @@ _HELPER_FUNCTIONS_DDL = (
     # outside FM a month's or a day's name is padded to the language's width.
     # The weekday is Oracle's, from its day number, as before 1582 it differs
     # from PostgreSQL's. DL and DS are AMERICA's formats, which PostgreSQL
-    # has not, DL in the language's names. A format with none of these, in
-    # the session's AMERICAN, comes back as it is.
+    # has not, DL in the language's names; a suffix after either is ignored.
+    # A number element with SP, SPTH or THSP becomes quoted text too, its
+    # value spelt in English whatever the language (#3089), and one with TH
+    # takes the suffix in the element's case, which PostgreSQL reads from the
+    # suffix: a lower-case first letter, or a capital and then a small
+    # letter, the suffix's included, make it lower case (DdTH is 02nd, Qth
+    # 2nd). A spelt word's case is the element's, as a name's, each word's
+    # first letter a capital for a capital first. Every number element is
+    # written in capitals, as PostgreSQL reads Dd as D and then d. A format
+    # with none of these, in the session's AMERICAN, comes back as it is:
+    # one with no SP, TH, DL or DS, and no letters of both cases outside
+    # its names and quoted text.
     'CREATE OR REPLACE FUNCTION sys.ora_date_format(t timestamp, f text, lang text) '
     'RETURNS text LANGUAGE plpgsql STABLE AS $$ DECLARE '
     "o text := ''; i integer := 1; j integer; k text; fm boolean := false; "
-    'el text; idx integer; c2 text; cs text; nm text; w integer[]; BEGIN '
+    'el text; idx integer; c2 text; cs text; nm text; w integer[]; m text[]; BEGIN '
     'IF lang IS NULL THEN lang := coalesce(nullif(current_setting('
     "'seerdb.nls_date_language', true), ''), 'AMERICAN'); "
-    "IF lang = 'AMERICAN' AND f !~* 'd[ls]' THEN RETURN f; END IF; END IF; "
+    "IF lang = 'AMERICAN' THEN k := pg_catalog.regexp_replace(f, "
+    "'\"[^\"]*(\"|$)|month|mon|day|dy|a\\.?m\\.?|p\\.?m\\.?|a\\.?d\\.?|b\\.?c\\.?', '', 'gi'); "
+    "IF k !~* 'd[ls]|sp|th' AND (k !~ '[a-z]' OR k !~ '[A-Z]') THEN RETURN f; END IF; "
+    'END IF; END IF; '
     'SELECT widths INTO w FROM sys.ora_date_widths WHERE language = lang; '
     'WHILE i <= pg_catalog.length(f) LOOP '
     "IF pg_catalog.substr(f, i, 1) = '\"' THEN j := strpos(pg_catalog.substr(f, i + 1), '\"'); "
@@ -1391,9 +1461,27 @@ _HELPER_FUNCTIONS_DDL = (
     'o := o || pg_catalog.substr(f, i, j + 1); i := i + j + 1; CONTINUE; END IF; '
     'k := upper(pg_catalog.substr(f, i, 5)); el := NULL; '
     "IF left(k, 2) = 'FM' THEN fm := true; i := i + 2; CONTINUE; END IF; "
-    "IF left(k, 2) IN ('DL', 'DS') THEN f := left(f, i - 1) "
+    f"m := pg_catalog.regexp_match(pg_catalog.substr(f, i, 9), '{_SPELT_TOKEN}', 'i'); "
+    'IF m IS NOT NULL THEN j := pg_catalog.length(m[1]) '
+    '+ coalesce(pg_catalog.length(m[2]), 0); '
+    "IF m[2] IS NULL THEN o := o || CASE WHEN fm THEN 'FM' ELSE '' END "
+    '|| upper(m[1]); fm := false; i := i + j; CONTINUE; END IF; '
+    "c2 := substring(pg_catalog.substr(f, i + 1, j - 1) FROM '[A-Za-z]'); "
+    'cs := CASE WHEN pg_catalog.substr(f, i, 1) = lower(pg_catalog.substr(f, i, 1)) '
+    "THEN 'L' WHEN c2 = upper(c2) THEN 'U' ELSE 'I' END; "
+    "IF upper(m[2]) = 'TH' THEN o := o || CASE WHEN fm THEN 'FM' ELSE '' END "
+    "|| upper(m[1]) || CASE WHEN cs = 'U' THEN 'TH' ELSE 'th' END; "
+    "ELSE nm := sys.ora_spell(abs(to_char(t, 'FM' || CASE upper(m[1]) "
+    "WHEN 'Y,YYY' THEN 'YYYY' WHEN 'SYYYY' THEN 'YYYY' WHEN 'RRRR' THEN 'YYYY' "
+    "WHEN 'RR' THEN 'YY' WHEN 'SCC' THEN 'CC' ELSE upper(m[1]) END)::bigint), "
+    "upper(m[2]) <> 'SP'); o := o || '\"' || CASE cs WHEN 'L' THEN lower(nm) "
+    "WHEN 'I' THEN pg_catalog.initcap(nm) ELSE nm END || '\"'; END IF; "
+    'fm := false; i := i + j; CONTINUE; END IF; '
+    "IF left(k, 2) IN ('DL', 'DS') THEN j := 2 + coalesce(pg_catalog.length("
+    '(pg_catalog.regexp_match(pg_catalog.substr(f, i + 2, 4), '
+    f"'^({'|'.join(_DATETIME_SUFFIXES)})', 'i'))[1]), 0); f := left(f, i - 1) "
     "|| CASE WHEN left(k, 2) = 'DL' THEN 'FMDay, FMMonth DD, YYYY' "
-    "ELSE 'FMMM/FMDD/FMYYYY' END || pg_catalog.substr(f, i + 2); fm := false; CONTINUE; END IF; "
+    "ELSE 'FMMM/FMDD/FMYYYY' END || pg_catalog.substr(f, i + j); fm := false; CONTINUE; END IF; "
     "IF left(k, 3) IN ('DDD', 'TZD') THEN j := 3; "
     "ELSIF k = 'MONTH' THEN el := 'MONTH'; j := 5; "
     "ELSIF left(k, 4) IN ('A.M.', 'P.M.') THEN el := 'A.M.'; j := 4; "
@@ -11371,6 +11459,7 @@ def _rewrite_format_calls(
 
 # An RR / RRRR year in a format (#1638), outside a double-quoted text part.
 _RR_FORMAT_YEAR = re.compile(r'"[^"]*"|RR(?:RR)?', re.IGNORECASE)
+_RR_AS_Y = str.maketrans('Rr', 'Yy')
 
 
 def _rr_format(fmt: str, parsing: bool) -> str:
@@ -11379,7 +11468,9 @@ def _rr_format(fmt: str, parsing: bool) -> str:
     def one(m: re.Match[str]) -> str:
         if m.group(0).startswith('"'):
             return m.group(0)
-        return 'YYYY' if parsing or len(m.group(0)) == 4 else 'YY'
+        if parsing:
+            return 'YYYY'
+        return m.group(0).translate(_RR_AS_Y)  # the element's case (#3089)
 
     return _RR_FORMAT_YEAR.sub(one, fmt)
 
