@@ -1524,6 +1524,19 @@ The PostgreSQL backend does not reproduce all of Oracle. The main limits:
   NLS_LANGUAGE` sets the date language alone, leaving messages and
   `NLS_SORT` as they were. An `ALTER SESSION` that sets a language together
   with another parameter is accepted and does nothing.
+- **A datetime format's elements, whatever the value's type.** `TO_CHAR`
+  prints a DATE's `FF`, `X`, `TZH`, `TZM`, `TZR` and `TZD`, and a TIMESTAMP's
+  `TZH` and `TZM`, where Oracle refuses them with ORA-01821
+  ([#3090](https://github.com/seerdb/seerdb/issues/3090)). A TIMESTAMP's
+  `TZR` is `+00:00` and its `TZD` nothing, as Oracle prints them.
+- **Oracle's own quirks in spelt and suffixed date elements** are not
+  copied: where Oracle cuts a suffix short (`SCCTH` is ` 21S`, `TZHTH`
+  `+02N`) or overflows a buffer (`CC` of 9999, `SYYYYSP` of a BC year), the
+  Mirror writes the suffix whole and prints the value. `FF` with `SP`, which
+  Oracle spells as all nine digits whatever the precision, is not spelt.
+  `DSP` at a format's start, which Oracle reads as `DS` and then `P` and
+  refuses, is the day spelt
+  ([#3094](https://github.com/seerdb/seerdb/issues/3094)).
 - **`TO_CHAR`'s `V`, and a negative number rounded to zero.** A number
   format's `EEEE`, `X`, `B`, a currency between digits, and a number too
   wide for its format are Oracle's
