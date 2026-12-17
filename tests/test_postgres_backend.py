@@ -18547,6 +18547,100 @@ def test_a_date_format_spells_its_numbers_as_oracle_does() -> None:
         backend.close()
 
 
+def test_a_date_format_year_century_and_time_are_oracles() -> None:
+    # #3089, each value as 23ai and 11.2 give it. YEAR spells the year
+    # without its sign, in two halves where its last two digits are 10 or
+    # more, SYEAR with a space or a minus before it; CC is the century
+    # without its sign, SCC with one; TS is HH:MI:SS AM, the hour not filled.
+    # Under an FM, DL, DS and TS turn their fills over, and leave it on.
+    d = "DATE '2024-05-02'"
+    values = (
+        (d, 'YEAR', 'TWENTY TWENTY-FOUR'),
+        (d, 'Year', 'Twenty Twenty-Four'),
+        (d, 'year', 'twenty twenty-four'),
+        (d, 'yEAR', 'twenty twenty-four'),
+        (d, 'SYear', ' TWENTY TWENTY-FOUR'),
+        (d, 'syear', ' twenty twenty-four'),
+        (d, 'FMYEAR', 'TWENTY TWENTY-FOUR'),
+        (d, 'YEAR-MM', 'TWENTY TWENTY-FOUR-05'),
+        (d, 'SYYYY YEAR', ' 2024 TWENTY TWENTY-FOUR'),
+        ("DATE '2000-01-01'", 'YEAR', 'TWO THOUSAND'),
+        ("DATE '1905-02-03'", 'YEAR', 'ONE THOUSAND NINE HUNDRED FIVE'),
+        ("DATE '2010-11-30'", 'YEAR', 'TWENTY TEN'),
+        ("DATE '1012-01-01'", 'YEAR', 'TEN TWELVE'),
+        ("DATE '1999-01-01'", 'YEAR', 'NINETEEN NINETY-NINE'),
+        ("DATE '2100-01-01'", 'YEAR', 'TWO THOUSAND ONE HUNDRED'),
+        ("DATE '9999-12-31'", 'YEAR', 'NINETY-NINE NINETY-NINE'),
+        ("DATE '0100-01-01'", 'YEAR', 'ONE HUNDRED'),
+        ("DATE '0099-12-31'", 'YEAR', 'NINETY-NINE'),
+        ("DATE '0010-01-01'", 'YEAR', 'TEN'),
+        ("DATE '0005-01-01'", 'SYEAR', ' FIVE'),
+        ("DATE '-0044-03-15'", 'YEAR', 'FORTY-FOUR'),
+        ("DATE '-0044-03-15'", 'SYEAR', '-FORTY-FOUR'),
+        ("DATE '-0044-03-15'", 'sYEAR', '-forty-four'),
+        ("DATE '-0101-01-01'", 'Year', 'One Hundred One'),
+        ("DATE '-4712-01-01'", 'SYEAR', '-FORTY-SEVEN TWELVE'),
+        (d, 'SCC', ' 21'),
+        (d, 'Scc', ' 21'),
+        (d, 'FMSCC', ' 21'),
+        (d, 'CCTH', '21ST'),
+        ("DATE '2000-01-01'", 'SCC', ' 20'),
+        ("DATE '0001-01-01'", 'SCC', ' 01'),
+        ("DATE '-0044-03-15'", 'SCC CC', '-01 01'),
+        ("DATE '-0044-03-15'", 'FMSCC', '-1'),
+        ("DATE '-0044-03-15'", 'FMCC', '1'),
+        ("DATE '-0044-03-15'", 'CCTH', '01ST'),
+        ("DATE '-0101-01-01'", 'CCTH', '02ND'),
+        ("DATE '-4712-01-01'", 'SCC', '-48'),
+        ("TIMESTAMP '2024-05-02 09:05:03'", 'TS', '9:05:03 AM'),
+        ("TIMESTAMP '2024-05-02 09:05:03'", 'ts', '9:05:03 AM'),
+        ("TIMESTAMP '2024-05-02 09:05:03'", 'FMTS', '09:5:3 AM'),
+        ("TIMESTAMP '2024-05-02 09:05:03'", 'TS FMDD', '9:05:03 AM 2'),
+        ("TIMESTAMP '2024-05-02 09:05:03'", 'FMDD TS', '2 09:5:3 AM'),
+        ("TIMESTAMP '2024-05-02 09:05:03'", 'DD TS DD', '02 9:05:03 AM 02'),
+        ("TIMESTAMP '2024-05-02 21:05:03'", 'TS', '9:05:03 PM'),
+        ("TIMESTAMP '2024-05-02 00:00:09'", 'TS', '12:00:09 AM'),
+        ("TIMESTAMP '2024-05-02 00:00:09'", 'FMTS', '12:0:9 AM'),
+        (d, 'FMDL', 'Thursday , May       2, 2024'),
+        (d, 'DL FMDD', 'Thursday, May 02, 2024 2'),
+        (d, 'FMDD DL', '2 Thursday , May       2, 2024'),
+        (d, 'FMDS', '05/02/2024'),
+        (d, 'FMDS FMDD', '05/02/2024 2'),
+        (d, 'FMDS DD', '05/02/2024 02'),
+        (d, 'DS DD', '5/2/2024 02'),
+    )
+    nls = (
+        (
+            "TIMESTAMP '2024-05-02 21:05:03', 'TS', 'NLS_DATE_LANGUAGE=JAPANESE'",
+            '9:05:03 午後',
+        ),
+        (
+            "TIMESTAMP '2024-05-02 21:05:03', 'YEAR Year', 'NLS_DATE_LANGUAGE=GERMAN'",
+            'TWENTY TWENTY-FOUR Twenty Twenty-Four',
+        ),
+        (f"{d}, 'FMDL', 'NLS_DATE_LANGUAGE=GERMAN'", 'Donnerstag, Mai       2, 2024'),
+    )
+    backend = PostgresBackend(_CONNINFO, credentials=dict(_CREDS))
+    try:
+        backend.authenticate('pyo')
+        for value, fmt, expected in values:
+            sql = f"SELECT TO_CHAR({value}, '{fmt}') FROM dual"
+            assert backend.execute(sql).rows == [(expected,)], sql
+        for args, expected in nls:
+            sql = f'SELECT TO_CHAR({args}) FROM dual'
+            assert backend.execute(sql).rows == [(expected,)], sql
+        sql = "SELECT TO_CHAR(TIMESTAMP '2024-05-02 21:05:03', :1) FROM dual"
+        for fmt, expected in (
+            ('Year', 'Twenty Twenty-Four'),
+            ('SCC', ' 21'),
+            ('TS', '9:05:03 PM'),
+        ):
+            assert backend.execute(sql, [fmt]).rows == [(expected,)], fmt
+    finally:
+        backend.rollback()
+        backend.close()
+
+
 def test_tm_format_and_character_casts_are_oracles() -> None:
     # #3069, each value as 23ai and 11.2 give it. TO_CHAR's TM formats write
     # a number in as few characters as it needs, in scientific notation past
