@@ -1394,6 +1394,11 @@ _HELPER_FUNCTIONS_DDL = (
     "WHERE upper(m[1]) IN ('E', 'EE')) THEN RAISE EXCEPTION USING ERRCODE = 'P0001', "
     "MESSAGE = 'ORA-01822: era format code is not valid with this calendar'; "
     'END IF; RETURN false; END $$;'
+    # The suffix TH writes after n, in capitals: ST, ND, RD or TH (#3089).
+    'CREATE OR REPLACE FUNCTION sys.ora_th(n integer) RETURNS text '
+    'LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$ SELECT CASE '
+    "WHEN n % 100 BETWEEN 11 AND 13 THEN 'TH' WHEN n % 10 = 1 THEN 'ST' "
+    "WHEN n % 10 = 2 THEN 'ND' WHEN n % 10 = 3 THEN 'RD' ELSE 'TH' END $$;"
     # n spelt in English, as a date format's SP spells it (#3089), in capitals
     # and without "and": ONE HUNDRED TWENTY-THREE. ordinal for SPTH's word,
     # ONE HUNDRED TWENTY-THIRD; 0 is ZERO, and ZEROETH.
@@ -1438,7 +1443,11 @@ _HELPER_FUNCTIONS_DDL = (
     # 05/02/2024 (#3089). YEAR spells the year without its sign, in two
     # halves where its last two digits are 10 or more (TWENTY TEN), SYEAR
     # with a space or a minus before it; CC is the century without its sign,
-    # SCC with one, and either takes TH (#3089).
+    # SCC with one, and either takes TH (#3089). SSSSS is five digits, and a
+    # TIMESTAMP's TZR +00:00 and its TZD nothing, where PostgreSQL printed
+    # 0, R and the weekday. A | at the format's start or after an element is
+    # dropped, and one after anything else kept; a format that is nothing
+    # but FMs comes out empty, NULL (#3089).
     # A number element with SP, SPTH or THSP becomes quoted text too, its
     # value spelt in English whatever the language (#3089), and one with TH
     # takes the suffix in the element's case, which PostgreSQL reads from the
@@ -1459,7 +1468,8 @@ _HELPER_FUNCTIONS_DDL = (
     "'seerdb.nls_date_language', true), ''), 'AMERICAN'); "
     "IF lang = 'AMERICAN' THEN k := pg_catalog.regexp_replace(f, "
     "'\"[^\"]*(\"|$)|month|mon|day|dy|a\\.?m\\.?|p\\.?m\\.?|a\\.?d\\.?|b\\.?c\\.?', '', 'gi'); "
-    "IF k !~* 'd[ls]|ts|sp|th|year|cc' AND (k !~ '[a-z]' OR k !~ '[A-Z]') "
+    "IF k !~* 'd[ls]|ts|sp|th|year|cc|sssss|tz[rd]|\\||^(fm)+$' "
+    "AND (k !~ '[a-z]' OR k !~ '[A-Z]') "
     'THEN RETURN f; END IF; '
     'END IF; END IF; '
     'SELECT widths INTO w FROM sys.ora_date_widths WHERE language = lang; '
@@ -1467,8 +1477,12 @@ _HELPER_FUNCTIONS_DDL = (
     "IF pg_catalog.substr(f, i, 1) = '\"' THEN j := strpos(pg_catalog.substr(f, i + 1), '\"'); "
     'IF j = 0 THEN o := o || pg_catalog.substr(f, i); EXIT; END IF; '
     'o := o || pg_catalog.substr(f, i, j + 1); i := i + j + 1; CONTINUE; END IF; '
+    "IF pg_catalog.substr(f, i, 1) = '|' THEN IF i > 1 AND pg_catalog.substr(f, i - 1, 1) "
+    "!~ '[[:alnum:]]' THEN o := o || '|'; END IF; i := i + 1; CONTINUE; END IF; "
     'k := upper(pg_catalog.substr(f, i, 5)); el := NULL; '
     "IF left(k, 2) = 'FM' THEN fm := true; i := i + 2; CONTINUE; END IF; "
+    "IF left(k, 3) IN ('TZR', 'TZD') THEN o := o || CASE WHEN left(k, 3) = 'TZR' "
+    "THEN '\"+00:00\"' ELSE '' END; fm := false; i := i + 3; CONTINUE; END IF; "
     "IF left(k, 4) = 'YEAR' OR k = 'SYEAR' THEN j := CASE WHEN left(k, 1) = 'S' "
     'THEN 5 ELSE 4 END; '
     'y := abs(extract(year FROM t))::integer; '
@@ -1488,16 +1502,15 @@ _HELPER_FUNCTIONS_DDL = (
     "c2 := substring(pg_catalog.substr(f, i + 1, j - 1) FROM '[A-Za-z]'); "
     'cs := CASE WHEN pg_catalog.substr(f, i, 1) = lower(pg_catalog.substr(f, i, 1)) '
     "THEN 'L' WHEN c2 = upper(c2) THEN 'U' ELSE 'I' END; "
-    "IF upper(m[1]) IN ('CC', 'SCC') AND coalesce(upper(m[2]), 'TH') = 'TH' THEN "
-    'y := div(abs(extract(year FROM t))::integer + 99, 100)::integer; '
-    "o := o || '\"' || CASE WHEN upper(m[1]) = 'CC' THEN '' "
+    "IF upper(m[1]) IN ('CC', 'SCC', 'SSSSS') AND coalesce(upper(m[2]), 'TH') = 'TH' THEN "
+    "y := CASE WHEN upper(m[1]) = 'SSSSS' THEN floor(extract(epoch FROM t::time))::integer "
+    'ELSE div(abs(extract(year FROM t))::integer + 99, 100)::integer END; '
+    "o := o || '\"' || CASE WHEN upper(m[1]) <> 'SCC' THEN '' "
     "WHEN t < '0001-01-01'::timestamp THEN '-' ELSE ' ' END "
-    "|| CASE WHEN fm OR y >= 10 THEN y::text ELSE '0' || y END "
-    "|| CASE WHEN m[2] IS NULL THEN '' ELSE (SELECT CASE WHEN cs = 'U' THEN s "
-    'ELSE lower(s) END FROM (SELECT CASE WHEN pg_catalog.mod(y, 100) BETWEEN 11 AND 13 '
-    "THEN 'TH' WHEN pg_catalog.mod(y, 10) = 1 THEN 'ST' WHEN pg_catalog.mod(y, 10) = 2 "
-    "THEN 'ND' WHEN pg_catalog.mod(y, 10) = 3 THEN 'RD' ELSE 'TH' END AS s) x) END "
-    "|| '\"'; fm := false; i := i + j; CONTINUE; END IF; "
+    '|| CASE WHEN fm THEN y::text ELSE lpad(y::text, greatest(CASE WHEN upper(m[1]) '
+    "= 'SSSSS' THEN 5 ELSE 2 END, length(y::text)), '0') END "
+    "|| CASE WHEN m[2] IS NULL THEN '' WHEN cs = 'U' THEN sys.ora_th(y) "
+    "ELSE lower(sys.ora_th(y)) END || '\"'; fm := false; i := i + j; CONTINUE; END IF; "
     "IF m[2] IS NULL THEN o := o || CASE WHEN fm THEN 'FM' ELSE '' END "
     '|| upper(m[1]); fm := false; i := i + j; CONTINUE; END IF; '
     "IF upper(m[2]) = 'TH' THEN o := o || CASE WHEN fm THEN 'FM' ELSE '' END "
@@ -1601,20 +1614,51 @@ _HELPER_FUNCTIONS_DDL = (
     'ELSE sys.ora_to_char($1, coalesce(nullif(current_setting('
     "'seerdb.nls_timestamp_print', true), ''), 'DD-MON-YY HH.MI.SSXFF AM'), $2) "
     'END $$;'
-    # A wall clock $1 at offset $2 (seconds) in the format $3, FF as $4 digits:
-    # TZR, TZH and TZM the offset's, `+02:00`, `+02` and `00` -- no region
-    # survives into the value, so TZR is the offset, as Oracle prints one --
-    # and TZD nothing (#2162). A suffix on TZH or TZM goes with it, which
-    # Oracle takes there (#3085). div(), as the Mirror's own / is NUMBER's.
+    # The format f with its zone elements written as quoted text for offset
+    # off (seconds): TZR, TZH and TZM the offset's, `+02:00`, `+02` and `00`
+    # -- no region survives into the value, so TZR is the offset, as Oracle
+    # prints one -- and TZD nothing (#2162). An FM before TZH or TZM leaves
+    # out its padding, `+2`; SP, SPTH or THSP spells the hour or the minutes
+    # without the sign, in the element's case, and TH writes TZM's suffix
+    # (#3089); TZR and TZD take no suffix. TH on TZH is dropped, where Oracle
+    # prints part of the suffix in the hour's place (+02N). div(), as the
+    # Mirror's own / is NUMBER's.
+    'CREATE OR REPLACE FUNCTION sys.ora_zone_format(f text, off integer) '
+    'RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT '
+    'SET search_path = pg_catalog AS $$ DECLARE '
+    "o text := ''; i integer := 1; j integer; m text[]; v integer; s text; "
+    'c2 text; cs text; t text; BEGIN '
+    'WHILE i <= length(f) LOOP '
+    "IF substr(f, i, 1) = '\"' THEN j := strpos(substr(f, i + 1), '\"'); "
+    'IF j = 0 THEN o := o || substr(f, i); EXIT; END IF; '
+    'o := o || substr(f, i, j + 1); i := i + j + 1; CONTINUE; END IF; '
+    "m := regexp_match(substr(f, i, 9), '^(FM)?(TZ[HMRD])(SPTH|THSP|SP|TH)?', 'i'); "
+    'IF m IS NULL THEN o := o || substr(f, i, 1); i := i + 1; CONTINUE; END IF; '
+    "IF upper(m[2]) IN ('TZR', 'TZD') THEN m[3] := NULL; END IF; "
+    'j := coalesce(length(m[1]), 0); '
+    "s := CASE WHEN off < 0 THEN '-' ELSE '+' END; "
+    "v := CASE upper(m[2]) WHEN 'TZH' THEN div(abs(off), 3600) "
+    'ELSE div(abs(off) % 3600, 60) END; '
+    "c2 := substring(substr(f, i + j + 1, 2 + coalesce(length(m[3]), 0)) FROM '[A-Za-z]'); "
+    'cs := CASE WHEN substr(f, i + j, 1) = lower(substr(f, i + j, 1)) '
+    "THEN 'L' WHEN c2 = upper(c2) THEN 'U' ELSE 'I' END; "
+    "t := CASE WHEN upper(m[2]) = 'TZR' THEN s || lpad(div(abs(off), 3600)::text, 2, '0') "
+    "|| ':' || lpad(div(abs(off) % 3600, 60)::text, 2, '0') "
+    "WHEN upper(m[2]) = 'TZD' THEN '' "
+    "WHEN upper(m[3]) IN ('SP', 'SPTH', 'THSP') THEN (SELECT CASE cs WHEN 'L' THEN "
+    "lower(n) WHEN 'I' THEN initcap(n) ELSE n END FROM (SELECT "
+    "sys.ora_spell(v, upper(m[3]) <> 'SP') AS n) x) "
+    "ELSE CASE WHEN upper(m[2]) = 'TZH' THEN s ELSE '' END "
+    "|| CASE WHEN m[1] IS NULL THEN lpad(v::text, 2, '0') ELSE v::text END "
+    "|| CASE WHEN upper(m[2]) = 'TZM' AND upper(m[3]) = 'TH' THEN CASE WHEN cs = 'U' "
+    "THEN sys.ora_th(v) ELSE lower(sys.ora_th(v)) END ELSE '' END END; "
+    "o := o || '\"' || t || '\"'; "
+    'i := i + j + 3 + coalesce(length(m[3]), 0); END LOOP; RETURN o; END $$;'
+    # A wall clock $1 at offset $2 (seconds) in the format $3, FF as $4 digits,
+    # its zone elements the offset's, as sys.ora_zone_format writes them.
     'CREATE OR REPLACE FUNCTION sys.ora_zone_text(timestamp, integer, text, integer) '
     'RETURNS text LANGUAGE sql STABLE AS $$ SELECT sys.ora_to_char($1, '
-    'regexp_replace(regexp_replace(regexp_replace(regexp_replace($3, '
-    "'TZR', '\"' || z.h || ':' || z.m || '\"', 'gi'), "
-    f"'TZH({'|'.join(_DATETIME_SUFFIXES)})?', '\"' || z.h || '\"', 'gi'), "
-    f"'TZM({'|'.join(_DATETIME_SUFFIXES)})?', '\"' || z.m || '\"', 'gi'), "
-    "'TZD', '', 'gi'), $4) FROM (SELECT "
-    "CASE WHEN $2 < 0 THEN '-' ELSE '+' END || lpad(div(abs($2), 3600)::text, 2, '0') "
-    "AS h, lpad(div(abs($2) % 3600, 60)::text, 2, '0') AS m) z $$;"
+    'sys.ora_zone_format($3, $2), $4) $$;'
     # A TIMESTAMP WITH TIME ZONE's text, in NLS_TIMESTAMP_TZ_FORMAT at its own
     # offset, and a WITH LOCAL TIME ZONE one's, in NLS_TIMESTAMP_FORMAT at the
     # session's zone (#2162).
