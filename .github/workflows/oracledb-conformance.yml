@@ -135,6 +135,22 @@ jobs:
           PYO_TEST_ADMIN_PASSWORD: oracle
         run: python -m pytest -q tests/create_schema.py
 
+      # The suite's schema grants its edition to the main user only, but
+      # test_connection_1154 switches the ADMIN connection, pyoadm here, into
+      # it: without the grant it fails with ORA-38802.
+      - name: Grant the suite's edition to its admin
+        run: |
+          python - <<'PY'
+          import oracledb
+
+          conn = oracledb.connect(
+              user="system", password="oracle", dsn="localhost:1521/FREEPDB1"
+          )
+          with conn.cursor() as cur:
+              cur.execute("grant use on edition pythonedition to pyoadm")
+          conn.close()
+          PY
+
       - name: Run the suite through a passthrough Mirror
         run: |
           # The packaged launcher of the seerdb `pip install .` installed from
