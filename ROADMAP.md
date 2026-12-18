@@ -26,7 +26,7 @@ The wire protocol is implemented directly, with no vendor client libraries. The
 client is validated live against every supported server, from **Oracle 8i
 (8.1.7) through 26ai**; see the support matrix in the [README](README.md).
 
-Done (items marked *unreleased* are on `master`, awaiting the next release):
+Done:
 
 - **Protocol coverage** across the whole version range:
   - the pre-10g dialects (8i, 9i), including `DML … RETURNING` there through a
@@ -34,24 +34,28 @@ Done (items marked *unreleased* are on `master`, awaiting the next release):
   - 12c+ framing;
   - the 23ai surface: JSON/OSON, `BOOLEAN`, `VECTOR`, column annotations and
     fast-auth.
-- **The native 9i dialect** (*unreleased*), an experimental opt-in (`oall8=True`). It is the
-  9i server as a native 9.2 OCI client sees it, and passes the integration
-  suite there. It stays an opt-in because the client has to choose it before
-  the server identifies itself
+- **The native OCI form**, the one a native OCI client speaks: OCI 9.2's to 8i,
+  where it is the only form, and to 9i, and OCI 11.2's to 10g and 11g, 11.1
+  included. Above 8i it is an experimental opt-in (`oall8=True`), because the
+  client has to choose it before the server identifies itself
   ([#799](https://github.com/seerdb/seerdb/issues/799)).
 - **One codec for both sides.** Every frame is described once in a wire schema,
   in `seerdb/common`, and compiled into both its encoder and its decoder, so the
   client and the Mirror share one description of the wire.
 - **Native network encryption** (ANO), validated against a server that requires
   AES256 + SHA256.
+- **Authentication** beyond passwords: Kerberos over the ANO auth service, and
+  OAuth2 and OCI IAM tokens.
 - **SQLAlchemy support** through the
   [sqlalchemy-seerdb](https://github.com/seerdb/sqlalchemy-seerdb) dialect, with
   its compliance suite green.
-- **ws:// and wss:// transport** (*unreleased*) for browser-side clients.
+- **ws:// and wss:// transport** for browser-side clients.
 - **The Mirror** (`seerdb.server`, the `mirror` extra), shipped since 3.1.0. It
   is an Oracle-wire server over PostgreSQL, or a passthrough to a real Oracle.
-  - It serves thin clients from field version 4 up, and sqlplus over the OCI
-    dialect from 10.2 to 23.26.
+  - It serves thin clients from 10.2 on, and sqlplus / OCI from 10.2 to 23.26.
+    With `--allowed-logon-version 8` it also serves JDBC thin 9.2, sqlplus 9.2
+    and 8.1.7, and some other 8.1.7 tools
+    ([docs/MIRROR.md](docs/MIRROR.md), *Clients*).
   - It presents as 23ai by default, or as 12.1.
   - python-oracledb's own test suite runs through it.
 
@@ -60,13 +64,12 @@ Done (items marked *unreleased* are on `master`, awaiting the next release):
 What a session can do should depend on what the **database behind it** can do,
 not on the protocol generation the client happens to speak. For example, a
 sqlplus that logs in over a 10g-era protocol should be able to use a 23ai or 26ai
-feature when the backend has it. The Mirror would express the result in a form
-that client's protocol can carry, as Oracle does for its own older clients.
-
-That needs a per-session table of what the client can carry, negotiated rather
-than assumed from its version, and a mapping for each feature that has no
-older-protocol form. It cuts across the codec, the Mirror's session layer and the
-type mapping, so it starts with a design ticket.
+feature when the backend has it. The Mirror expresses the result in a form that
+client's protocol can carry, as Oracle does for its own older clients: a
+`BOOLEAN`, JSON or `VECTOR` column reaches an older client in the form 23ai
+gives it
+([mirror-features-across-protocol-versions](https://github.com/seerdb/seerdb/milestone/61),
+closed).
 
 **In the client, the same principle has a hard limit.** The client is
 decoupled from protocol limits, never from what the database can do:
@@ -88,32 +91,25 @@ decoupled from protocol limits, never from what the database can do:
 The Mirror's translation for older clients is rule 2 seen from the server side.
 The backend really has the feature, and only its form changes.
 
-## Now: the Mirror towards general availability
+## Now: the Mirror's general availability
 
-The Mirror is an **initial implementation**, a technology preview until
-general availability, and outside semantic versioning until then ([docs/MIRROR.md](docs/MIRROR.md)).
+Every condition of the gate
+[mirror-pg-general-availability](https://github.com/seerdb/seerdb/milestone/51)
+is met: the security review
+([mirror-security-hardening](https://github.com/seerdb/seerdb/milestone/52)),
+multi-user ([mirror-pg-multi-user](https://github.com/seerdb/seerdb/milestone/53)),
+the user guide
+([mirror-interface-stability](https://github.com/seerdb/seerdb/milestone/54)),
+and a performance baseline with no known pathologies. The last open performance
+issue, [#2392](https://github.com/seerdb/seerdb/issues/2392), is fixed.
 
-It reaches general availability at the gate
-[mirror-pg-general-availability](https://github.com/seerdb/seerdb/milestone/51),
-when these milestones close:
-
-- [mirror-security-hardening](https://github.com/seerdb/seerdb/milestone/52):
-  the security review before the public release.
-- [mirror-interface-stability](https://github.com/seerdb/seerdb/milestone/54):
-  the user guide.
-- [mirror-pg-multi-user](https://github.com/seerdb/seerdb/milestone/53):
-  closed.
-
-It also needs **a measured performance baseline with no known pathologies**.
-Every open Mirror-over-PostgreSQL performance issue is fixed, or explicitly
-accepted, before general availability. Today that is
-[#2392](https://github.com/seerdb/seerdb/issues/2392): some INSERTs send twice
-the usual number of PostgreSQL statements. The round-trip work that preceded it
-is done ([mirror-pg-performance](https://github.com/seerdb/seerdb/milestone/44),
-closed).
-
-**Security**, beyond the Mirror: a disclosure and embargo policy
-([#1959](https://github.com/seerdb/seerdb/issues/1959)).
+**Decided on 2026-12-18: the Mirror goes GA with the next release**
+([#3100](https://github.com/seerdb/seerdb/issues/3100)). From then on, semantic
+versioning covers what [docs/MIRROR.md](docs/MIRROR.md) *Stability* promises:
+the launcher and its config, the defaults, the Python entry points, the backend
+protocol, a deployment's data across upgrades, and the migration profile.
+Oracle compatibility itself is not part of the promise; it grows release by
+release.
 
 **Performance**, beyond the Mirror: the wire-schema decoder costs about a
 microsecond and a half per call. A faster decoder is deferred, behind bugs and
@@ -122,32 +118,43 @@ features.
 ## Next
 
 **Thin breadth across versions.** The client speaks each server version's
-protocol through the form that version's own thin drivers use:
+protocol through the form that version's own thin drivers use. 9i over the thin
+ALL7 path ([milestone 60](https://github.com/seerdb/seerdb/milestone/60)) and
+the older generations at both ends
+([legacy-reach](https://github.com/seerdb/seerdb/milestone/45)) are delivered.
+Further gaps are filed as ordinary issues as they turn up.
+[post-23ai protocol](https://github.com/seerdb/seerdb/milestone/29) collects wire
+features above the 23ai baseline. It is open-ended and does not gate.
 
-- 9i over the thin ALL7 path is delivered
-  ([milestone 60](https://github.com/seerdb/seerdb/milestone/60), closed).
-  Further 9i gaps are filed as ordinary issues as they turn up.
-- [legacy-reach](https://github.com/seerdb/seerdb/milestone/45): older Oracle
-  generations at both ends.
-- [post-23ai protocol](https://github.com/seerdb/seerdb/milestone/29): wire
-  features above the 23ai baseline. Open-ended; it does not gate.
+**Thick: the native OCI protocol, from both sides.** The client speaks the
+native form from 8i to 11g, and the Mirror serves OCI clients down to sqlplus
+8.1.7. What remains:
 
-**Thick: the native OCI protocol, from both sides.** The client already speaks
-the native form to 8i and 9i. The aims:
-
-- **The Mirror serves older OCI clients**, below the sqlplus 10.2 it serves
-  today. The shared wire schemas make this cheaper: the 9.2 frames the client
-  decodes are the same frames a Mirror would encode.
 - **Reach the server features that answer only an OCI client**, in the client
   and through the Mirror. Each one is identified from a capture first.
+- **The 16-byte O3LOGON variant** that native sqlplus gets from 8i and 9i. The
+  client supports only the 8-byte key today.
 
 This stays research-shaped, one capture at a time, until each step is proven.
 
-**Authentication** is a separate track from thick:
+**Clients the Mirror does not serve.** Each was measured against a real server
+first, and each has a decision:
 
-- the native sqlplus 16-byte O3LOGON variant;
-- Kerberos5 over the ANO auth service
-  ([#2378](https://github.com/seerdb/seerdb/issues/2378)).
+| client | status | why |
+|---|---|---|
+| exp and imp 8.1.7 ([#2893](https://github.com/seerdb/seerdb/issues/2893)) | parked | they need a character set they know, and exp's own catalog views |
+| svrmgrl 8.1.7 ([#2899](https://github.com/seerdb/seerdb/issues/2899)) | parked | Oracle7-era cursor calls at 8i widths |
+| JDBC thin 8.1.7 ([#2901](https://github.com/seerdb/seerdb/issues/2901)) | parked | a version-5 PRO reply, with a character set it knows in that reply |
+| exp, imp and SQL*Loader 9.2 ([#2902](https://github.com/seerdb/seerdb/issues/2902)) | parked | their binds in the older cursor calls and in a piggybacked OALL8 aren't read yet |
+| SQL*Loader's direct path | not planned | direct path load is out of the Mirror's scope; it is refused with ORA-02371, as 9i and later refuse an 8.1.7 loader's |
+| clients from before Oracle 7 | rejected | out of scope |
+
+Parked means measured and filed, with nothing scheduled: the issues stay open in
+[mirror-pg-known-differences](https://github.com/seerdb/seerdb/milestone/65)
+and are taken up when someone needs one of these clients. The features out of
+the Mirror's scope by design (Advanced Queuing, SODA, Continuous Query
+Notification, XA, external authentication and direct path load) are listed in
+[docs/MIRROR.md](docs/MIRROR.md), *Not served*.
 
 ## Opportunistic
 
@@ -171,7 +178,7 @@ lost, and so that promoting one into a milestone is a deliberate act.
 - **A Python `sqlplus` equivalent.** An application built *on* the driver rather
   than protocol work: a command interpreter, statement buffer, output
   formatting, substitution and bind variables, `DBMS_OUTPUT`. Not started.
-- **Testbed continuity.** The 8i, 9i and 10g servers are validated only on
+- **Testbed continuity.** The 8i, 9i, 10g and 11.1 servers are validated only on
   local beds. If the thick and legacy work is strategic, those beds need to be
   reproducible, not one-off machines.
 - **The protocol description as a deliverable.**
