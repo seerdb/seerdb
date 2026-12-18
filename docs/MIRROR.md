@@ -3,19 +3,9 @@
 
 # The Mirror
 
-> **An initial implementation, a technology preview until general
-> availability.** It is not yet for production.
-> - **No compatibility promise yet.** It is outside the semantic-versioning
->   promise the client (DB-API 2.0) keeps. Its Python API, its command line and
->   its behaviour may change in any release, a minor or patch one included. Pin
->   an exact seerdb version if you depend on it.
-> - **What general availability will promise** is under *Stability* below.
-> - **When:** general availability comes when the gating milestones close (the
->   [gate](https://github.com/seerdb/seerdb/milestone/51)).
-
 > **For trusted networks.** Run it on localhost, or behind a firewall or VPN,
-> for clients you trust, until the security review closes. *Security* below
-> says what is in place and what is still owed.
+> as you would an Oracle database. *Security* below says what is in place, and
+> *Stability* what a release may change.
 
 The Mirror is a server that speaks Oracle's wire protocol. Oracle clients
 (python-oracledb, seerdb itself, sqlplus, SeerODBC, anything built on Oracle's
@@ -35,11 +25,9 @@ running one.
 
 ## Stability
 
-Until general availability, nothing is promised: anything may change in any
-release. From general availability on, the Mirror follows the package's
-semantic versioning for what this list promises. A breaking change to any of it
-needs a major release, and a rename or removal goes through *Deprecations*
-first. Decided in [#1861](https://github.com/seerdb/seerdb/issues/1861).
+The Mirror follows the package's semantic versioning for what this list
+promises. A breaking change to any of it needs a major release, and a rename or
+removal goes through *Deprecations* first. Decided in [#1861](https://github.com/seerdb/seerdb/issues/1861).
 
 **Promised:**
 - **The launcher, `seerdb-mirror`:** the server and `profile compare` commands,
@@ -489,8 +477,7 @@ the Mirror.
 
 ### Deprecations
 
-From general availability on, the launcher's options and the config file's keys
-change only this way:
+The launcher's options and the config file's keys change only this way:
 
 - **A renamed or removed option keeps working** for at least one minor release.
   A renamed one acts as its replacement. Where both spellings are given, the new
@@ -500,9 +487,7 @@ change only this way:
   use --new instead; it will be removed in seerdb 4.2.0`.
 - **The ChangeLog lists every deprecation.**
 
-Nothing is deprecated yet. What general availability promises is under
-*Stability*. Until then the Mirror is a technology preview, and anything may
-change in any release.
+Nothing is deprecated yet. The rest of what is promised is under *Stability*.
 
 ### Accounts
 
@@ -595,11 +580,8 @@ origin may connect — not recommended.
 
 > **A browser-facing endpoint is outside the Mirror's stated threat model**
 > (behind a firewall or VPN). This listener enforces the origin allow-list,
-> authenticates before any backend work, and honours `--max-sessions`, but the
-> full security review (the
-> [mirror-security-hardening](https://github.com/seerdb/seerdb/milestone/52)
-> milestone) is still owed: treat it as a technology preview, and put it behind
-> an allow-list and TLS.
+> authenticates before any backend work, and honours `--max-sessions`. Put it
+> behind an allow-list and TLS, and don't expose it to the open internet.
 
 #### The JSON query endpoint
 
@@ -659,8 +641,7 @@ Both modes translate the same SQL and PL/SQL; only who may do what differs.
 5. **TLS:** a certificate from a proper CA (`--tls-cert`, `--tls-key`),
    because the Mirror listens beyond localhost. Add `--encryption required` if
    no plaintext client may connect at all.
-6. **The listen address:** a trusted network only, until the security review
-   closes (*Security*).
+6. **The listen address:** a trusted network only (*Security*).
 7. **The config file,** readable by the account that runs the Mirror only, and
    the Mirror run under a service manager that restarts it.
 8. **Limits** on the PostgreSQL side (*Resource limits*).
@@ -973,9 +954,9 @@ hand.
   Mirror serving a database together.
 - **Within a major release:** a database set up by a released Mirror keeps
   working after every upgrade (*Stability*).
-- **From the preview releases:** there is no upgrade path. Once general
-  availability arrives, a database a preview release set up is refused with
-  *set it up afresh*.
+- **From the preview releases** (3.1.0 to 3.6.0): there is no upgrade path. A
+  database one of them set up is refused with *set it up afresh*: create a new
+  database, let the Mirror set it up, and load the application's data into it.
 
 Take a backup of the database before upgrading, as for any schema change.
 
@@ -1071,16 +1052,15 @@ Uses:
 
 ## Security
 
-This section states the position as it stands. General availability waits on
-a security review ([#1687](https://github.com/seerdb/seerdb/issues/1687)) and
-the fixes it brings, each filed in the milestone
-[mirror-security-hardening](https://github.com/seerdb/seerdb/milestone/52).
-This section is revised when the review closes.
+The project reviewed the Mirror's security itself, and published what it found
+as [advisories](https://github.com/seerdb/seerdb/security/advisories)
+([#1687](https://github.com/seerdb/seerdb/issues/1687)). Nobody outside the
+project has audited it.
 
 **The threat model.** The Mirror is built for a network its operator controls:
 localhost, or behind a firewall or VPN that admits only your own hosts. Its
 clients are applications you run. Exposing it to the internet is outside that
-model until the review closes.
+model.
 
 **What is in place:**
 - **Before login,** a client is bounded (*Resource limits*):
@@ -1127,11 +1107,11 @@ model until the review closes.
 - **Browser endpoints:** the WebSocket listeners check an origin allow-list,
   authenticate before any backend work and count against `--max-sessions`.
 
-**How to run it until the review closes:**
+**How to run it:**
 
 - **Who can reach it.** Keep the default listen address (`127.0.0.1`), or put
   the Mirror behind a firewall that admits only your own hosts. The bounds above
-  limit what an unauthenticated client can do, but they are not the review.
+  limit what an unauthenticated client can do; they don't replace the firewall.
 - **Who logs in.**
   - In single-role mode, every account can do more than an Oracle user of the
     same name could: manage the other accounts, including their passwords, and
@@ -1672,7 +1652,7 @@ PostgreSQL.
 
 ## Writing a backend
 
-The `Backend` protocol is promised from general availability (*Stability*), so
+The `Backend` protocol is part of what is promised (*Stability*), so
 a backend of your own is supported.
 
 - **Where it is defined:** in `seerdb/server/backend.py`, with the types it
