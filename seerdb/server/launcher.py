@@ -246,8 +246,7 @@ def _parser() -> argparse.ArgumentParser:
         action='append',
         metavar='ORIGIN',
         help='a browser Origin the WebSocket listener admits (repeatable); '
-        'without any, every origin may connect (not recommended -- a '
-        'browser-facing endpoint still needs the security review, milestone 52). '
+        'without any, every origin may connect (not recommended). '
         'Applies to both --ws-port and --query-ws-port',
     )
     parser.add_argument(

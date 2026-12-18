@@ -41,10 +41,9 @@ packet captures are fine).
 The package also contains **the Mirror** (`seerdb.server`) — a *server* side of
 the same wire protocol, which makes a non-Oracle backend (PostgreSQL, SQLite, or
 a real Oracle) answer Oracle clients such as `sqlplus` or a thin driver. It is
-an initial implementation, a **technology preview until general
-availability**: not yet for production, outside the version promise the client
-keeps, and free to change in any release until then. `pip install "seerdb[mirror]"` adds what its
-PostgreSQL backend needs, and `seerdb-mirror` starts one: see
+built for trusted networks, and semantic versioning covers what its guide lists
+under *Stability*. `pip install "seerdb[mirror]"` adds what its PostgreSQL
+backend needs, and `seerdb-mirror` starts one: see
 [`docs/MIRROR.md`](docs/MIRROR.md). Its wire details live in
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 Everything below describes the client.
