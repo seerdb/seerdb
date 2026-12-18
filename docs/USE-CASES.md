@@ -7,9 +7,8 @@ Where seerdb could fit, where it doesn't, and why. This page collects
 situations we know of, or can describe honestly. It is not a list of
 deployments: the project has no customers yet, and nothing here claims anyone
 runs seerdb. Each case says what it would rely on and where it stops being the
-right tool. The client (the DB-API 2.0 driver) is the product. The Mirror is an
-initial implementation, a technology preview until general availability
-([MIRROR.md](MIRROR.md)), and the cases that use it say so.
+right tool. Most cases use the client (the DB-API 2.0 driver). The ones that use
+the Mirror ([MIRROR.md](MIRROR.md)) say so.
 
 ## A Python program that talks to an older Oracle server
 
@@ -57,7 +56,7 @@ logic out of it. A database whose logic lives in large amounts of stored
 PL/SQL needs that logic rewritten. No driver or compatibility layer removes
 that work.
 
-## Running an Oracle application against PostgreSQL (Mirror, tech preview)
+## Running an Oracle application against PostgreSQL (Mirror)
 
 **The situation.** An application written for Oracle should run against
 PostgreSQL, ideally without changing its code, and then move to native
@@ -72,8 +71,7 @@ run with a PostgreSQL one.
 **Where it stops.** It fits when the logic lives in the application and its
 SQL. A database whose logic is large stored PL/SQL, or one that generates its
 application's pages from stored procedures, is past what the Mirror's PL/SQL
-translation covers. The Mirror is an initial implementation, a technology preview until general
-availability: not yet for production, and outside the version promise the client keeps.
+translation covers. MIRROR.md's *Known limits* lists what differs from Oracle.
 
 ## Testing or capturing a client against a real server (Mirror, passthrough)
 

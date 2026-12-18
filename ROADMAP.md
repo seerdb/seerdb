@@ -93,15 +93,18 @@ The backend really has the feature, and only its form changes.
 
 ## Now: the Mirror's general availability
 
-Every condition of the gate
+The milestones of the gate
 [mirror-pg-general-availability](https://github.com/seerdb/seerdb/milestone/51)
-is met: the security review
+are closed: the security fixes
 ([mirror-security-hardening](https://github.com/seerdb/seerdb/milestone/52)),
 multi-user ([mirror-pg-multi-user](https://github.com/seerdb/seerdb/milestone/53)),
-the user guide
-([mirror-interface-stability](https://github.com/seerdb/seerdb/milestone/54)),
-and a performance baseline with no known pathologies. The last open performance
-issue, [#2392](https://github.com/seerdb/seerdb/issues/2392), is fixed.
+and the user guide
+([mirror-interface-stability](https://github.com/seerdb/seerdb/milestone/54)).
+The last open performance issue,
+[#2392](https://github.com/seerdb/seerdb/issues/2392), is fixed. What the Mirror
+reads before a login has grown since its security review
+([#1687](https://github.com/seerdb/seerdb/issues/1687)) closed, so that part is
+reviewed before the release.
 
 **Decided on 2026-12-18: the Mirror goes GA with the next release**
 ([#3100](https://github.com/seerdb/seerdb/issues/3100)). From then on, semantic

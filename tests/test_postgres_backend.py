@@ -5648,8 +5648,8 @@ def test_the_records_are_upgraded_in_order_and_a_newer_database_refused(
     # The records' data version (#1862): a fresh database is stamped with this
     # release's; a newer release runs each step from there once, in order, and
     # records how far it got; a release older than the database, or newer than
-    # its baseline allows, refuses it before installing anything; and once
-    # adoption is off (GA), a preview database with no version is refused.
+    # its baseline allows, refuses it before installing anything; and a preview
+    # release's database, at version 1 or with none, is refused (#3100).
     from seerdb.server.backend import UnsupportedFeature
     from seerdb.server.backends import postgres as postgres_backend
 
@@ -5676,37 +5676,73 @@ def test_the_records_are_upgraded_in_order_and_a_newer_database_refused(
             fresh.execute('CREATE EXTENSION orafce')
             fresh.execute('CREATE EXTENSION vector')
         PostgresBackend(conninfo, credentials=dict(_CREDS)).close()
-        assert recorded() == ('1', None)
+        assert recorded() == ('2', None)
         steps = (
-            (2, 'CREATE TABLE IF NOT EXISTS sys.dv_step (n int)'),
+            (3, 'CREATE TABLE IF NOT EXISTS sys.dv_step (n int)'),
             (
-                3,
+                4,
                 'INSERT INTO sys.dv_step SELECT 3 WHERE NOT EXISTS (SELECT 1 FROM sys.dv_step)',
             ),
         )
-        monkeypatch.setattr(postgres_backend, '_DATA_VERSION', 3)
+        monkeypatch.setattr(postgres_backend, '_DATA_VERSION', 4)
         monkeypatch.setattr(postgres_backend, '_DATA_UPGRADES', steps)
         PostgresBackend(conninfo, credentials=dict(_CREDS)).close()
-        assert recorded() == ('3', 1)
+        assert recorded() == ('4', 1)
         PostgresBackend(conninfo, credentials=dict(_CREDS)).close()
-        assert recorded() == ('3', 1)
-        monkeypatch.setattr(postgres_backend, '_DATA_VERSION', 2)
+        assert recorded() == ('4', 1)
+        monkeypatch.setattr(postgres_backend, '_DATA_VERSION', 3)
         with pytest.raises(UnsupportedFeature, match='set up by a newer seerdb'):
             PostgresBackend(conninfo, credentials=dict(_CREDS))
-        monkeypatch.setattr(postgres_backend, '_DATA_VERSION', 5)
-        monkeypatch.setattr(postgres_backend, '_DATA_BASELINE', 4)
+        monkeypatch.setattr(postgres_backend, '_DATA_VERSION', 6)
+        monkeypatch.setattr(postgres_backend, '_DATA_BASELINE', 5)
         with pytest.raises(UnsupportedFeature, match='older than this release'):
             PostgresBackend(conninfo, credentials=dict(_CREDS))
-        assert recorded() == ('3', 1)
-        monkeypatch.setattr(postgres_backend, '_DATA_VERSION', 3)
-        monkeypatch.setattr(postgres_backend, '_DATA_BASELINE', 1)
-        monkeypatch.setattr(postgres_backend, '_ADOPT_UNVERSIONED', False)
-        with psycopg.connect(conninfo, autocommit=True) as conn:
-            conn.execute('DROP TABLE sys.ora_data_version')
-        with pytest.raises(UnsupportedFeature, match='preview release'):
-            PostgresBackend(conninfo, credentials=dict(_CREDS))
+        assert recorded() == ('4', 1)
+        monkeypatch.setattr(postgres_backend, '_DATA_VERSION', 4)
+        monkeypatch.setattr(postgres_backend, '_DATA_BASELINE', 2)
+        for preview in (
+            "COMMENT ON TABLE sys.ora_data_version IS '1'",
+            'DROP TABLE sys.ora_data_version',
+        ):
+            with psycopg.connect(conninfo, autocommit=True) as conn:
+                conn.execute(preview)
+            with pytest.raises(UnsupportedFeature, match='preview release'):
+                PostgresBackend(conninfo, credentials=dict(_CREDS))
         # A fresh database, which has no dictionary yet, is stamped anyway.
         assert postgres_backend._refused_data_version(None, False) is None
+    finally:
+        pg.execute(f'DROP DATABASE IF EXISTS {database} WITH (FORCE)')
+        pg.close()
+
+
+def test_a_setup_cut_short_is_finished_by_the_next_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A fresh database's data version is recorded with its dictionary (#3100):
+    # a setup that stops after the dictionary, or a session that connects
+    # while another's setup is there, found a dictionary with no version, and
+    # took the database for a preview release's, which is refused for good.
+    database = f'dc_{os.getpid()}'
+    pg = psycopg.connect(_CONNINFO, autocommit=True)
+    conninfo = make_conninfo(_CONNINFO, dbname=database)
+
+    def stops(self: PostgresBackend, **_kwargs: object) -> None:
+        self._conn.close()
+        raise RuntimeError('cut short')
+
+    try:
+        pg.execute(f'CREATE DATABASE {database}')
+        with psycopg.connect(conninfo, autocommit=True) as fresh:
+            fresh.execute('CREATE EXTENSION orafce')
+        with monkeypatch.context() as patched:
+            patched.setattr(PostgresBackend, '_install_ddl_log', stops)
+            with pytest.raises(RuntimeError, match='cut short'):
+                PostgresBackend(conninfo, credentials=dict(_CREDS))
+        backend = PostgresBackend(conninfo, credentials=dict(_CREDS))
+        try:
+            assert backend.execute('select dummy from dual').rows == [('X',)]
+        finally:
+            backend.close()
     finally:
         pg.execute(f'DROP DATABASE IF EXISTS {database} WITH (FORCE)')
         pg.close()

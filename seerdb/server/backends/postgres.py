@@ -6317,17 +6317,17 @@ _USER_WRITTEN_RECORDS: Final = tuple(
 
 # The data the database keeps for the Mirror -- accounts, roles, recorded
 # grants and columns, object tables -- versioned apart from the dictionary,
-# which is installed afresh whenever it changes (#1862). From the Mirror's
-# general availability on, a change to what the records hold comes with an
-# upgrade step: the version it brings the data to, and the SQL, idempotent.
-# A release upgrades from _DATA_BASELINE on, refuses a database older than
-# that, and refuses a newer one, which it would misread. A database with a
-# dictionary but no version is a preview release's: adopted until GA, when
-# the release sets the baseline to its own version and adoption off.
-_DATA_VERSION = 1
-_DATA_BASELINE = 1
+# which is installed afresh whenever it changes (#1862). A change to what the
+# records hold comes with an upgrade step: the version it brings the data to,
+# and the SQL, idempotent. A release upgrades from _DATA_BASELINE on, refuses a
+# database older than that, and refuses a newer one, which it would misread.
+# The general-availability release's data is _DATA_GA (#3100): a database below
+# it, or one with a dictionary but no version, is a preview release's, which no
+# release upgrades.
+_DATA_GA: Final = 2
+_DATA_VERSION = 2
+_DATA_BASELINE = 2
 _DATA_UPGRADES: tuple[tuple[int, str], ...] = ()
-_ADOPT_UNVERSIONED = True
 
 
 def _refused_data_version(
@@ -6335,14 +6335,14 @@ def _refused_data_version(
 ) -> int | str | None:
     # The database's data version as a number, None for one that has none
     # yet, or why a release may not serve it (#1862).
-    if recorded is None:
-        if has_dictionary and not _ADOPT_UNVERSIONED:
-            return (
-                'this database was set up by a seerdb preview release, which '
-                'later releases do not upgrade: set it up afresh'
-            )
+    if recorded is None and not has_dictionary:
         return None
-    version = int(recorded)
+    version = 0 if recorded is None else int(recorded)
+    if version < _DATA_GA:
+        return (
+            'this database was set up by a seerdb preview release, which '
+            'later releases do not upgrade: set it up afresh'
+        )
     if version > _DATA_VERSION:
         return (
             f'this database was set up by a newer seerdb (data version {version}; '
@@ -21537,12 +21537,6 @@ class PostgresBackend:
         try:
             stamp = _installation_stamp(row[0])
             self._conn.execute(f"COMMENT ON SCHEMA system IS '{stamp}'")
-            # The records' data version (#1862): a fresh database's, or one
-            # adopted or upgraded, is this release's.
-            self._conn.execute(
-                'CREATE TABLE IF NOT EXISTS sys.ora_data_version (); '
-                f"COMMENT ON TABLE sys.ora_data_version IS '{_DATA_VERSION}'"
-            )
             self._conn.commit()
         except psycopg.Error:
             self._conn.rollback()
@@ -21755,6 +21749,13 @@ class PostgresBackend:
             )
             self._conn.execute(_ORACLE_DICTIONARY_DDL)
         self._conn.execute(f"COMMENT ON SCHEMA sys IS '{_DICTIONARY_STAMP}'")
+        # The records' data version (#1862), in the dictionary's transaction: a
+        # dictionary with no version is a preview release's, and refused, which
+        # a setup cut short between the two would leave for good (#3100).
+        self._conn.execute(
+            'CREATE TABLE IF NOT EXISTS sys.ora_data_version (); '
+            f"COMMENT ON TABLE sys.ora_data_version IS '{_DATA_VERSION}'"
+        )
 
     def profile_counters(self) -> tuple[int, float, str | None]:
         # What a migration profile reads around each call (#1881): the
