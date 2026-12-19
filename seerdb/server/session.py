@@ -534,6 +534,22 @@ def _select_algorithm(
     return 0
 
 
+# The most an ANO negotiation container may hold. A real one lists a few
+# services with their algorithm ids, or a Diffie-Hellman public key -- under a
+# kilobyte. decode_container's cost grows faster than linearly with the
+# container's size (~8 s at the 1 MiB pre-login cap), so before the client has
+# authenticated a larger one is refused rather than decoded (GHSA-3hf4-wcmp-p94w).
+_ANO_CONTAINER_LIMIT = 16 * 1024
+
+
+def _check_ano_container_size(body: bytes) -> None:
+    if len(body) > _ANO_CONTAINER_LIMIT:
+        raise InterfaceError(
+            f'ANO negotiation of {len(body)} bytes; a client sends at most '
+            f'{_ANO_CONTAINER_LIMIT}'
+        )
+
+
 def _negotiate_ano_server(
     stream: PacketStream, request_body: bytes, encryption: str
 ) -> None:
@@ -548,6 +564,7 @@ def _negotiate_ano_server(
         # Plaintext stance: the null-algorithm reply, session stays clear.
         stream.send_raw(encode_ano_null_reply(sdu=stream.sdu))
         return
+    _check_ano_container_size(request_body)
     request = ano.decode_container(request_body)
     enc_id = _select_algorithm(
         ano.offered_algorithm_ids(request, ano.SERVICE_ENCRYPTION),
@@ -577,6 +594,7 @@ def _negotiate_ano_server(
     if round2 is None:
         raise InterfaceError('client closed during ANO key exchange')
     (_type, r2_body) = round2
+    _check_ano_container_size(r2_body)
     client_pub = ano.client_public_key(ano.decode_container(r2_body))
     shared = sdh.derive(client_pub)
     stream.activate_ano(
