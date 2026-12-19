@@ -106,14 +106,6 @@ def _serve_session_on(
 # that thread, and only this long.
 _TLS_HANDSHAKE_SECONDS = 30.0
 
-# Logged as a Mirror starts serving. A WARNING reaches stderr even when the
-# application configured no logging.
-_PROVISIONAL_NOTICE = (
-    'the Mirror is an initial implementation, a technology preview until general '
-    'availability and not yet for production: it may change in any seerdb '
-    'release, outside the version promise the client keeps'
-)
-
 
 class Server:
     """A Mirror listening socket. Binds on construction (so ``port=0`` yields an
@@ -165,7 +157,6 @@ class Server:
 
     def serve_forever(self) -> None:
         """Accept and serve connections until :meth:`close` (or an interrupt)."""
-        logger.warning(_PROVISIONAL_NOTICE)
         if self._allowed_logon_version < DEFAULT_ALLOWED_LOGON_VERSION:
             logger.warning(PRE10G_LOGON_WARNING)
             if self._pre10g.case_insensitive_passwords:

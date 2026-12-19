@@ -229,8 +229,8 @@ tag it. The steps:
    phrase and cite the issue/PR as `(#NNN)`. Cover what changed since the last
    tag (`git log <last-tag>..master`), skipping dependabot / pure-CI noise.
    Mirror (`seerdb.server`) changes are listed too, from the release that
-   first ships it (3.1.0), each bullet starting **Mirror (tech preview):** so
-   nobody reads it as a promise the client keeps. Bring `README.md` up to date
+   first ships it (3.1.0), each bullet starting **Mirror:**, to tell them from
+   the client's. Bring `README.md` up to date
    in the same PR: the Compatibility table, the Feature matrix and the Status
    list.
 
@@ -270,11 +270,8 @@ the stable public API. Additive, backward-compatible features are a **minor**
 bump; bug fixes are a **patch**. A breaking change to the client API (e.g.
 the `oracle` → `seerdb` package rename in 2.0.0) is a **major** bump.
 
-The server-side "Mirror" (`seerdb.server`, the `mirror` extra) is an **initial
-implementation**, a technology preview until its general availability: it ships with
-the package but is *not* covered by semver, and its API, command line and
-behaviour may change in any release. From GA on, semver covers the list in
-docs/MIRROR.md *Stability* (#1861):
+For the server-side "Mirror" (`seerdb.server`, the `mirror` extra), semver
+covers the list in docs/MIRROR.md *Stability* (#1861):
 - the launcher's options and config keys, its defaults, and `seerdb.serve` /
   `seerdb.Server`;
 - the `Backend` protocol and the types it exchanges;
@@ -289,20 +286,17 @@ PostgreSQL, stay outside it.
 - `_DATA_VERSION`: the version this release writes;
 - `_DATA_BASELINE`: the oldest version it upgrades from;
 - `_DATA_UPGRADES`: the steps, each `(version, SQL)` and idempotent;
-- `_ADOPT_UNVERSIONED`: whether a database with no version is adopted.
+- `_DATA_GA`: the general-availability release's version. It never changes. A
+  database below it, or with no version, is a preview release's, and is refused
+  with "set it up afresh".
 
-How to use them:
-- **The GA release** sets `_DATA_BASELINE = _DATA_VERSION`, bumped to a number
-  of its own, and `_ADOPT_UNVERSIONED = False`. A preview database is then
-  refused with "set it up afresh".
-- **From GA on**, a change to what the records hold (a `sys.ora_*` table's
-  columns or rows, the accounts) bumps `_DATA_VERSION` and adds the step that
-  brings an existing database there, with a test that upgrades one.
-- **Before GA**, the no-compatibility rule stands: no steps are written.
+A change to what the records hold (a `sys.ora_*` table's columns or rows, the
+accounts) bumps `_DATA_VERSION` and adds the step that brings an existing
+database there, with a test that upgrades one. The baseline moves only in a
+major release.
 
 **Renaming or removing a Mirror launcher option or config key** follows the
-deprecation policy in docs/MIRROR.md (*Deprecations*, #1863). It binds from the
-Mirror's general availability on:
+deprecation policy in docs/MIRROR.md (*Deprecations*, #1863):
 
 1. Add the old spelling to `_DEPRECATED_OPTIONS` (`--old`) or `_DEPRECATED_KEYS`
    (`(section, key)`) in `seerdb/server/launcher.py`. Name its replacement, or

@@ -43,7 +43,7 @@ token = ["cryptography>=3.3"]
 # Kerberos login (#2378): `connect(externalauth=True)` takes its ticket through
 # GSS-API, from the system Kerberos (MIT krb5) the gssapi package binds.
 kerberos = ["gssapi>=1.7"]
-# The Mirror (seerdb.server), a technology preview: what its backends need. The
+# The Mirror (seerdb.server): what its backends need. The
 # PostgreSQL backend speaks to PostgreSQL through psycopg 3.2 or later (it
 # renders SQL literals without a connection, which 3.1 cannot). Only that
 # backend imports it, so `import seerdb` works without it.

@@ -8,15 +8,11 @@ subpackage is the inverse — it *answers* that protocol for real Oracle clients
 (sqlplus, python-oracledb, SeerODBC), so a non-Oracle backend (e.g. SQLite or
 PostgreSQL) can sit behind it.
 
-**An initial implementation, a technology preview until general
-availability.** The Mirror ships with seerdb (``pip install "seerdb[mirror]"``)
-to be tried, not yet run in production. Until general availability it stays
-outside the semantic-versioning promise the client (DB-API 2.0) surface keeps:
-its API, its command line and its behaviour may change in any release, a minor
-or patch one included. ``__provisional__`` says so to
-code, and a Mirror logs it when it starts serving. Treat
-:func:`~seerdb.server.service.serve` / :class:`~seerdb.server.service.Server`
-and everything under ``seerdb.server`` accordingly.
+The Mirror ships with seerdb (``pip install "seerdb[mirror]"``). Semantic
+versioning covers what docs/MIRROR.md *Stability* lists, among it
+:func:`~seerdb.server.service.serve`, :class:`~seerdb.server.service.Server`
+and the :class:`~seerdb.server.backend.Backend` protocol. The wire-level names
+this package also exports are not part of that promise.
 
 A live client logs in and runs SQL end-to-end against a pluggable
 :class:`~seerdb.server.backend.Backend`: the handshake, O5LOGON auth (both the
@@ -27,10 +23,6 @@ the observation listener that decodes and logs what a client puts on the wire.
 """
 
 from __future__ import annotations
-
-#: The Mirror is a technology preview: outside the version promise the client
-#: keeps.
-__provisional__ = True
 
 from seerdb.common.datatypes import BcDate, BFile
 from seerdb.common.tns import (
