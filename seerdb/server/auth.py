@@ -311,6 +311,15 @@ def parse_client_identity(
 #   03(TTI_FUN) subtype seq | IND | ub4 ub4 | IND | ub4 ub4 | IND | IND | ub1+user
 
 
+# The most a 23ai FAST_AUTH bundle may hold. It carries the PRO message, the
+# DATA_TYPES table (~2.6 KiB) and the phase-one OSESSKEY -- a few KiB in all.
+# decode_fast_auth scans the bundle for every ``03 76`` marker and decodes an
+# auth message at each, so its cost grows with the square of the bundle's size;
+# before the client has authenticated a larger one is refused rather than
+# decoded, as the OCI AUTH is (GHSA-jhv3-6267-8qhw).
+_FAST_AUTH_LIMIT = 16 * 1024
+
+
 def find_fast_auth_osesskey(body: bytes, field_version: int) -> int:
     """Offset of the OSESSKEY (phase-one auth) message inside a client FAST_AUTH
     bundle, the server counterpart of the client's ``find_fast_auth_rpa``, or -1:
@@ -318,6 +327,11 @@ def find_fast_auth_osesskey(body: bytes, field_version: int) -> int:
     (§20). It used to be the first ``03 76`` whose user name was printable
     ASCII, which passed over a user named ``Jürgen`` and refused his login
     (#2911)."""
+    if len(body) > _FAST_AUTH_LIMIT:
+        raise InterfaceError(
+            f'fast-auth bundle of {len(body)} bytes; a login sends at most '
+            f'{_FAST_AUTH_LIMIT}'
+        )
     parts = decode_fast_auth(body, field_version)
     return -1 if parts is None else len(body) - len(parts[2])
 
