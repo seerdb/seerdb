@@ -566,13 +566,17 @@ TLS is the way to protect a Mirror that listens beyond localhost: unlike ANO, it
 authenticates the server.
 
 **Native network encryption (ANO).** AES-128, -192 or -256 with a SHA-2
-checksum. By default (`requested`) the Mirror encrypts whenever the client
-offers ANO, and serves a client that doesn't in plaintext. Give `--encryption
-required` to serve only clients that encrypt, or `accepted` to never encrypt
-(a client that requires encryption is then refused). seerdb's client offers ANO
-by default; sqlplus and other OCI clients offer it when their `sqlnet.ora`
-asks for it. ANO's key exchange does not authenticate the server, so it does
-not protect against a man in the middle; use TLS for that.
+checksum, for thin clients (seerdb, python-oracledb). By default
+(`requested`) the Mirror encrypts whenever such a client offers ANO, and serves a
+client that doesn't in plaintext. Give `--encryption required` to refuse any
+client that does not encrypt, or `accepted` to never encrypt (a client that
+requires encryption is then refused). seerdb's client offers ANO by default. The
+Mirror does **not** implement native encryption for sqlplus or other thick-OCI
+clients: it answers their negotiation with the null algorithm, so they always run
+in the clear — and so are refused under `--encryption required`. For those
+clients use TLS (`--tls-cert`) instead. ANO's key exchange does not authenticate
+the server either, so it does not protect against a man in the middle; use TLS
+for that.
 
 ### The WebSocket listener (a seerdb extension)
 

@@ -786,6 +786,18 @@ def handle_login(
     if is_ano_negotiation(first):
         _negotiate_ano_server(stream, first, encryption)
         first = _expect(stream, TNS_DATA, 'PRO')
+    elif encryption == 'required':
+        # `required` must refuse a client that runs no ANO negotiation at all --
+        # otherwise the only enforcer of the stance (_negotiate_ano_server, above)
+        # is never reached and the session runs in the clear. That covers a thin
+        # client that skipped ANO (encryption off on its side) and every
+        # sqlplus/thick-OCI client, whose `deadbeef` ANO the Mirror answers with
+        # the null algorithm and never encrypts. A real server answers ORA-12660;
+        # the Mirror drops the login, as _negotiate_ano_server already does when a
+        # negotiating client offers no cipher it implements.
+        raise InterfaceError(
+            'ANO: encryption is required but the client ran no encryption negotiation'
+        )
     # A thin (oracledb/seerdb) client's first message is its PRO request, led by
     # TTI_PRO. sqlplus / thick OCI opens with one more round, an ANO negotiation
     # in a `deadbeef` container, and then sends the same PRO request and its own
