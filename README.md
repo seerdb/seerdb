@@ -782,3 +782,7 @@ driver interoperates with. See [`NOTICE`](NOTICE).
 
 Licensed under the [MIT License](LICENSES/MIT.txt).
 This project is [REUSE](https://reuse.software/) compliant.
+
+For the third-party components seerdb depends on and their licenses — a
+CycloneDX SBOM attached to each release, plus the Mirror's database-side
+components — see [`docs/SBOM.md`](docs/SBOM.md).

@@ -648,6 +648,9 @@ Both modes translate the same SQL and PL/SQL; only who may do what differs.
 
 ### What the database needs
 
+These database-side components, with their pinned versions and licenses, are
+also collected in the project's bill of materials ([docs/SBOM.md](SBOM.md)).
+
 - **PostgreSQL 16 or later**, tested on 18, and on 19 without gating. What an
   older one lacks is listed under *By PostgreSQL version* below.
 - **[orafce](https://github.com/orafce/orafce)** 4.17 or later, which supplies

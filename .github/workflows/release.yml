@@ -57,11 +57,35 @@ jobs:
           python -m pip install --user twine
           python -m twine check dist/*
 
+      - name: Generate CycloneDX SBOM
+        # A machine-readable Bill of Materials of the released wheel and its
+        # full dependency closure — every extra installed — in CycloneDX JSON
+        # (ECMA-424). It is written to sbom/, deliberately NOT to dist/, so the
+        # PyPI publish job below uploads only the sdist and wheel; it is attached
+        # to the GitHub Release instead. See docs/SBOM.md.
+        run: |
+          mkdir -p sbom
+          python -m venv /tmp/sbomenv
+          /tmp/sbomenv/bin/pip install --upgrade pip
+          whl=$(ls dist/*.whl)
+          /tmp/sbomenv/bin/pip install "${whl}[wallet,token,kerberos,mirror,ws]"
+          pip install cyclonedx-bom
+          cyclonedx-py environment /tmp/sbomenv \
+            --output-format JSON \
+            -o "sbom/seerdb-${GITHUB_REF_NAME}.cdx.json"
+          ls -la sbom/
+
       - name: Upload the distribution for the PyPI publish job
         uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
+
+      - name: Upload the SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: sbom/
 
       - name: Create GitHub Release
         env:
@@ -72,11 +96,12 @@ jobs:
           # tag, or commits if no PRs), "New Contributors", and a "Full
           # Changelog" comparison link. Same format as clicking
           # "Generate release notes" in the GitHub UI.
+          # The CycloneDX SBOM rides along as a release asset.
           gh release create "${GITHUB_REF_NAME}" \
             --title "seerdb ${GITHUB_REF_NAME}" \
             --generate-notes \
             --verify-tag \
-            dist/*
+            dist/* "sbom/seerdb-${GITHUB_REF_NAME}.cdx.json"
 
   publish-pypi:
     name: Publish to PyPI
