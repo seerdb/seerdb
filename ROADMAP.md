@@ -91,28 +91,25 @@ decoupled from protocol limits, never from what the database can do:
 The Mirror's translation for older clients is rule 2 seen from the server side.
 The backend really has the feature, and only its form changes.
 
-## Now: the Mirror's general availability
+## The Mirror is generally available
 
-The milestones of the gate
+The Mirror went GA in **3.7.0** (2026-12-20,
+[#3100](https://github.com/seerdb/seerdb/issues/3100)), when the gate
 [mirror-pg-general-availability](https://github.com/seerdb/seerdb/milestone/51)
-are closed: the security fixes
+closed: the security fixes
 ([mirror-security-hardening](https://github.com/seerdb/seerdb/milestone/52)),
 multi-user ([mirror-pg-multi-user](https://github.com/seerdb/seerdb/milestone/53)),
-and the user guide
-([mirror-interface-stability](https://github.com/seerdb/seerdb/milestone/54)).
-The last open performance issue,
-[#2392](https://github.com/seerdb/seerdb/issues/2392), is fixed. What the Mirror
-reads before a login has grown since its security review
-([#1687](https://github.com/seerdb/seerdb/issues/1687)) closed, so that part is
-reviewed before the release.
+the user guide
+([mirror-interface-stability](https://github.com/seerdb/seerdb/milestone/54)),
+and a review of the pre-login path the Mirror reads before a client
+authenticates, grown since the first security review
+([#1687](https://github.com/seerdb/seerdb/issues/1687)) closed.
 
-**Decided on 2026-12-18: the Mirror goes GA with the next release**
-([#3100](https://github.com/seerdb/seerdb/issues/3100)). From then on, semantic
-versioning covers what [docs/MIRROR.md](docs/MIRROR.md) *Stability* promises:
-the launcher and its config, the defaults, the Python entry points, the backend
-protocol, a deployment's data across upgrades, and the migration profile.
-Oracle compatibility itself is not part of the promise; it grows release by
-release.
+Semantic versioning now covers what [docs/MIRROR.md](docs/MIRROR.md)
+*Stability* promises: the launcher and its config, the defaults, the Python
+entry points, the backend protocol, a deployment's data across upgrades, and the
+migration profile. Oracle compatibility itself is not part of the promise; it
+grows release by release.
 
 **Performance**, beyond the Mirror: the wire-schema decoder costs about a
 microsecond and a half per call. A faster decoder is deferred, behind bugs and
@@ -121,11 +118,8 @@ features.
 ## Next
 
 **Thin breadth across versions.** The client speaks each server version's
-protocol through the form that version's own thin drivers use. 9i over the thin
-ALL7 path ([milestone 60](https://github.com/seerdb/seerdb/milestone/60)) and
-the older generations at both ends
-([legacy-reach](https://github.com/seerdb/seerdb/milestone/45)) are delivered.
-Further gaps are filed as ordinary issues as they turn up.
+protocol through the form that version's own thin drivers use, across the whole
+8i-to-26ai range. Further gaps are filed as ordinary issues as they turn up.
 [post-23ai protocol](https://github.com/seerdb/seerdb/milestone/29) collects wire
 features above the 23ai baseline. It is open-ended and does not gate.
 
@@ -181,6 +175,21 @@ lost, and so that promoting one into a milestone is a deliberate act.
 - **A Python `sqlplus` equivalent.** An application built *on* the driver rather
   than protocol work: a command interpreter, statement buffer, output
   formatting, substitution and bind variables, `DBMS_OUTPUT`. Not started.
+- **Ingress into the Mirror: data migration and a hot standby.** Keeping a
+  PostgreSQL-backed Mirror populated from a real Oracle source — a one-shot or
+  staged **migration** into it, and a **hot standby** kept in sync with a live
+  primary so clients can be cut over. The scope is deliberately **ingress only**:
+  data flows *into* the Mirror, never out of it as a source for another Oracle,
+  and only the PostgreSQL-backed Mirror is in view. The clean synchronisation
+  path is logical change capture or a database-link pull; parsing Data Guard
+  redo off the wire would be a reverse-engineering effort of its own, not
+  assumed here.
+- **A legacy-to-modern Oracle data bridge.** A tool built on the client that
+  reads an 8i, 9i or 10g database and writes a current Oracle in one process — a
+  move Oracle's own export/import and Data Pump cannot make directly, because
+  their version floors force intermediate hops. It would ride entirely on the
+  client's reach across the version range; no Mirror and no PostgreSQL are
+  involved.
 - **Testbed continuity.** The 8i, 9i, 10g and 11.1 servers are validated only on
   local beds. If the thick and legacy work is strategic, those beds need to be
   reproducible, not one-off machines.
